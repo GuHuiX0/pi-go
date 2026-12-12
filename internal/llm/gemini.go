@@ -321,8 +321,10 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
 	return &genai.Content{Role: c.Role, Parts: kept}
 }
 
-// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)
-// and drops unsigned display-only thought summaries while preserving every ThoughtSignature.
+// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt),
+// drops unsigned display-only thought summaries while preserving every ThoughtSignature,
+// and synthesizes "interrupted" FunctionResponses for any unanswered FunctionCalls
+// (e.g. from older or abruptly crashed sessions).
 func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 	var out []*genai.Content
 	for _, c := range in {
@@ -354,6 +356,73 @@ func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 		partsCopy := make([]*genai.Part, len(kept))
 		copy(partsCopy, kept)
 		out = append(out, &genai.Content{Role: role, Parts: partsCopy})
+	}
+	return repairUnansweredCalls(out)
+}
+
+func repairUnansweredCalls(contents []*genai.Content) []*genai.Content {
+	out := make([]*genai.Content, 0, len(contents))
+	for i := 0; i < len(contents); i++ {
+		cur := contents[i]
+		out = append(out, cur)
+		if cur.Role != genai.RoleModel {
+			continue
+		}
+		calls := ContentFunctionCalls(cur)
+		if len(calls) == 0 {
+			continue
+		}
+
+		var nextUser *genai.Content
+		if i+1 < len(contents) && contents[i+1].Role == genai.RoleUser {
+			nextUser = contents[i+1]
+		}
+
+		answeredByID := make(map[string]int)
+		answeredByName := make(map[string]int)
+		if nextUser != nil {
+			for _, fr := range ContentFunctionResponses(nextUser) {
+				if fr.ID != "" {
+					answeredByID[fr.ID]++
+				} else {
+					answeredByName[fr.Name]++
+				}
+			}
+		}
+
+		var missing []*genai.Part
+		for _, call := range calls {
+			if call.ID != "" && answeredByID[call.ID] > 0 {
+				answeredByID[call.ID]--
+				continue
+			}
+			if answeredByName[call.Name] > 0 {
+				answeredByName[call.Name]--
+				continue
+			}
+			missing = append(missing, NewFunctionResponsePart(call, "", errors.New("interrupted")))
+		}
+		if len(missing) == 0 {
+			continue
+		}
+
+		if nextUser != nil {
+			existing := nextUser.Parts
+			insertAt := 0
+			for insertAt < len(existing) && existing[insertAt] != nil && existing[insertAt].FunctionResponse != nil {
+				insertAt++
+			}
+			merged := make([]*genai.Part, 0, len(existing)+len(missing))
+			merged = append(merged, existing[:insertAt]...)
+			merged = append(merged, missing...)
+			merged = append(merged, existing[insertAt:]...)
+			nextUser.Parts = merged
+		} else {
+			out = append(out, &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: missing,
+			})
+		}
 	}
 	return out
 }

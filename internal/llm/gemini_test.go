@@ -94,9 +94,12 @@ func TestCollectAndThoughtSignaturePreservation(t *testing.T) {
 		UserContent("hi"),
 		UserContent("check main.go"), // adjacent user turns should merge
 		&decoded,
+		genai.NewContentFromParts([]*genai.Part{
+			NewFunctionResponsePart(&genai.FunctionCall{ID: "fc_1", Name: "read"}, "package main", nil),
+		}, genai.RoleUser),
 	})
-	if len(prepared) != 2 {
-		t.Fatalf("expected 2 merged contents, got %d", len(prepared))
+	if len(prepared) != 3 {
+		t.Fatalf("expected 3 turns (merged user, model, tool response), got %d", len(prepared))
 	}
 	modelParts := prepared[1].Parts
 	foundSig := false
@@ -121,5 +124,48 @@ func TestBuildThinkingConfig(t *testing.T) {
 	tc3 := BuildThinkingConfig("gemini-3-pro-preview", ThinkingHigh)
 	if tc3 == nil || tc3.ThinkingLevel != genai.ThinkingLevelHigh || !tc3.IncludeThoughts {
 		t.Fatalf("unexpected 3-pro thinking config: %+v", tc3)
+	}
+}
+
+func TestPrepareContentsForAPIRepairsUnansweredCalls(t *testing.T) {
+	c1 := &genai.FunctionCall{ID: "fc_1", Name: "read", Args: map[string]any{"path": "a.go"}}
+	c2 := &genai.FunctionCall{ID: "fc_2", Name: "edit", Args: map[string]any{"path": "b.go"}}
+
+	// 1. Crashed session: model emitted 2 calls, only fc_1 got a response, then user sent a new prompt.
+	prepared := PrepareContentsForAPI([]*genai.Content{
+		UserContent("do work"),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: c1}, {FunctionCall: c2}}},
+		genai.NewContentFromParts([]*genai.Part{NewFunctionResponsePart(c1, "ok", nil)}, genai.RoleUser),
+		UserContent("resume"),
+	})
+	if len(prepared) != 3 {
+		t.Fatalf("expected 3 turns, got %d", len(prepared))
+	}
+	resps := ContentFunctionResponses(prepared[2])
+	if len(resps) != 2 {
+		t.Fatalf("expected 2 responses after repair, got %d", len(resps))
+	}
+	if resps[0].ID != "fc_1" || resps[1].ID != "fc_2" {
+		t.Fatalf("unexpected response IDs: %q, %q", resps[0].ID, resps[1].ID)
+	}
+	txt2, isErr2 := FunctionResponseText(resps[1])
+	if !isErr2 || txt2 != "interrupted" {
+		t.Fatalf("expected synthesized interrupted error for fc_2, got isErr=%v text=%q", isErr2, txt2)
+	}
+	if ContentText(prepared[2]) != "resume" {
+		t.Fatalf("expected trailing user text preserved, got %q", ContentText(prepared[2]))
+	}
+
+	// 2. Trailing model turn with unanswered call at end of history gets a synthetic user turn.
+	trailing := PrepareContentsForAPI([]*genai.Content{
+		UserContent("start"),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: c1}}},
+	})
+	if len(trailing) != 3 || trailing[2].Role != genai.RoleUser {
+		t.Fatalf("expected synthetic user response turn at end, got %d turns", len(trailing))
+	}
+	trailingResps := ContentFunctionResponses(trailing[2])
+	if len(trailingResps) != 1 || trailingResps[0].ID != "fc_1" {
+		t.Fatalf("unexpected trailing synthetic responses: %+v", trailingResps)
 	}
 }
