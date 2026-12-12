@@ -245,6 +245,7 @@ func formatHelpText() string {
 	sb.WriteString("\nKeybindings:\n")
 	sb.WriteString("  Enter                                  Send message\n")
 	sb.WriteString("  Alt+Enter / Ctrl+J                     Insert newline\n")
+	sb.WriteString("  Alt+V (or Ctrl+V)                      Instant paste from clipboard\n")
 	sb.WriteString("  Up / Down (on empty input)             Browse prompt history\n")
 	sb.WriteString("  PgUp / PgDn / Mouse Wheel              Scroll transcript\n")
 	sb.WriteString("  Ctrl+T                                 Toggle thinking display\n")

@@ -85,12 +85,13 @@ type agentEventMsg struct{ ev agent.Event }
 type runFinishedMsg struct{ err error }
 type tickStatusMsg time.Time
 type submitEnterMsg struct{ seq int }
-type pasteBurstEndMsg struct{ seq int }
+type pasteBurstCheckMsg struct{}
 
 const (
-	enterSubmitDelay  = 50 * time.Millisecond
-	pasteCharInterval = 25 * time.Millisecond
-	pasteBurstQuiet   = 80 * time.Millisecond
+	enterSubmitDelay    = 50 * time.Millisecond
+	pasteCharInterval   = 25 * time.Millisecond
+	pasteBurstCheckStep = 40 * time.Millisecond
+	pasteBurstQuiet     = 80 * time.Millisecond
 )
 
 func waitStreamMsg(ch <-chan tea.Msg) tea.Cmd {
@@ -141,15 +142,18 @@ type tuiModel struct {
 
 	lastCtrlC     time.Time
 	initialPrompt string
+	stats         agent.SessionStats
+	lastView      string
 
-	// Paste detection & Enter debounce (handles Windows coninput non-bracketed pastes).
-	pendingEnter bool
-	enterSeq     int
-	inPasteBurst bool
-	burstSeq     int
-	rapidRunes   int
-	lastKeyAt    time.Time
-	lastPastedCR time.Time
+	// Paste detection, O(1) paste buffering, and Enter debounce (handles Windows coninput pastes).
+	pendingEnter   bool
+	enterSeq       int
+	inPasteBurst   bool
+	pasteViewDirty bool
+	pasteBuf       strings.Builder
+	rapidRunes     int
+	lastKeyAt      time.Time
+	lastPastedCR   time.Time
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -171,6 +175,8 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
 	// Disable textarea's default Enter so we handle Enter=submit and Alt+Enter/Ctrl+J=newline.
 	ta.KeyMap.InsertNewline.SetKeys("alt+enter", "ctrl+j")
+	// Allow both Ctrl+V (where terminal passes it through) and Alt+V for instant clipboard paste.
+	ta.KeyMap.Paste.SetKeys("ctrl+v", "alt+v")
 	ta.Focus()
 
 	sp := spinner.New()
@@ -186,6 +192,7 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 		followTail:     true,
 		historyIdx:     -1,
 		initialPrompt:  strings.TrimSpace(initialPrompt),
+		stats:          rt.Stats(),
 	}
 	m.loadItemsFromStore()
 	return m
@@ -238,17 +245,23 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingEnter = false
 		return m, m.commitComposer()
 
-	case pasteBurstEndMsg:
-		if msg.seq != m.burstSeq {
+	case pasteBurstCheckMsg:
+		if !m.inPasteBurst {
 			return m, nil
 		}
-		m.inPasteBurst = false
-		m.rapidRunes = 0
-		m.syncComposerHeight()
+		if time.Since(m.lastKeyAt) < pasteBurstQuiet {
+			m.pasteViewDirty = true
+			return m, tickPasteCheck()
+		}
+		m.flushPasteBurst()
 		return m, nil
 
 	case agentEventMsg:
 		m.applyAgentEvent(msg.ev)
+		if msg.ev.Kind == agent.EventUsage || msg.ev.Kind == agent.EventAssistantEnd ||
+			msg.ev.Kind == agent.EventCompactionEnd || msg.ev.Kind == agent.EventBashEnd {
+			m.stats = m.rt.Stats()
+		}
 		m.refreshViewport()
 		if m.streamCh != nil {
 			return m, waitStreamMsg(m.streamCh)
@@ -270,6 +283,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil && errors.Is(msg.err, context.Canceled) {
 			m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
 		}
+		m.stats = m.rt.Stats()
 		m.composer.Focus()
 		m.refreshViewport()
 		return m, nil
@@ -292,12 +306,39 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *tuiModel) schedulePasteBurstEnd() tea.Cmd {
-	m.burstSeq++
-	seq := m.burstSeq
-	return tea.Tick(pasteBurstQuiet, func(time.Time) tea.Msg {
-		return pasteBurstEndMsg{seq: seq}
+func tickPasteCheck() tea.Cmd {
+	return tea.Tick(pasteBurstCheckStep, func(time.Time) tea.Msg {
+		return pasteBurstCheckMsg{}
 	})
+}
+
+func (m *tuiModel) startPasteBurst() tea.Cmd {
+	if m.inPasteBurst {
+		return nil
+	}
+	m.inPasteBurst = true
+	m.pasteViewDirty = true
+	return tickPasteCheck()
+}
+
+func (m *tuiModel) flushPasteBurst() {
+	m.inPasteBurst = false
+	m.pasteViewDirty = false
+	m.rapidRunes = 0
+	if m.pasteBuf.Len() > 0 {
+		text := m.pasteBuf.String()
+		m.pasteBuf.Reset()
+		m.composer.InsertString(text)
+	}
+	m.syncComposerHeight()
+}
+
+func (m *tuiModel) cancelPasteBurst() {
+	m.inPasteBurst = false
+	m.pasteViewDirty = false
+	m.pendingEnter = false
+	m.rapidRunes = 0
+	m.pasteBuf.Reset()
 }
 
 func (m *tuiModel) commitComposer() tea.Cmd {
@@ -322,6 +363,42 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	sinceLast := now.Sub(m.lastKeyAt)
 	m.lastKeyAt = now
 
+	// Always allow immediate Esc / Ctrl+C abort even during a massive paste burst.
+	if m.inPasteBurst && (msg.Type == tea.KeyCtrlC || msg.Type == tea.KeyEscape) {
+		m.cancelPasteBurst()
+		return m, nil
+	}
+
+	// Fast O(1) path while draining a Windows coninput paste burst:
+	// append straight into pasteBuf without invoking textarea.Update or re-rendering per character.
+	if m.inPasteBurst && !msg.Paste {
+		switch msg.Type {
+		case tea.KeyEnter:
+			m.pasteBuf.WriteByte('\n')
+			m.lastPastedCR = now
+			return m, nil
+		case tea.KeyCtrlJ:
+			if now.Sub(m.lastPastedCR) >= pasteCharInterval {
+				m.pasteBuf.WriteByte('\n')
+			}
+			return m, nil
+		case tea.KeySpace:
+			m.pasteBuf.WriteByte(' ')
+			return m, nil
+		case tea.KeyTab:
+			m.pasteBuf.WriteString("    ")
+			return m, nil
+		case tea.KeyRunes:
+			for _, r := range msg.Runes {
+				m.pasteBuf.WriteRune(r)
+			}
+			return m, nil
+		default:
+			// Non-paste control key arrived: flush buffered text first and handle normally.
+			m.flushPasteBurst()
+		}
+	}
+
 	// 1. True bracketed paste (Unix/macOS/VT terminals): insert verbatim, never trigger submit/shortcuts.
 	if msg.Paste {
 		if m.running {
@@ -340,47 +417,57 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// 2. If another printable character, Tab, or Enter arrives while Enter submit is pending
-	// (Windows coninput non-bracketed paste), convert the pending Enter into a newline instead of submitting.
-	var cmds []tea.Cmd
+	// (Windows coninput non-bracketed paste), switch to O(1) paste buffering with "\n" instead of submitting.
 	if m.pendingEnter {
 		isPasteContinuation := msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace || msg.Type == tea.KeyTab ||
 			(msg.Type == tea.KeyEnter && !msg.Alt) || msg.Type == tea.KeyCtrlJ
-		if isPasteContinuation {
-			m.pendingEnter = false
-			m.inPasteBurst = true
-			m.composer.InsertString("\n")
+		m.pendingEnter = false
+		if isPasteContinuation && !m.running {
+			cmd := m.startPasteBurst()
+			m.pasteBuf.WriteByte('\n')
 			m.lastPastedCR = now
-			cmds = append(cmds, m.schedulePasteBurstEnd())
-		} else {
-			m.pendingEnter = false
+			switch msg.Type {
+			case tea.KeyEnter:
+				m.pasteBuf.WriteByte('\n')
+			case tea.KeySpace:
+				m.pasteBuf.WriteByte(' ')
+			case tea.KeyTab:
+				m.pasteBuf.WriteString("    ")
+			case tea.KeyRunes:
+				for _, r := range msg.Runes {
+					m.pasteBuf.WriteRune(r)
+				}
+			}
+			return m, cmd
 		}
 	}
 
-	// 3. Track rapid rune bursts (Windows Console pastes deliver chars <25ms apart).
+	// 3. Detect start of a rapid rune burst (Windows Console pastes deliver chars <25ms apart).
 	if !m.running && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace || msg.Type == tea.KeyTab) {
 		if sinceLast < pasteCharInterval {
 			m.rapidRunes++
 			if m.rapidRunes >= 4 {
-				m.inPasteBurst = true
+				cmd := m.startPasteBurst()
+				switch msg.Type {
+				case tea.KeySpace:
+					m.pasteBuf.WriteByte(' ')
+				case tea.KeyTab:
+					m.pasteBuf.WriteString("    ")
+				case tea.KeyRunes:
+					for _, r := range msg.Runes {
+						m.pasteBuf.WriteRune(r)
+					}
+				}
+				return m, cmd
 			}
-		} else if !m.inPasteBurst {
+		} else {
 			m.rapidRunes = 1
 		}
-		if m.inPasteBurst {
-			cmds = append(cmds, m.schedulePasteBurstEnd())
-		}
-	}
-
-	// Avoid doubling CRLF when a terminal emits KeyEnter followed immediately by KeyCtrlJ (\n).
-	if msg.Type == tea.KeyCtrlJ && m.inPasteBurst && now.Sub(m.lastPastedCR) < pasteCharInterval {
-		return m, tea.Batch(cmds...)
 	}
 
 	switch msg.String() {
 	case "ctrl+c":
-		m.pendingEnter = false
-		m.inPasteBurst = false
-		m.rapidRunes = 0
+		m.cancelPasteBurst()
 		if m.running && m.cancelRun != nil {
 			m.cancelRun()
 			return m, nil
@@ -434,27 +521,16 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.running {
 			return m, nil
 		}
-		// Inside a paste burst, treat Enter (including trailing newlines) as a literal newline.
-		if m.inPasteBurst {
-			m.composer.InsertString("\n")
-			m.lastPastedCR = now
-			if m.composerHeight < 6 {
-				m.syncComposerHeight()
-			}
-			cmds = append(cmds, m.schedulePasteBurstEnd())
-			return m, tea.Batch(cmds...)
-		}
 		// Debounce Enter briefly so non-bracketed multi-line pastes turn Enter into "\n" instead of splitting prompts.
 		m.pendingEnter = true
 		m.enterSeq++
 		seq := m.enterSeq
-		cmds = append(cmds, tea.Tick(enterSubmitDelay, func(time.Time) tea.Msg {
+		return m, tea.Tick(enterSubmitDelay, func(time.Time) tea.Msg {
 			return submitEnterMsg{seq: seq}
-		}))
-		return m, tea.Batch(cmds...)
+		})
 
 	case "up":
-		if !m.running && !m.inPasteBurst && m.composer.Line() == 0 && len(m.history) > 0 {
+		if !m.running && m.composer.Line() == 0 && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.draft = m.composer.Value()
 				m.historyIdx = len(m.history) - 1
@@ -468,7 +544,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "down":
-		if !m.running && !m.inPasteBurst && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
+		if !m.running && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
 			if m.historyIdx < len(m.history)-1 {
 				m.historyIdx++
 				m.composer.SetValue(m.history[m.historyIdx])
@@ -490,24 +566,10 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
-	// Preserve tabs during paste bursts.
-	if m.inPasteBurst && msg.Type == tea.KeyTab {
-		m.composer.InsertString("    ")
-		if m.composerHeight < 6 {
-			m.syncComposerHeight()
-		}
-		return m, tea.Batch(cmds...)
-	}
-
 	var cmd tea.Cmd
 	m.composer, cmd = m.composer.Update(msg)
-	if cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if !m.inPasteBurst || m.composerHeight < 6 {
-		m.syncComposerHeight()
-	}
-	return m, tea.Batch(cmds...)
+	m.syncComposerHeight()
+	return m, cmd
 }
 
 func (m *tuiModel) recordHistory(entry string) {
@@ -526,6 +588,7 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 	switch parsed.Kind {
 	case InputSlash:
 		outcome := HandleSlashCommand(m.rt, parsed.Command, parsed.Args)
+		m.stats = m.rt.Stats()
 		switch outcome.Action {
 		case ActionQuit:
 			return tea.Quit
@@ -1063,7 +1126,13 @@ func (m *tuiModel) View() string {
 		return "Initializing pi-go..."
 	}
 
-	stats := m.rt.Stats()
+	// During a high-speed paste burst, avoid re-rendering Lipgloss / textarea per character.
+	if m.inPasteBurst && !m.pasteViewDirty && m.lastView != "" {
+		return m.lastView
+	}
+	m.pasteViewDirty = false
+
+	stats := m.stats
 
 	// 1. Header bar.
 	cwdShort := filepath.ToSlash(stats.CWD)
@@ -1078,6 +1147,10 @@ func (m *tuiModel) View() string {
 	// 2. Status / hint line.
 	var statusText string
 	switch {
+	case m.inPasteBurst:
+		statusText = m.styles.statusLine.Render(
+			fmt.Sprintf("Pasting... (%d bytes buffered · Esc to cancel)", m.pasteBuf.Len()),
+		)
 	case m.running:
 		elapsed := time.Since(m.runStartedAt).Round(time.Second)
 		statusText = m.styles.statusLine.Render(
@@ -1100,7 +1173,13 @@ func (m *tuiModel) View() string {
 	if m.running {
 		boxStyle = m.styles.composerBusy
 	}
-	composerBox := boxStyle.Width(max(20, m.width-2)).Render(m.composer.View())
+	var composerInner string
+	if m.inPasteBurst {
+		composerInner = m.styles.dim.Render(fmt.Sprintf("› Pasting %d bytes...", m.pasteBuf.Len()))
+	} else {
+		composerInner = m.composer.View()
+	}
+	composerBox := boxStyle.Width(max(20, m.width-2)).Render(composerInner)
 
 	// 4. Footer bar.
 	ctxPct := 0.0
@@ -1117,7 +1196,7 @@ func (m *tuiModel) View() string {
 			formatTokens(stats.TotalUsage.TotalTokens),
 		),
 	)
-	footerRight := m.styles.footerDim.Render("Ctrl+T think · Ctrl+O expand · /help")
+	footerRight := m.styles.footerDim.Render("Alt+V paste · Ctrl+T think · /help")
 
 	footerContent := footerLeft + "   " + footerMid
 	gap := m.width - lipgloss.Width(footerContent) - lipgloss.Width(footerRight) - 2
@@ -1126,7 +1205,7 @@ func (m *tuiModel) View() string {
 	}
 	footer := m.styles.footerBar.Width(m.width).Render(footerContent)
 
-	return lipgloss.JoinVertical(
+	out := lipgloss.JoinVertical(
 		lipgloss.Left,
 		header,
 		m.viewport.View(),
@@ -1134,4 +1213,6 @@ func (m *tuiModel) View() string {
 		composerBox,
 		footer,
 	)
+	m.lastView = out
+	return out
 }

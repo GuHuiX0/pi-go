@@ -5,6 +5,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"google.golang.org/genai"
@@ -130,6 +131,7 @@ func TestTUIMultiLinePasteDoesNotSplitPrompts(t *testing.T) {
 	// 1. Simulate Windows coninput unbracketed rapid paste with multiple newlines (including trailing newline).
 	m := newTUIModel(rt, "")
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	_ = m.View()
 
 	pasted := "first line\nsecond line\nthird line\n"
 	for _, r := range pasted {
@@ -138,16 +140,23 @@ func TestTUIMultiLinePasteDoesNotSplitPrompts(t *testing.T) {
 		} else {
 			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 		}
+		_ = m.View()
 	}
 	if m.running {
 		t.Fatalf("rapid multi-line paste prematurely submitted a prompt")
+	}
+
+	// Flush paste burst once quiet window passes.
+	m.lastKeyAt = time.Now().Add(-200 * time.Millisecond)
+	m.Update(pasteBurstCheckMsg{})
+	if m.inPasteBurst {
+		t.Fatalf("expected paste burst to flush after quiet window")
 	}
 	if m.composer.Value() != pasted {
 		t.Fatalf("expected full pasted text %q, got %q", pasted, m.composer.Value())
 	}
 
-	// After paste burst finishes, an intentional Enter submits as ONE prompt.
-	m.Update(pasteBurstEndMsg{seq: m.burstSeq})
+	// Intentional Enter submits as ONE prompt.
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !m.pendingEnter {
 		t.Fatalf("expected pendingEnter after intentional Enter")
@@ -160,7 +169,49 @@ func TestTUIMultiLinePasteDoesNotSplitPrompts(t *testing.T) {
 		t.Fatalf("expected single submitted user prompt, got %+v", m.items)
 	}
 
-	// 2. Simulate bracketed paste > 100 lines (beyond textarea's default MaxHeight=99).
+	// 2. Esc immediately aborts an in-progress paste burst.
+	mAbort := newTUIModel(rt, "")
+	mAbort.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	for _, r := range "abcdefg\nhijkl" {
+		if r == '\n' {
+			mAbort.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		} else {
+			mAbort.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	if !mAbort.inPasteBurst {
+		t.Fatalf("expected inPasteBurst=true")
+	}
+	mAbort.Update(tea.KeyMsg{Type: tea.KeyEscape})
+	if mAbort.inPasteBurst || mAbort.pasteBuf.Len() != 0 {
+		t.Fatalf("expected Esc to immediately cancel paste burst and clear buffer")
+	}
+
+	// 3. Large 10,000-character unbracketed paste with View() per event must stay fast (O(1) per char).
+	mBig := newTUIModel(rt, "")
+	mBig.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	_ = mBig.View()
+	chunk := strings.Repeat("0123456789abcdef\n", 600) // 10,200 chars, 600 lines
+	start := time.Now()
+	for _, r := range chunk {
+		if r == '\n' {
+			mBig.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		} else {
+			mBig.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+		_ = mBig.View()
+	}
+	mBig.lastKeyAt = time.Now().Add(-200 * time.Millisecond)
+	mBig.Update(pasteBurstCheckMsg{})
+	elapsed := time.Since(start)
+	if elapsed > 1*time.Second {
+		t.Fatalf("10k-char paste took too long: %s", elapsed)
+	}
+	if mBig.composer.Value() != chunk {
+		t.Fatalf("expected 10k-char paste length %d, got %d", len(chunk), len(mBig.composer.Value()))
+	}
+
+	// 4. Bracketed paste > 100 lines (beyond textarea's default MaxHeight=99).
 	m2 := newTUIModel(rt, "")
 	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	lines := make([]string, 150)
