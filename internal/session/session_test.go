@@ -3,6 +3,9 @@ package session
 import (
 	"context"
 	"iter"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -292,5 +295,56 @@ func TestStoreIsolatesReturnedPointers(t *testing.T) {
 		string(fresh.Contents[0].Parts[0].ThoughtSignature) != "SIG" ||
 		fresh.Contents[0].Parts[1].FunctionCall.Args["path"] != "orig.go" {
 		t.Fatalf("Store internal state was mutated through aliased pointers: %+v", fresh.Contents[0].Parts)
+	}
+}
+
+func TestEncodeCWDCollisionFreeBoundedAndPermissions(t *testing.T) {
+	// Distinct paths that previously collided must produce distinct folder names.
+	if a, b := EncodeCWD("/a/foo-bar"), EncodeCWD("/a/foo/bar"); a == b {
+		t.Fatalf("EncodeCWD collided for /a/foo-bar and /a/foo/bar: %q", a)
+	}
+	if a, b := EncodeCWD("/a/app"), EncodeCWD("/b/app"); a == b {
+		t.Fatalf("EncodeCWD collided for /a/app and /b/app: %q", a)
+	}
+
+	// Windows drive-letter case and slash style must normalize identically.
+	w1 := EncodeCWD(`C:\Users\Dev\MyRepo`)
+	w2 := EncodeCWD(`c:\Users\Dev\MyRepo`)
+	w3 := EncodeCWD(`C:/Users/Dev/MyRepo`)
+	if w1 != w2 || w1 != w3 {
+		t.Fatalf("Windows drive/slash normalization mismatch: %q vs %q vs %q", w1, w2, w3)
+	}
+
+	// Very deep paths stay bounded well below Windows MAX_PATH.
+	deep := "/root/" + strings.Repeat("nested-directory-segment/", 15) + strings.Repeat("longprojectname", 10)
+	enc := EncodeCWD(deep)
+	if len(enc) > 64 {
+		t.Fatalf("EncodeCWD length %d exceeds bound (64): %q", len(enc), enc)
+	}
+
+	// Session directory and JSONL file permissions on Unix.
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store, err := New("/tmp/priv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendContent(llm.UserContent("secret"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		dInfo, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := dInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("session dir perm too permissive: %o", perm)
+		}
+		fInfo, err := os.Stat(store.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("session file perm too permissive: %o", perm)
+		}
 	}
 }

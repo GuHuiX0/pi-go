@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -156,15 +157,64 @@ func DefaultSessionsRoot() (string, error) {
 	return filepath.Join(home, ".pi-go", "sessions"), nil
 }
 
-// EncodeCWD turns a working directory path into a filesystem-safe directory name.
+// EncodeCWD turns a working directory path into a short, collision-free, filesystem-safe
+// directory name (<slug>-<12-hex-sha256>).
 func EncodeCWD(cwd string) string {
-	clean := filepath.Clean(cwd)
-	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-", " ", "_")
-	encoded := strings.Trim(replacer.Replace(clean), "-")
-	if encoded == "" {
-		encoded = "root"
+	canon := canonicalCWD(cwd)
+	sum := sha256.Sum256([]byte(canon))
+	hashHex := hex.EncodeToString(sum[:6])
+
+	slug := sanitizeSlug(cwdSlugBase(canon), 48)
+	if slug == "" {
+		slug = "root"
 	}
-	return "--" + encoded + "--"
+	return slug + "-" + hashHex
+}
+
+func canonicalCWD(cwd string) string {
+	clean := filepath.Clean(cwd)
+	slash := strings.ReplaceAll(clean, "\\", "/")
+	if len(slash) >= 2 && slash[1] == ':' && isASCIIAlpha(slash[0]) {
+		slash = strings.ToLower(slash[:1]) + slash[1:]
+	}
+	return slash
+}
+
+func cwdSlugBase(canon string) string {
+	trimmed := strings.TrimRight(canon, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.HasSuffix(trimmed, ":") {
+		return ""
+	}
+	return trimmed
+}
+
+func sanitizeSlug(s string, maxLen int) string {
+	var b strings.Builder
+	prevSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+			prevSep = false
+		} else if !prevSep {
+			b.WriteByte('_')
+			prevSep = true
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-._")
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // ResolveSessionDir resolves the directory storing sessions for cwd.
@@ -613,10 +663,10 @@ func (s *Store) recomputeStatsLocked() {
 }
 
 func (s *Store) persistLocked(e Entry) error {
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
