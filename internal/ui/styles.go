@@ -41,6 +41,7 @@ type themeStyles struct {
 	composerIdle  lipgloss.Style
 	composerBusy  lipgloss.Style
 	statusLine    lipgloss.Style
+	itemPad       lipgloss.Style
 	dim           lipgloss.Style
 }
 
@@ -159,6 +160,8 @@ func defaultStyles() themeStyles {
 			Padding(0, 1),
 		statusLine: lipgloss.NewStyle().
 			Foreground(amber).
+			Padding(0, 1),
+		itemPad: lipgloss.NewStyle().
 			Padding(0, 1),
 		dim: lipgloss.NewStyle().
 			Foreground(subtle),

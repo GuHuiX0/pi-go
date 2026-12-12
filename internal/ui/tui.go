@@ -79,12 +79,22 @@ type chatItem struct {
 	compactRead    []string
 	compactMod     []string
 
-	// Cached rendered output for finished items.
-	cacheValid        bool
-	cacheRender       string
-	cacheWidth        int
-	cacheShowThinking bool
-	cacheExpandTools  bool
+	version uint64
+	cache   itemRenderCache
+}
+
+type itemRenderCache struct {
+	valid        bool
+	output       string
+	version      uint64
+	width        int
+	showThinking bool
+	expandTools  bool
+}
+
+func (it *chatItem) touch() {
+	it.version++
+	it.cache.valid = false
 }
 
 func (it *chatItem) isFinished() bool {
@@ -301,6 +311,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
+				m.items[i].touch()
 				break
 			}
 		}
@@ -607,16 +618,19 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		m.runLabel = "Thinking..."
 		item := m.ensureStreamingAssistant()
 		item.thought += ev.Delta
+		item.touch()
 
 	case agent.EventTextDelta:
 		m.runLabel = "Responding..."
 		item := m.ensureStreamingAssistant()
 		item.text += ev.Delta
+		item.touch()
 
 	case agent.EventAssistantEnd:
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
+				m.items[i].touch()
 				break
 			}
 		}
@@ -635,6 +649,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
 				m.items[i].toolOutput = ev.Output
+				m.items[i].touch()
 				break
 			}
 		}
@@ -654,6 +669,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 						m.items[i].toolOutput = ev.Err.Error()
 					}
 				}
+				m.items[i].touch()
 				break
 			}
 		}
@@ -669,6 +685,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemBash && !m.items[i].bashDone {
 				m.items[i].bashOutput = ev.Output
+				m.items[i].touch()
 				break
 			}
 		}
@@ -688,6 +705,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 					m.items[i].isError = true
 					m.items[i].bashOutput = ev.Err.Error()
 				}
+				m.items[i].touch()
 				break
 			}
 		}
@@ -759,6 +777,7 @@ func (m *tuiModel) loadItemsFromStore() {
 							text, isErr := llm.FunctionResponseText(fr)
 							m.items[idx].toolOutput = text
 							m.items[idx].isError = isErr
+							m.items[idx].touch()
 						}
 					}
 				}
@@ -927,36 +946,43 @@ func (m *tuiModel) renderTranscript() string {
 			m.styles.dim.Render("Tools: read, write, edit, bash"),
 			m.styles.dim.Render("Type a prompt, /help for commands, or !<cmd> to run bash."),
 		}, "\n")
-		return "\n" + lipgloss.NewStyle().Padding(0, 1).Render(welcome)
+		return "\n" + m.styles.itemPad.Render(welcome)
 	}
 
 	blocks := make([]string, 0, len(m.items))
 	for i := range m.items {
 		it := &m.items[i]
-		if it.isFinished() && it.cacheValid &&
-			it.cacheWidth == contentWidth &&
-			it.cacheShowThinking == m.showThinking &&
-			it.cacheExpandTools == m.expandTools {
-			if it.cacheRender != "" {
-				blocks = append(blocks, it.cacheRender)
+		if it.isFinished() && it.cache.valid &&
+			it.cache.version == it.version &&
+			it.cache.width == contentWidth &&
+			it.cache.showThinking == m.showThinking &&
+			it.cache.expandTools == m.expandTools {
+			if it.cache.output != "" {
+				blocks = append(blocks, it.cache.output)
 			}
 			continue
 		}
 		rendered := m.renderItem(*it, contentWidth)
+		if rendered != "" {
+			rendered = m.styles.itemPad.Render(rendered)
+		}
 		if it.isFinished() {
-			it.cacheRender = rendered
-			it.cacheWidth = contentWidth
-			it.cacheShowThinking = m.showThinking
-			it.cacheExpandTools = m.expandTools
-			it.cacheValid = true
+			it.cache = itemRenderCache{
+				valid:        true,
+				output:       rendered,
+				version:      it.version,
+				width:        contentWidth,
+				showThinking: m.showThinking,
+				expandTools:  m.expandTools,
+			}
 		} else {
-			it.cacheValid = false
+			it.cache.valid = false
 		}
 		if rendered != "" {
 			blocks = append(blocks, rendered)
 		}
 	}
-	return lipgloss.NewStyle().Padding(0, 1).Render(strings.Join(blocks, "\n\n"))
+	return strings.Join(blocks, "\n\n")
 }
 
 func (m *tuiModel) renderItem(it chatItem, width int) string {

@@ -213,11 +213,14 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 	// Seed a finished user item and render once to populate its cache.
 	m.items = append(m.items, chatItem{kind: itemUser, text: "hello"})
 	m.refreshViewport()
-	if !m.items[0].cacheValid {
+	if !m.items[0].cache.valid {
 		t.Fatalf("expected finished user item to be cached")
 	}
+	if !strings.HasPrefix(m.items[0].cache.output, " ") {
+		t.Fatalf("expected horizontal item padding to be cached per item, got %q", m.items[0].cache.output)
+	}
 	// Replace cached string with sentinel to prove streaming does not re-render finished items.
-	m.items[0].cacheRender = "SENTINEL_CACHED_USER"
+	m.items[0].cache.output = "SENTINEL_CACHED_USER"
 
 	// Rapid streaming deltas right after refresh should coalesce via viewportPending/viewportDirty.
 	_, cmd1 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventThoughtDelta, Delta: "deep reasoning"}})
@@ -243,7 +246,7 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 	if !strings.Contains(vpView, "Hello world!") {
 		t.Fatalf("expected flushed streaming text in viewport, got:\n%s", vpView)
 	}
-	if m.items[1].cacheValid {
+	if m.items[1].cache.valid {
 		t.Fatalf("streaming assistant item must not be cached before EventAssistantEnd")
 	}
 
@@ -255,8 +258,16 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 
 	// EventAssistantEnd finalizes and caches the assistant item.
 	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventAssistantEnd}})
-	if !m.items[1].isFinished() || !m.items[1].cacheValid {
+	if !m.items[1].isFinished() || !m.items[1].cache.valid {
 		t.Fatalf("expected assistant item finalized and cached after EventAssistantEnd")
+	}
+
+	// Mutating a finished item via touch() invalidates its cached render.
+	m.items[0].text = "updated prompt"
+	m.items[0].touch()
+	m.refreshViewport()
+	if !strings.Contains(m.viewport.View(), "updated prompt") || strings.Contains(m.viewport.View(), "SENTINEL_CACHED_USER") {
+		t.Fatalf("expected touch() to invalidate finished item cache:\n%s", m.viewport.View())
 	}
 
 	// Ctrl+T toggles showThinking and invalidates the cache key so thought body appears.
@@ -295,7 +306,7 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 
 	call := &genai.FunctionCall{ID: "c1", Name: "bash", Args: map[string]any{"command": "seq 1 20"}}
 	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "c1", FunctionCall: call}})
-	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cacheValid {
+	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cache.valid {
 		t.Fatalf("in-progress tool item must not be finished/cached")
 	}
 
@@ -311,7 +322,7 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 		FunctionCall: call,
 		ToolResult:   &tool.Result{Output: fullOut},
 	}})
-	if !m.items[0].isFinished() || !m.items[0].cacheValid {
+	if !m.items[0].isFinished() || !m.items[0].cache.valid {
 		t.Fatalf("completed tool item should be cached")
 	}
 	collapsed := m.viewport.View()
