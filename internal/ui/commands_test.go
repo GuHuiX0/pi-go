@@ -115,3 +115,67 @@ func TestTUIComposerAutoHeight(t *testing.T) {
 		t.Fatalf("expected prompt › only on first line, got:\n%s", view)
 	}
 }
+
+func TestTUIMultiLinePasteDoesNotSplitPrompts(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	// 1. Simulate Windows coninput unbracketed rapid paste with multiple newlines (including trailing newline).
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	pasted := "first line\nsecond line\nthird line\n"
+	for _, r := range pasted {
+		if r == '\n' {
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		} else {
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	if m.running {
+		t.Fatalf("rapid multi-line paste prematurely submitted a prompt")
+	}
+	if m.composer.Value() != pasted {
+		t.Fatalf("expected full pasted text %q, got %q", pasted, m.composer.Value())
+	}
+
+	// After paste burst finishes, an intentional Enter submits as ONE prompt.
+	m.Update(pasteBurstEndMsg{seq: m.burstSeq})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.pendingEnter {
+		t.Fatalf("expected pendingEnter after intentional Enter")
+	}
+	m.Update(submitEnterMsg{seq: m.enterSeq})
+	if !m.running {
+		t.Fatalf("expected prompt to submit after debounce")
+	}
+	if len(m.items) != 1 || m.items[0].text != strings.TrimSpace(pasted) {
+		t.Fatalf("expected single submitted user prompt, got %+v", m.items)
+	}
+
+	// 2. Simulate bracketed paste > 100 lines (beyond textarea's default MaxHeight=99).
+	m2 := newTUIModel(rt, "")
+	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	lines := make([]string, 150)
+	for i := range lines {
+		lines[i] = "line"
+	}
+	bigPaste := strings.Join(lines, "\r\n")
+	m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(bigPaste), Paste: true})
+	if m2.running {
+		t.Fatalf("bracketed paste should never submit")
+	}
+	if gotLines := strings.Count(m2.composer.Value(), "\n") + 1; gotLines != 150 {
+		t.Fatalf("expected all 150 lines preserved without truncation, got %d", gotLines)
+	}
+	if m2.composerHeight != 6 {
+		t.Fatalf("expected composer height capped at 6, got %d", m2.composerHeight)
+	}
+}

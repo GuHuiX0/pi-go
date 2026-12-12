@@ -84,6 +84,14 @@ type chatItem struct {
 type agentEventMsg struct{ ev agent.Event }
 type runFinishedMsg struct{ err error }
 type tickStatusMsg time.Time
+type submitEnterMsg struct{ seq int }
+type pasteBurstEndMsg struct{ seq int }
+
+const (
+	enterSubmitDelay  = 50 * time.Millisecond
+	pasteCharInterval = 25 * time.Millisecond
+	pasteBurstQuiet   = 80 * time.Millisecond
+)
 
 func waitStreamMsg(ch <-chan tea.Msg) tea.Cmd {
 	return func() tea.Msg {
@@ -133,6 +141,15 @@ type tuiModel struct {
 
 	lastCtrlC     time.Time
 	initialPrompt string
+
+	// Paste detection & Enter debounce (handles Windows coninput non-bracketed pastes).
+	pendingEnter bool
+	enterSeq     int
+	inPasteBurst bool
+	burstSeq     int
+	rapidRunes   int
+	lastKeyAt    time.Time
+	lastPastedCR time.Time
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -147,6 +164,8 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 	ta.ShowLineNumbers = false
 	ta.SetHeight(1)
 	ta.CharLimit = 0
+	ta.MaxHeight = 0
+	ta.MaxWidth = 0
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
 	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
 	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
@@ -212,6 +231,22 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tickStatus()
 
+	case submitEnterMsg:
+		if !m.pendingEnter || msg.seq != m.enterSeq {
+			return m, nil
+		}
+		m.pendingEnter = false
+		return m, m.commitComposer()
+
+	case pasteBurstEndMsg:
+		if msg.seq != m.burstSeq {
+			return m, nil
+		}
+		m.inPasteBurst = false
+		m.rapidRunes = 0
+		m.syncComposerHeight()
+		return m, nil
+
 	case agentEventMsg:
 		m.applyAgentEvent(msg.ev)
 		m.refreshViewport()
@@ -257,9 +292,95 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *tuiModel) schedulePasteBurstEnd() tea.Cmd {
+	m.burstSeq++
+	seq := m.burstSeq
+	return tea.Tick(pasteBurstQuiet, func(time.Time) tea.Msg {
+		return pasteBurstEndMsg{seq: seq}
+	})
+}
+
+func (m *tuiModel) commitComposer() tea.Cmd {
+	if m.running {
+		return nil
+	}
+	raw := strings.TrimSpace(m.composer.Value())
+	if raw == "" {
+		return nil
+	}
+	m.composer.Reset()
+	m.historyIdx = -1
+	m.draft = ""
+	m.syncComposerHeight()
+	m.recordHistory(raw)
+	m.followTail = true
+	return m.handleUserSubmit(raw)
+}
+
 func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	now := time.Now()
+	sinceLast := now.Sub(m.lastKeyAt)
+	m.lastKeyAt = now
+
+	// 1. True bracketed paste (Unix/macOS/VT terminals): insert verbatim, never trigger submit/shortcuts.
+	if msg.Paste {
+		if m.running {
+			return m, nil
+		}
+		m.pendingEnter = false
+		if msg.Type == tea.KeyEnter {
+			m.composer.InsertString("\n")
+		} else if len(msg.Runes) > 0 {
+			text := strings.ReplaceAll(string(msg.Runes), "\r\n", "\n")
+			text = strings.ReplaceAll(text, "\r", "\n")
+			m.composer.InsertString(text)
+		}
+		m.syncComposerHeight()
+		return m, nil
+	}
+
+	// 2. If another printable character, Tab, or Enter arrives while Enter submit is pending
+	// (Windows coninput non-bracketed paste), convert the pending Enter into a newline instead of submitting.
+	var cmds []tea.Cmd
+	if m.pendingEnter {
+		isPasteContinuation := msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace || msg.Type == tea.KeyTab ||
+			(msg.Type == tea.KeyEnter && !msg.Alt) || msg.Type == tea.KeyCtrlJ
+		if isPasteContinuation {
+			m.pendingEnter = false
+			m.inPasteBurst = true
+			m.composer.InsertString("\n")
+			m.lastPastedCR = now
+			cmds = append(cmds, m.schedulePasteBurstEnd())
+		} else {
+			m.pendingEnter = false
+		}
+	}
+
+	// 3. Track rapid rune bursts (Windows Console pastes deliver chars <25ms apart).
+	if !m.running && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace || msg.Type == tea.KeyTab) {
+		if sinceLast < pasteCharInterval {
+			m.rapidRunes++
+			if m.rapidRunes >= 4 {
+				m.inPasteBurst = true
+			}
+		} else if !m.inPasteBurst {
+			m.rapidRunes = 1
+		}
+		if m.inPasteBurst {
+			cmds = append(cmds, m.schedulePasteBurstEnd())
+		}
+	}
+
+	// Avoid doubling CRLF when a terminal emits KeyEnter followed immediately by KeyCtrlJ (\n).
+	if msg.Type == tea.KeyCtrlJ && m.inPasteBurst && now.Sub(m.lastPastedCR) < pasteCharInterval {
+		return m, tea.Batch(cmds...)
+	}
+
 	switch msg.String() {
 	case "ctrl+c":
+		m.pendingEnter = false
+		m.inPasteBurst = false
+		m.rapidRunes = 0
 		if m.running && m.cancelRun != nil {
 			m.cancelRun()
 			return m, nil
@@ -313,20 +434,27 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.running {
 			return m, nil
 		}
-		raw := strings.TrimSpace(m.composer.Value())
-		if raw == "" {
-			return m, nil
+		// Inside a paste burst, treat Enter (including trailing newlines) as a literal newline.
+		if m.inPasteBurst {
+			m.composer.InsertString("\n")
+			m.lastPastedCR = now
+			if m.composerHeight < 6 {
+				m.syncComposerHeight()
+			}
+			cmds = append(cmds, m.schedulePasteBurstEnd())
+			return m, tea.Batch(cmds...)
 		}
-		m.composer.Reset()
-		m.historyIdx = -1
-		m.draft = ""
-		m.syncComposerHeight()
-		m.recordHistory(raw)
-		m.followTail = true
-		return m, m.handleUserSubmit(raw)
+		// Debounce Enter briefly so non-bracketed multi-line pastes turn Enter into "\n" instead of splitting prompts.
+		m.pendingEnter = true
+		m.enterSeq++
+		seq := m.enterSeq
+		cmds = append(cmds, tea.Tick(enterSubmitDelay, func(time.Time) tea.Msg {
+			return submitEnterMsg{seq: seq}
+		}))
+		return m, tea.Batch(cmds...)
 
 	case "up":
-		if !m.running && m.composer.Line() == 0 && len(m.history) > 0 {
+		if !m.running && !m.inPasteBurst && m.composer.Line() == 0 && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.draft = m.composer.Value()
 				m.historyIdx = len(m.history) - 1
@@ -340,7 +468,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "down":
-		if !m.running && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
+		if !m.running && !m.inPasteBurst && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
 			if m.historyIdx < len(m.history)-1 {
 				m.historyIdx++
 				m.composer.SetValue(m.history[m.historyIdx])
@@ -362,10 +490,24 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// Preserve tabs during paste bursts.
+	if m.inPasteBurst && msg.Type == tea.KeyTab {
+		m.composer.InsertString("    ")
+		if m.composerHeight < 6 {
+			m.syncComposerHeight()
+		}
+		return m, tea.Batch(cmds...)
+	}
+
 	var cmd tea.Cmd
 	m.composer, cmd = m.composer.Update(msg)
-	m.syncComposerHeight()
-	return m, cmd
+	if cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if !m.inPasteBurst || m.composerHeight < 6 {
+		m.syncComposerHeight()
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m *tuiModel) recordHistory(entry string) {
