@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	pasteCollapseLines = 5
-	pasteCollapseChars = 400
+	pasteCollapseLines     = 5
+	pasteCollapseChars     = 400
+	viewportRedrawInterval = 33 * time.Millisecond // ~30fps cap during streaming
 )
 
 // RunTUI launches the full-screen Bubble Tea v2 interactive terminal interface.
@@ -77,6 +78,26 @@ type chatItem struct {
 	compactBefore  int
 	compactRead    []string
 	compactMod     []string
+
+	// Cached rendered output for finished items.
+	cacheValid        bool
+	cacheRender       string
+	cacheWidth        int
+	cacheShowThinking bool
+	cacheExpandTools  bool
+}
+
+func (it *chatItem) isFinished() bool {
+	switch it.kind {
+	case itemAssistant:
+		return !it.streaming
+	case itemTool:
+		return it.toolDone
+	case itemBash:
+		return it.bashDone
+	default:
+		return true
+	}
 }
 
 // --- Bubble Tea messages ---
@@ -84,6 +105,7 @@ type chatItem struct {
 type agentEventMsg struct{ ev agent.Event }
 type runFinishedMsg struct{ err error }
 type tickStatusMsg time.Time
+type flushViewportMsg struct{}
 type submitInitialMsg string
 
 func waitStreamMsg(ch <-chan tea.Msg) tea.Cmd {
@@ -139,6 +161,10 @@ type tuiModel struct {
 	lastCtrlC     time.Time
 	initialPrompt string
 	stats         agent.SessionStats
+
+	viewportDirty   bool
+	viewportPending bool
+	lastRefreshAt   time.Time
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -236,17 +262,36 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case flushViewportMsg:
+		m.viewportPending = false
+		if m.viewportDirty {
+			m.refreshViewport()
+		}
+		return m, nil
+
 	case agentEventMsg:
 		m.applyAgentEvent(msg.ev)
-		if msg.ev.Kind == agent.EventUsage || msg.ev.Kind == agent.EventAssistantEnd ||
+		if msg.ev.Kind == agent.EventAssistantEnd ||
 			msg.ev.Kind == agent.EventCompactionEnd || msg.ev.Kind == agent.EventBashEnd {
 			m.stats = m.rt.Stats()
 		}
-		m.refreshViewport()
-		if m.streamCh != nil {
-			return m, waitStreamMsg(m.streamCh)
+		var flushCmd tea.Cmd
+		switch msg.ev.Kind {
+		case agent.EventTextDelta, agent.EventThoughtDelta, agent.EventToolUpdate, agent.EventBashUpdate:
+			flushCmd = m.scheduleViewportRefresh()
+		case agent.EventUsage, agent.EventTurnStart, agent.EventTurnEnd:
+			// No transcript item changed; avoid redundant viewport rebuild.
+		default:
+			m.refreshViewport()
 		}
-		return m, nil
+		var cmds []tea.Cmd
+		if flushCmd != nil {
+			cmds = append(cmds, flushCmd)
+		}
+		if m.streamCh != nil {
+			cmds = append(cmds, waitStreamMsg(m.streamCh))
+		}
+		return m, tea.Batch(cmds...)
 
 	case runFinishedMsg:
 		m.running = false
@@ -279,8 +324,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	if !m.running {
+		prev := m.composer.Value()
 		m.composer, cmd = m.composer.Update(msg)
-		m.syncComposerHeight()
+		if m.composer.Value() != prev {
+			m.syncComposerHeight()
+		}
 	}
 	return m, cmd
 }
@@ -838,10 +886,32 @@ func (m *tuiModel) resizeLayout() {
 	}
 }
 
+func (m *tuiModel) scheduleViewportRefresh() tea.Cmd {
+	if !m.ready {
+		return nil
+	}
+	elapsed := time.Since(m.lastRefreshAt)
+	if elapsed >= viewportRedrawInterval {
+		m.refreshViewport()
+		return nil
+	}
+	m.viewportDirty = true
+	if m.viewportPending {
+		return nil
+	}
+	m.viewportPending = true
+	delay := viewportRedrawInterval - elapsed
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return flushViewportMsg{}
+	})
+}
+
 func (m *tuiModel) refreshViewport() {
 	if !m.ready {
 		return
 	}
+	m.viewportDirty = false
+	m.lastRefreshAt = time.Now()
 	content := m.renderTranscript()
 	m.viewport.SetContent(content)
 	if m.followTail {
@@ -861,8 +931,28 @@ func (m *tuiModel) renderTranscript() string {
 	}
 
 	blocks := make([]string, 0, len(m.items))
-	for _, it := range m.items {
-		if rendered := m.renderItem(it, contentWidth); rendered != "" {
+	for i := range m.items {
+		it := &m.items[i]
+		if it.isFinished() && it.cacheValid &&
+			it.cacheWidth == contentWidth &&
+			it.cacheShowThinking == m.showThinking &&
+			it.cacheExpandTools == m.expandTools {
+			if it.cacheRender != "" {
+				blocks = append(blocks, it.cacheRender)
+			}
+			continue
+		}
+		rendered := m.renderItem(*it, contentWidth)
+		if it.isFinished() {
+			it.cacheRender = rendered
+			it.cacheWidth = contentWidth
+			it.cacheShowThinking = m.showThinking
+			it.cacheExpandTools = m.expandTools
+			it.cacheValid = true
+		} else {
+			it.cacheValid = false
+		}
+		if rendered != "" {
 			blocks = append(blocks, rendered)
 		}
 	}

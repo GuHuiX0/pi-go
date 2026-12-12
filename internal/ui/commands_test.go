@@ -194,3 +194,135 @@ func TestUTF8SafeUITruncation(t *testing.T) {
 		t.Fatalf("truncateLeftRunes(maxRunes=2) invalid: %q", smallLeft)
 	}
 }
+
+func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+
+	// Seed a finished user item and render once to populate its cache.
+	m.items = append(m.items, chatItem{kind: itemUser, text: "hello"})
+	m.refreshViewport()
+	if !m.items[0].cacheValid {
+		t.Fatalf("expected finished user item to be cached")
+	}
+	// Replace cached string with sentinel to prove streaming does not re-render finished items.
+	m.items[0].cacheRender = "SENTINEL_CACHED_USER"
+
+	// Rapid streaming deltas right after refresh should coalesce via viewportPending/viewportDirty.
+	_, cmd1 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventThoughtDelta, Delta: "deep reasoning"}})
+	if !m.viewportDirty || !m.viewportPending || cmd1 == nil {
+		t.Fatalf("expected rapid delta to throttle redraw: dirty=%v pending=%v cmd=%v", m.viewportDirty, m.viewportPending, cmd1 != nil)
+	}
+	// Second rapid delta should coalesce without scheduling another flush timer.
+	_, cmd2 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "Hello "}})
+	if cmd2 != nil {
+		t.Fatalf("expected coalesced delta not to schedule duplicate flush timer")
+	}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "world!"}})
+
+	// Flush tick updates viewport with accumulated text while reusing finished item 0's cache.
+	m.Update(flushViewportMsg{})
+	if m.viewportDirty || m.viewportPending {
+		t.Fatalf("expected flushViewportMsg to clear dirty/pending flags")
+	}
+	vpView := m.viewport.View()
+	if !strings.Contains(vpView, "SENTINEL_CACHED_USER") {
+		t.Fatalf("expected finished item 0 to reuse cached render")
+	}
+	if !strings.Contains(vpView, "Hello world!") {
+		t.Fatalf("expected flushed streaming text in viewport, got:\n%s", vpView)
+	}
+	if m.items[1].cacheValid {
+		t.Fatalf("streaming assistant item must not be cached before EventAssistantEnd")
+	}
+
+	// EventUsage should not trigger viewport dirty state.
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventUsage, Usage: &llm.Usage{TotalTokens: 42}}})
+	if m.viewportDirty {
+		t.Fatalf("EventUsage should not mark viewport dirty")
+	}
+
+	// EventAssistantEnd finalizes and caches the assistant item.
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventAssistantEnd}})
+	if !m.items[1].isFinished() || !m.items[1].cacheValid {
+		t.Fatalf("expected assistant item finalized and cached after EventAssistantEnd")
+	}
+
+	// Ctrl+T toggles showThinking and invalidates the cache key so thought body appears.
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	if !m.showThinking {
+		t.Fatalf("expected Ctrl+T to enable showThinking")
+	}
+	if !strings.Contains(m.viewport.View(), "deep reasoning") {
+		t.Fatalf("expected Ctrl+T to re-render with visible thinking:\n%s", m.viewport.View())
+	}
+
+	// runFinishedMsg with context.Canceled stops running and appends notice.
+	m.Update(runFinishedMsg{err: context.Canceled})
+	if m.running {
+		t.Fatalf("expected running=false after runFinishedMsg")
+	}
+	if !strings.Contains(m.viewport.View(), "Cancelled.") {
+		t.Fatalf("expected Cancelled notice in viewport:\n%s", m.viewport.View())
+	}
+}
+
+func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m.running = true
+
+	call := &genai.FunctionCall{ID: "c1", Name: "bash", Args: map[string]any{"command": "seq 1 20"}}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "c1", FunctionCall: call}})
+	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cacheValid {
+		t.Fatalf("in-progress tool item must not be finished/cached")
+	}
+
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, "row-"+string(rune('A'+i-1)))
+	}
+	fullOut := strings.Join(lines, "\n")
+
+	m.Update(agentEventMsg{ev: agent.Event{
+		Kind:         agent.EventToolEnd,
+		CallKey:      "c1",
+		FunctionCall: call,
+		ToolResult:   &tool.Result{Output: fullOut},
+	}})
+	if !m.items[0].isFinished() || !m.items[0].cacheValid {
+		t.Fatalf("completed tool item should be cached")
+	}
+	collapsed := m.viewport.View()
+	if !strings.Contains(collapsed, "earlier lines hidden") || strings.Contains(collapsed, "row-A") {
+		t.Fatalf("expected collapsed tool snippet before Ctrl+O:\n%s", collapsed)
+	}
+
+	// Ctrl+O toggles expandTools and invalidates cached tool card.
+	m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expanded := m.viewport.View()
+	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "row-A") || !strings.Contains(expanded, "row-T") {
+		t.Fatalf("expected Ctrl+O to show full tool output:\n%s", expanded)
+	}
+}
