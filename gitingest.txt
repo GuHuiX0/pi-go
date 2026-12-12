@@ -22,6 +22,9 @@ Directory structure:
     │   │   ├── bash_windows.go
     │   │   ├── edit.go
     │   │   ├── read.go
+    │   │   ├── rename_unix.go
+    │   │   ├── rename_windows.go
+    │   │   ├── rename_windows_test.go
     │   │   ├── tool.go
     │   │   ├── tools_test.go
     │   │   ├── truncate.go
@@ -573,7 +576,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 	send := safeEmit(emit)
 
 	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
-		return fmt.Errorf("persist user message: %w", err)
+		err = fmt.Errorf("persist user message: %w", err)
+		send(Event{Kind: EventError, Err: err})
+		return err
 	}
 
 	send(Event{Kind: EventTurnStart})
@@ -644,7 +649,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
 			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
-				return fmt.Errorf("persist model turn: %w", perr)
+				perr = fmt.Errorf("persist model turn: %w", perr)
+				send(Event{Kind: EventError, Err: perr})
+				return perr
 			}
 			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
 		}
@@ -705,7 +712,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
 		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
-			return fmt.Errorf("persist tool responses: %w", perr)
+			perr = fmt.Errorf("persist tool responses: %w", perr)
+			send(Event{Kind: EventError, Err: perr})
+			return perr
 		}
 		if cancelErr != nil {
 			return cancelErr
@@ -1103,6 +1112,42 @@ func TestCancelMidStreamStripsPartialFunctionCall(t *testing.T) {
 	}
 }
 
+func TestPromptPersistenceErrorEmitsEventError(t *testing.T) {
+	dir := t.TempDir()
+	// Create a regular file where the session directory is supposed to be so persistLocked fails on MkdirAll.
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.New(dir, blocker)
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+
+	rt := NewRuntime(Config{
+		Stream: func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+			return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+		},
+		Tools: tool.DefaultRegistry(dir, ""),
+		Store: store,
+		CWD:   dir,
+		Model: "gemini-2.5-pro",
+	})
+
+	var errEvents []error
+	err = rt.Prompt(context.Background(), "hello", func(ev Event) {
+		if ev.Kind == EventError && ev.Err != nil {
+			errEvents = append(errEvents, ev.Err)
+		}
+	})
+	if err == nil {
+		t.Fatalf("expected persistence error, got nil")
+	}
+	if len(errEvents) != 1 || !strings.Contains(errEvents[0].Error(), "persist user message") {
+		t.Fatalf("expected EventError for persist user message, got %v", errEvents)
+	}
+}
+
 ================================================
 FILE: internal/agent/prompt.go
 ================================================
@@ -1242,11 +1287,19 @@ type Usage struct {
 	TotalTokens   int `json:"total_tokens"`
 }
 
+// ContextTokens returns the retained post-turn context size (prompt + visible output).
+// Gemini's ThoughtsTokenCount is billed as output but not retained in subsequent turns' prompts.
 func (u Usage) ContextTokens() int {
+	if retained := u.InputTokens + u.OutputTokens; retained > 0 {
+		return retained
+	}
 	if u.TotalTokens > 0 {
+		if u.TotalTokens > u.ThoughtTokens {
+			return u.TotalTokens - u.ThoughtTokens
+		}
 		return u.TotalTokens
 	}
-	return u.InputTokens + u.OutputTokens + u.ThoughtTokens
+	return 0
 }
 
 func (u *Usage) Add(other Usage) {
@@ -1291,7 +1344,8 @@ func Collect(
 		}
 		if n := len(res.Content.Parts); n > 0 {
 			last := res.Content.Parts[n-1]
-			if last.FunctionCall == nil && last.FunctionResponse == nil && last.Thought == thought {
+			if last.FunctionCall == nil && last.FunctionResponse == nil &&
+				last.Thought == thought && len(last.ThoughtSignature) == 0 {
 				last.Text += text
 				if len(sig) > 0 {
 					last.ThoughtSignature = append([]byte(nil), sig...)
@@ -1348,8 +1402,7 @@ func Collect(
 				continue
 			}
 			if p.FunctionCall != nil {
-				fcCopy := *p.FunctionCall
-				partCopy := &genai.Part{FunctionCall: &fcCopy}
+				partCopy := &genai.Part{FunctionCall: cloneFunctionCall(p.FunctionCall)}
 				if len(p.ThoughtSignature) > 0 {
 					partCopy.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
 				}
@@ -1503,13 +1556,157 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
 	kept := make([]*genai.Part, 0, len(c.Parts))
 	for _, p := range c.Parts {
 		if p != nil && p.FunctionCall == nil {
-			kept = append(kept, p)
+			kept = append(kept, ClonePart(p))
 		}
 	}
 	if len(kept) == 0 {
 		return nil
 	}
 	return &genai.Content{Role: c.Role, Parts: kept}
+}
+
+// CloneContent returns a deep copy of c safe to mutate independently.
+func CloneContent(c *genai.Content) *genai.Content {
+	if c == nil {
+		return nil
+	}
+	out := &genai.Content{Role: c.Role}
+	if len(c.Parts) > 0 {
+		out.Parts = make([]*genai.Part, len(c.Parts))
+		for i, p := range c.Parts {
+			out.Parts[i] = ClonePart(p)
+		}
+	}
+	return out
+}
+
+// ClonePart returns a deep copy of p safe to mutate independently.
+func ClonePart(p *genai.Part) *genai.Part {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if len(p.ThoughtSignature) > 0 {
+		cp.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
+	}
+	if p.FunctionCall != nil {
+		cp.FunctionCall = cloneFunctionCall(p.FunctionCall)
+	}
+	if p.FunctionResponse != nil {
+		cp.FunctionResponse = cloneFunctionResponse(p.FunctionResponse)
+	}
+	if p.InlineData != nil {
+		blob := *p.InlineData
+		if len(blob.Data) > 0 {
+			blob.Data = append([]byte(nil), blob.Data...)
+		}
+		cp.InlineData = &blob
+	}
+	if p.FileData != nil {
+		fd := *p.FileData
+		cp.FileData = &fd
+	}
+	if p.ExecutableCode != nil {
+		ec := *p.ExecutableCode
+		cp.ExecutableCode = &ec
+	}
+	if p.CodeExecutionResult != nil {
+		cer := *p.CodeExecutionResult
+		cp.CodeExecutionResult = &cer
+	}
+	if p.PartMetadata != nil {
+		cp.PartMetadata = cloneMap(p.PartMetadata)
+	}
+	return &cp
+}
+
+func cloneFunctionCall(fc *genai.FunctionCall) *genai.FunctionCall {
+	if fc == nil {
+		return nil
+	}
+	cp := *fc
+	if fc.Args != nil {
+		cp.Args = cloneMap(fc.Args)
+	}
+	if fc.WillContinue != nil {
+		b := *fc.WillContinue
+		cp.WillContinue = &b
+	}
+	if len(fc.PartialArgs) > 0 {
+		cp.PartialArgs = make([]*genai.PartialArg, len(fc.PartialArgs))
+		for i, pa := range fc.PartialArgs {
+			if pa != nil {
+				paCopy := *pa
+				cp.PartialArgs[i] = &paCopy
+			}
+		}
+	}
+	return &cp
+}
+
+func cloneFunctionResponse(fr *genai.FunctionResponse) *genai.FunctionResponse {
+	if fr == nil {
+		return nil
+	}
+	cp := *fr
+	if fr.Response != nil {
+		cp.Response = cloneMap(fr.Response)
+	}
+	if fr.WillContinue != nil {
+		b := *fr.WillContinue
+		cp.WillContinue = &b
+	}
+	if len(fr.Parts) > 0 {
+		cp.Parts = make([]*genai.FunctionResponsePart, len(fr.Parts))
+		for i, rp := range fr.Parts {
+			if rp != nil {
+				rpCopy := *rp
+				if rp.InlineData != nil {
+					blob := *rp.InlineData
+					if len(blob.Data) > 0 {
+						blob.Data = append([]byte(nil), blob.Data...)
+					}
+					rpCopy.InlineData = &blob
+				}
+				if rp.FileData != nil {
+					fd := *rp.FileData
+					rpCopy.FileData = &fd
+				}
+				cp.Parts[i] = &rpCopy
+			}
+		}
+	}
+	return &cp
+}
+
+func cloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneMap(x)
+	case []any:
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = cloneAny(elem)
+		}
+		return cp
+	case []string:
+		return append([]string(nil), x...)
+	case []byte:
+		return append([]byte(nil), x...)
+	default:
+		return v
+	}
 }
 
 // PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt),
@@ -1531,7 +1728,7 @@ func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 			if p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil {
 				continue
 			}
-			kept = append(kept, p)
+			kept = append(kept, ClonePart(p))
 		}
 		if len(kept) == 0 {
 			continue
@@ -1802,6 +1999,99 @@ func TestPrepareContentsForAPIRepairsUnansweredCalls(t *testing.T) {
 	trailingResps := ContentFunctionResponses(trailing[2])
 	if len(trailingResps) != 1 || trailingResps[0].ID != "fc_1" {
 		t.Fatalf("unexpected trailing synthetic responses: %+v", trailingResps)
+	}
+}
+
+func TestUsageContextTokensExcludesThinking(t *testing.T) {
+	u := Usage{
+		InputTokens:   50_000,
+		OutputTokens:  1_200,
+		ThoughtTokens: 24_000,
+		TotalTokens:   75_200,
+	}
+	if got := u.ContextTokens(); got != 51_200 {
+		t.Fatalf("ContextTokens() = %d, want 51200 (input + output without thought tokens)", got)
+	}
+	// Fallback when only TotalTokens/ThoughtTokens are populated.
+	onlyTotal := Usage{ThoughtTokens: 200, TotalTokens: 1_000}
+	if got := onlyTotal.ContextTokens(); got != 800 {
+		t.Fatalf("fallback ContextTokens() = %d, want 800", got)
+	}
+}
+
+func TestCollectSignedPartCoalescingAndDeepClone(t *testing.T) {
+	sigA := []byte("SIG_A")
+	sigB := []byte("SIG_B")
+	origArgs := map[string]any{"path": "a.go", "nested": map[string]any{"k": "v"}}
+
+	mockStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			chunks := []*genai.GenerateContentResponse{
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part1-a"}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part1-b", ThoughtSignature: sigA}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part2", ThoughtSignature: sigB}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part3"}},
+				}}}},
+				{Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content: &genai.Content{
+						Role:  genai.RoleModel,
+						Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: origArgs}}},
+					},
+				}}},
+			}
+			for _, c := range chunks {
+				if !yield(c, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	res, err := Collect(context.Background(), mockStream, "gemini-3-pro-preview", nil, nil, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(res.Content.Parts) != 4 {
+		t.Fatalf("expected 4 distinct parts (part1+sigA, part2+sigB, part3, call), got %d: %+v", len(res.Content.Parts), res.Content.Parts)
+	}
+	if res.Content.Parts[0].Text != "part1-apart1-b" || string(res.Content.Parts[0].ThoughtSignature) != "SIG_A" {
+		t.Fatalf("part 0 corrupted: %+v", res.Content.Parts[0])
+	}
+	if res.Content.Parts[1].Text != "part2" || string(res.Content.Parts[1].ThoughtSignature) != "SIG_B" {
+		t.Fatalf("part 1 corrupted: %+v", res.Content.Parts[1])
+	}
+	if res.Content.Parts[2].Text != "part3" || len(res.Content.Parts[2].ThoughtSignature) != 0 {
+		t.Fatalf("part 2 corrupted: %+v", res.Content.Parts[2])
+	}
+
+	// Mutating original stream Args map must not affect collected FunctionCall.
+	origArgs["path"] = "MUTATED"
+	origArgs["nested"].(map[string]any)["k"] = "MUTATED"
+	gotFC := res.Content.Parts[3].FunctionCall
+	if gotFC.Args["path"] != "a.go" || gotFC.Args["nested"].(map[string]any)["k"] != "v" {
+		t.Fatalf("Collect aliased FunctionCall.Args: %+v", gotFC.Args)
+	}
+
+	// PrepareContentsForAPI must isolate parts so hook mutations don't affect input.
+	input := []*genai.Content{res.Content}
+	prepared := PrepareContentsForAPI(input)
+	prepared[0].Parts[0].Text = "HOOK_MUTATED"
+	prepared[0].Parts[0].ThoughtSignature[0] = 'X'
+	prepared[0].Parts[3].FunctionCall.Args["path"] = "HOOK_MUTATED"
+	if res.Content.Parts[0].Text != "part1-apart1-b" || string(res.Content.Parts[0].ThoughtSignature) != "SIG_A" || res.Content.Parts[3].FunctionCall.Args["path"] != "a.go" {
+		t.Fatalf("PrepareContentsForAPI aliased input parts")
 	}
 }
 
@@ -2231,7 +2521,7 @@ func estimateEntryTokens(e Entry) int {
 		return EstimateContentTokens(e.Content)
 	case EntryBash:
 		if e.Bash != nil && !e.Bash.ExcludeFromContext {
-			return (len(e.Bash.Command) + len(e.Bash.Output) + 3) / 4
+			return EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
 		}
 	}
 	return 0
@@ -2448,6 +2738,9 @@ package session
 import (
 	"context"
 	"iter"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -2641,8 +2934,11 @@ func TestStoreCachedStatsMatchesRecomputed(t *testing.T) {
 		genai.NewContentFromText("answer one", genai.RoleModel),
 		"gemini-2.5-pro",
 		"stop",
-		&llm.Usage{InputTokens: 120, OutputTokens: 30, TotalTokens: 150},
+		&llm.Usage{InputTokens: 120, OutputTokens: 30, ThoughtTokens: 20_000, TotalTokens: 20_150},
 	)
+	if got := store.Stats().ContextTokens; got != 150 {
+		t.Fatalf("expected ContextTokens=150 (excluding 20k thought tokens), got %d", got)
+	}
 	check("after model with usage")
 	_, _ = store.AppendContent(llm.UserContent("follow up prompt"), "", "", nil)
 	check("after follow-up user")
@@ -2700,6 +2996,94 @@ func TestSummarizeLargeSessionFileHeadTail(t *testing.T) {
 	}
 }
 
+func TestStoreIsolatesReturnedPointers(t *testing.T) {
+	store := NewMemory("/tmp/iso")
+	orig := &genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{Text: "hello", ThoughtSignature: []byte("SIG")},
+			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: map[string]any{"path": "orig.go"}}},
+		},
+	}
+	appended, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate caller's input, returned Entry, Entries(), and BuildContext() outputs.
+	orig.Parts[0].Text = "MUTATED_ORIG"
+	orig.Parts[1].FunctionCall.Args["path"] = "MUTATED_ORIG"
+	appended.Content.Parts[0].Text = "MUTATED_APPENDED"
+
+	entries := store.Entries()
+	entries[0].Content.Parts[0].Text = "MUTATED_ENTRIES"
+	entries[0].Content.Parts[1].FunctionCall.Args["path"] = "MUTATED_ENTRIES"
+
+	view := store.BuildContext()
+	view.Contents[0].Parts[0].Text = "MUTATED_VIEW"
+	view.Contents[0].Parts[0].ThoughtSignature[0] = 'X'
+	view.Contents[0].Parts[1].FunctionCall.Args["path"] = "MUTATED_VIEW"
+
+	// Store's internal copy must remain untouched.
+	fresh := store.BuildContext()
+	if fresh.Contents[0].Parts[0].Text != "hello" ||
+		string(fresh.Contents[0].Parts[0].ThoughtSignature) != "SIG" ||
+		fresh.Contents[0].Parts[1].FunctionCall.Args["path"] != "orig.go" {
+		t.Fatalf("Store internal state was mutated through aliased pointers: %+v", fresh.Contents[0].Parts)
+	}
+}
+
+func TestEncodeCWDCollisionFreeBoundedAndPermissions(t *testing.T) {
+	// Distinct paths that previously collided must produce distinct folder names.
+	if a, b := EncodeCWD("/a/foo-bar"), EncodeCWD("/a/foo/bar"); a == b {
+		t.Fatalf("EncodeCWD collided for /a/foo-bar and /a/foo/bar: %q", a)
+	}
+	if a, b := EncodeCWD("/a/app"), EncodeCWD("/b/app"); a == b {
+		t.Fatalf("EncodeCWD collided for /a/app and /b/app: %q", a)
+	}
+
+	// Windows drive-letter case and slash style must normalize identically.
+	w1 := EncodeCWD(`C:\Users\Dev\MyRepo`)
+	w2 := EncodeCWD(`c:\Users\Dev\MyRepo`)
+	w3 := EncodeCWD(`C:/Users/Dev/MyRepo`)
+	if w1 != w2 || w1 != w3 {
+		t.Fatalf("Windows drive/slash normalization mismatch: %q vs %q vs %q", w1, w2, w3)
+	}
+
+	// Very deep paths stay bounded well below Windows MAX_PATH.
+	deep := "/root/" + strings.Repeat("nested-directory-segment/", 15) + strings.Repeat("longprojectname", 10)
+	enc := EncodeCWD(deep)
+	if len(enc) > 64 {
+		t.Fatalf("EncodeCWD length %d exceeds bound (64): %q", len(enc), enc)
+	}
+
+	// Session directory and JSONL file permissions on Unix.
+	dir := filepath.Join(t.TempDir(), "sessions")
+	store, err := New("/tmp/priv", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendContent(llm.UserContent("secret"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		dInfo, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := dInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("session dir perm too permissive: %o", perm)
+		}
+		fInfo, err := os.Stat(store.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("session file perm too permissive: %o", perm)
+		}
+	}
+}
+
 ================================================
 FILE: internal/session/store.go
 ================================================
@@ -2708,6 +3092,7 @@ package session
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2850,7 +3235,6 @@ type Store struct {
 	entries       []Entry
 	totalUsage    llm.Usage
 	contextTokens int
-	hasModelUsage bool
 }
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
@@ -2862,15 +3246,64 @@ func DefaultSessionsRoot() (string, error) {
 	return filepath.Join(home, ".pi-go", "sessions"), nil
 }
 
-// EncodeCWD turns a working directory path into a filesystem-safe directory name.
+// EncodeCWD turns a working directory path into a short, collision-free, filesystem-safe
+// directory name (<slug>-<12-hex-sha256>).
 func EncodeCWD(cwd string) string {
-	clean := filepath.Clean(cwd)
-	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-", " ", "_")
-	encoded := strings.Trim(replacer.Replace(clean), "-")
-	if encoded == "" {
-		encoded = "root"
+	canon := canonicalCWD(cwd)
+	sum := sha256.Sum256([]byte(canon))
+	hashHex := hex.EncodeToString(sum[:6])
+
+	slug := sanitizeSlug(cwdSlugBase(canon), 48)
+	if slug == "" {
+		slug = "root"
 	}
-	return "--" + encoded + "--"
+	return slug + "-" + hashHex
+}
+
+func canonicalCWD(cwd string) string {
+	clean := filepath.Clean(cwd)
+	slash := strings.ReplaceAll(clean, "\\", "/")
+	if len(slash) >= 2 && slash[1] == ':' && isASCIIAlpha(slash[0]) {
+		slash = strings.ToLower(slash[:1]) + slash[1:]
+	}
+	return slash
+}
+
+func cwdSlugBase(canon string) string {
+	trimmed := strings.TrimRight(canon, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.HasSuffix(trimmed, ":") {
+		return ""
+	}
+	return trimmed
+}
+
+func sanitizeSlug(s string, maxLen int) string {
+	var b strings.Builder
+	prevSep := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+			prevSep = false
+		} else if !prevSep {
+			b.WriteByte('_')
+			prevSep = true
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-._")
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // ResolveSessionDir resolves the directory storing sessions for cwd.
@@ -3180,7 +3613,39 @@ func (s *Store) Entries() []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := make([]Entry, len(s.entries))
-	copy(cp, s.entries)
+	for i, e := range s.entries {
+		cp[i] = cloneEntry(e)
+	}
+	return cp
+}
+
+func cloneEntry(e Entry) Entry {
+	cp := e
+	if e.Content != nil {
+		cp.Content = llm.CloneContent(e.Content)
+	}
+	if e.Usage != nil {
+		u := *e.Usage
+		cp.Usage = &u
+	}
+	if e.Bash != nil {
+		b := *e.Bash
+		cp.Bash = &b
+	}
+	if e.Compaction != nil {
+		c := *e.Compaction
+		if len(c.ReadFiles) > 0 {
+			c.ReadFiles = append([]string(nil), c.ReadFiles...)
+		}
+		if len(c.ModifiedFiles) > 0 {
+			c.ModifiedFiles = append([]string(nil), c.ModifiedFiles...)
+		}
+		cp.Compaction = &c
+	}
+	if e.Config != nil {
+		cfg := *e.Config
+		cp.Config = &cfg
+	}
 	return cp
 }
 
@@ -3195,7 +3660,7 @@ func (s *Store) AppendContent(content *genai.Content, model, stopReason string, 
 		Type:       EntryContent,
 		ID:         newID(),
 		Timestamp:  time.Now().UTC(),
-		Content:    content,
+		Content:    llm.CloneContent(content),
 		Model:      model,
 		StopReason: stopReason,
 		Usage:      uCopy,
@@ -3214,6 +3679,12 @@ func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
 
 func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
 	r := rec
+	if len(r.ReadFiles) > 0 {
+		r.ReadFiles = append([]string(nil), r.ReadFiles...)
+	}
+	if len(r.ModifiedFiles) > 0 {
+		r.ModifiedFiles = append([]string(nil), r.ModifiedFiles...)
+	}
 	return s.appendEntry(Entry{
 		Type:       EntryCompaction,
 		ID:         newID(),
@@ -3245,7 +3716,7 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 	}
 	s.entries = append(s.entries, e)
 	s.applyStatsEntryLocked(e)
-	return e, nil
+	return cloneEntry(e), nil
 }
 
 func (s *Store) applyStatsEntryLocked(e Entry) {
@@ -3258,7 +3729,6 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		}
 		if ct := entryModelContextTokens(e); ct > 0 {
 			s.contextTokens = ct
-			s.hasModelUsage = true
 			return
 		}
 		s.contextTokens += estimateEntryTokens(e)
@@ -3266,41 +3736,26 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		if e.Bash == nil || e.Bash.ExcludeFromContext {
 			return
 		}
-		if s.hasModelUsage {
-			s.contextTokens += estimateEntryTokens(e)
-		} else {
-			s.contextTokens += EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
-		}
+		s.contextTokens += estimateEntryTokens(e)
 	}
 }
 
 func (s *Store) recomputeStatsLocked() {
 	var total llm.Usage
-	lastCompIdx := -1
-	for i, e := range s.entries {
-		if e.Type == EntryCompaction && e.Compaction != nil {
-			lastCompIdx = i
-		}
+	for _, e := range s.entries {
 		if e.Type == EntryContent && e.Usage != nil {
 			total.Add(*e.Usage)
 		}
 	}
 	s.totalUsage = total
 	s.contextTokens = EstimateContextTokens(s.entries)
-	s.hasModelUsage = false
-	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
-		if entryModelContextTokens(s.entries[i]) > 0 {
-			s.hasModelUsage = true
-			break
-		}
-	}
 }
 
 func (s *Store) persistLocked(e Entry) error {
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -3373,7 +3828,7 @@ func BuildContextFromEntries(entries []Entry) ContextView {
 		switch e.Type {
 		case EntryContent:
 			if e.Content != nil {
-				view.Contents = append(view.Contents, e.Content)
+				view.Contents = append(view.Contents, llm.CloneContent(e.Content))
 			}
 		case EntryBash:
 			if e.Bash != nil && !e.Bash.ExcludeFromContext {
@@ -4111,11 +4566,15 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		return Result{}, ctx.Err()
 	}
 
+	targetPath, err := resolveWriteTarget(absPath)
+	if err != nil {
+		return Result{}, err
+	}
 	perm := os.FileMode(0o644)
-	if info, statErr := os.Stat(absPath); statErr == nil {
+	if info, statErr := os.Stat(targetPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
-	rawBytes, err := os.ReadFile(absPath)
+	rawBytes, err := os.ReadFile(targetPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -4138,7 +4597,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
-	if err := atomicWriteFile(absPath, []byte(finalBody), perm); err != nil {
+	if err := atomicWriteFile(targetPath, []byte(finalBody), perm); err != nil {
 		return Result{}, err
 	}
 
@@ -4568,6 +5027,10 @@ import (
 	"strings"
 )
 
+// readExactCountMaxFileBytes caps when ReadTool scans the remainder of a file solely to report
+// an exact total line count. Larger files stop immediately once the requested slice is read.
+var readExactCountMaxFileBytes int64 = 2 * 1024 * 1024
+
 // ReadTool reads text files with optional 1-indexed line offset and limit.
 type ReadTool struct {
 	cwd string
@@ -4659,7 +5122,10 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	}
 
 	startLine := 0
-	if args.Offset != nil && *args.Offset > 1 {
+	if args.Offset != nil {
+		if *args.Offset <= 0 {
+			return Result{}, errors.New("offset must be >= 1 (1-indexed)")
+		}
 		startLine = *args.Offset - 1
 	}
 	maxUserLines := -1
@@ -4678,37 +5144,68 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		storedPastCap  bool
 		firstLineBytes int
 		truncatedBy    string
+		hasMore        bool
+		totalKnown     = true
 	)
 
-	for {
+	// 1. Skip lines before startLine without heap-allocating skipped line strings.
+	for totalLines < startLine {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
 		}
-		line, rerr := reader.ReadString('\n')
-		if len(line) == 0 && errors.Is(rerr, io.EOF) {
+		hadData, eof, serr := skipLine(reader)
+		if serr != nil {
+			return Result{}, serr
+		}
+		if hadData {
+			totalLines++
+		}
+		if eof {
 			break
 		}
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return Result{}, rerr
-		}
+	}
 
-		// Strip trailing '\n' (and '\r' if CRLF).
-		cleanLine := strings.TrimSuffix(line, "\n")
-		cleanLine = strings.TrimSuffix(cleanLine, "\r")
-
-		lineIdx := totalLines
-		totalLines++
-
-		inRange := lineIdx >= startLine && (maxUserLines < 0 || lineIdx < startLine+maxUserLines)
-		if inRange && !storedPastCap {
-			if len(selected) == 0 {
-				firstLineBytes = len(cleanLine)
-				if firstLineBytes > DefaultMaxBytes {
-					truncatedBy = "bytes"
-					storedPastCap = true
-				}
+	// 2. Read requested window up to limit / DefaultMaxLines / DefaultMaxBytes.
+	hitEOF := false
+	if totalLines == startLine {
+		if maxUserLines == 0 {
+			_, perr := reader.Peek(1)
+			if errors.Is(perr, io.EOF) {
+				hitEOF = true
+			} else if perr != nil {
+				return Result{}, perr
+			} else {
+				hasMore = true
 			}
-			if !storedPastCap {
+		} else {
+			for {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				line, rerr := reader.ReadString('\n')
+				if len(line) == 0 && errors.Is(rerr, io.EOF) {
+					hitEOF = true
+					break
+				}
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					return Result{}, rerr
+				}
+
+				// Strip trailing '\n' (and '\r' if CRLF).
+				cleanLine := strings.TrimSuffix(line, "\n")
+				cleanLine = strings.TrimSuffix(cleanLine, "\r")
+				totalLines++
+
+				if len(selected) == 0 {
+					firstLineBytes = len(cleanLine)
+					if firstLineBytes > DefaultMaxBytes {
+						truncatedBy = "bytes"
+						storedPastCap = true
+						hasMore = true
+						break
+					}
+				}
+
 				addBytes := len(cleanLine)
 				if len(selected) > 0 {
 					addBytes++ // '\n'
@@ -4717,28 +5214,60 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 				case len(selected) >= DefaultMaxLines:
 					truncatedBy = "lines"
 					storedPastCap = true
+					hasMore = true
 				case selectedBytes+addBytes > DefaultMaxBytes:
 					truncatedBy = "bytes"
 					storedPastCap = true
+					hasMore = true
 				default:
 					selected = append(selected, cleanLine)
 					selectedBytes += addBytes
 				}
+
+				if errors.Is(rerr, io.EOF) {
+					hitEOF = true
+					break
+				}
+				if storedPastCap {
+					break
+				}
+				if maxUserLines >= 0 && len(selected) >= maxUserLines {
+					_, perr := reader.Peek(1)
+					if errors.Is(perr, io.EOF) {
+						hitEOF = true
+					} else if perr != nil {
+						return Result{}, perr
+					} else {
+						hasMore = true
+					}
+					break
+				}
 			}
 		}
+	} else {
+		hitEOF = true
+	}
 
-		if errors.Is(rerr, io.EOF) {
-			break
+	// 3. Only count remaining lines on reasonably sized files; stop early on huge files.
+	if !hitEOF && !(truncatedBy == "bytes" && len(selected) == 0) {
+		if info.Size() <= readExactCountMaxFileBytes {
+			rem, cerr := countRemainingLines(ctx, reader)
+			if cerr != nil {
+				return Result{}, cerr
+			}
+			totalLines += rem
+		} else {
+			totalKnown = false
 		}
 	}
 
-	if totalLines == 0 {
+	if totalLines == 0 && !hasMore {
 		if startLine > 0 {
 			return Result{}, fmt.Errorf("offset %d is beyond end of file (0 lines total)", startLine+1)
 		}
 		return Result{Output: ""}, nil
 	}
-	if startLine >= totalLines {
+	if !hasMore && startLine >= totalLines {
 		return Result{}, fmt.Errorf("offset %d is beyond end of file (%d lines total)", startLine+1, totalLines)
 	}
 
@@ -4757,24 +5286,42 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		endDisplay := startDisplay + len(selected) - 1
 		nextOffset := endDisplay + 1
 		var note string
-		if truncatedBy == "lines" {
-			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, nextOffset)
+		meta := map[string]any{"truncated": true}
+		if totalKnown {
+			meta["total_lines"] = totalLines
+			if truncatedBy == "lines" {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, nextOffset)
+			} else {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, FormatSize(DefaultMaxBytes), nextOffset)
+			}
 		} else {
-			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, FormatSize(DefaultMaxBytes), nextOffset)
+			meta["file_size"] = info.Size()
+			if truncatedBy == "lines" {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of large file (%s). Use offset=%d to continue.]", startDisplay, endDisplay, FormatSize(int(info.Size())), nextOffset)
+			} else {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of large file (%s) (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, FormatSize(int(info.Size())), FormatSize(DefaultMaxBytes), nextOffset)
+			}
 		}
 		return Result{
 			Output: content + note,
-			Meta:   map[string]any{"truncated": true, "total_lines": totalLines},
+			Meta:   meta,
 		}, nil
 	}
 
-	if maxUserLines >= 0 && startLine+len(selected) < totalLines {
-		remaining := totalLines - (startLine + len(selected))
+	if maxUserLines >= 0 && hasMore {
 		nextOffset := startLine + len(selected) + 1
-		note := fmt.Sprintf("\n\n[%d more lines in file. Use offset=%d to continue.]", remaining, nextOffset)
+		if totalKnown {
+			remaining := totalLines - (startLine + len(selected))
+			note := fmt.Sprintf("\n\n[%d more lines in file. Use offset=%d to continue.]", remaining, nextOffset)
+			return Result{
+				Output: content + note,
+				Meta:   map[string]any{"total_lines": totalLines},
+			}, nil
+		}
+		note := fmt.Sprintf("\n\n[More lines remain in large file (%s). Use offset=%d to continue.]", FormatSize(int(info.Size())), nextOffset)
 		return Result{
 			Output: content + note,
-			Meta:   map[string]any{"total_lines": totalLines},
+			Meta:   map[string]any{"file_size": info.Size()},
 		}, nil
 	}
 
@@ -4782,6 +5329,180 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		Output: content,
 		Meta:   map[string]any{"total_lines": totalLines},
 	}, nil
+}
+
+func skipLine(r *bufio.Reader) (hadData bool, eof bool, err error) {
+	for {
+		slice, rerr := r.ReadSlice('\n')
+		if len(slice) > 0 {
+			hadData = true
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			return hadData, true, nil
+		}
+		return hadData, false, rerr
+	}
+}
+
+func countRemainingLines(ctx context.Context, r io.Reader) (int, error) {
+	buf := make([]byte, 32*1024)
+	lines := 0
+	var lastByte byte
+	readAny := false
+	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			readAny = true
+			lines += bytes.Count(buf[:n], []byte{'\n'})
+			lastByte = buf[n-1]
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if readAny && lastByte != '\n' {
+		lines++
+	}
+	return lines, nil
+}
+
+================================================
+FILE: internal/tool/rename_unix.go
+================================================
+//go:build !windows
+
+package tool
+
+import "os"
+
+func renameWithRetry(oldPath, newPath string) error {
+	return os.Rename(oldPath, newPath)
+}
+
+================================================
+FILE: internal/tool/rename_windows.go
+================================================
+//go:build windows
+
+package tool
+
+import (
+	"errors"
+	"os"
+	"syscall"
+	"time"
+)
+
+const (
+	errSharingViolation syscall.Errno = 32
+	errLockViolation    syscall.Errno = 33
+)
+
+var (
+	osRename          = os.Rename
+	renameRetryDelays = []time.Duration{
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+		160 * time.Millisecond,
+	}
+)
+
+func isTransientRenameError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == syscall.ERROR_ACCESS_DENIED ||
+			errno == errSharingViolation ||
+			errno == errLockViolation
+	}
+	return false
+}
+
+// renameWithRetry retries transient Windows sharing/access errors (e.g. Defender, git, gopls)
+// when atomically replacing an existing file.
+func renameWithRetry(oldPath, newPath string) error {
+	err := osRename(oldPath, newPath)
+	for _, delay := range renameRetryDelays {
+		if !isTransientRenameError(err) {
+			return err
+		}
+		time.Sleep(delay)
+		err = osRename(oldPath, newPath)
+	}
+	return err
+}
+
+================================================
+FILE: internal/tool/rename_windows_test.go
+================================================
+//go:build windows
+
+package tool
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestRenameWithRetryRecoversTransientSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.tmp")
+	dst := filepath.Join(dir, "dst.txt")
+	if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origRename := osRename
+	origDelays := renameRetryDelays
+	defer func() {
+		osRename = origRename
+		renameRetryDelays = origDelays
+	}()
+
+	renameRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	attempts := 0
+	osRename = func(oldPath, newPath string) error {
+		attempts++
+		if attempts <= 2 {
+			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: errSharingViolation}
+		}
+		return origRename(oldPath, newPath)
+	}
+
+	if err := renameWithRetry(src, dst); err != nil {
+		t.Fatalf("renameWithRetry failed: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new" {
+		t.Fatalf("expected dst content 'new', got %q", string(got))
+	}
 }
 
 ================================================
@@ -4792,9 +5513,11 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -4933,7 +5656,7 @@ func newFileLocker() *fileLocker {
 }
 
 func (fl *fileLocker) Lock(path string) func() {
-	key := filepath.Clean(path)
+	key := canonicalLockKey(path)
 	fl.mu.Lock()
 	m, ok := fl.locks[key]
 	if !ok {
@@ -4946,10 +5669,78 @@ func (fl *fileLocker) Lock(path string) func() {
 	return m.Unlock
 }
 
-// atomicWriteFile writes data to a temporary file in the same directory, fsyncs it,
-// and atomically replaces path via os.Rename so crashes cannot leave a half-written file.
+// canonicalLockKey normalizes symlinks and case-insensitive OS paths so aliases share one mutex.
+func canonicalLockKey(path string) string {
+	key := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		key = resolved
+	} else if target, err := resolveWriteTarget(key); err == nil {
+		if dirResolved, derr := filepath.EvalSymlinks(filepath.Dir(target)); derr == nil {
+			key = filepath.Join(dirResolved, filepath.Base(target))
+		} else {
+			key = target
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+// resolveWriteTarget follows symlinks (including dangling symlink chains) so atomic writes
+// update the symlink target rather than replacing the symlink itself with a regular file.
+func resolveWriteTarget(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	cur := path
+	for i := 0; i < 40; i++ {
+		li, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return cur, nil
+			}
+			return "", lerr
+		}
+		if li.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		target, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return "", rerr
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
+	}
+	return "", fmt.Errorf("too many symlink hops resolving %s", path)
+}
+
+// atomicWriteFile writes data to a temporary file in the target's directory, fsyncs it,
+// and atomically replaces the target via rename so crashes cannot leave a half-written file
+// and existing symlinks are preserved.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
+	targetPath, err := resolveWriteTarget(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".pi-tmp-*")
 	if err != nil {
 		return err
@@ -4977,7 +5768,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameWithRetry(tmpPath, targetPath); err != nil {
 		return err
 	}
 	cleanup = false
@@ -4995,6 +5786,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -5229,6 +6021,138 @@ func TestBashTimeoutAndCancel(t *testing.T) {
 	}
 }
 
+func TestAtomicWriteAndEditPreserveSymlinksAndLockAliases(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(realDir, "Target.txt")
+	if err := os.WriteFile(realFile, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case-insensitive OS lock key normalization.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		upper := filepath.Join(realDir, "TARGET.TXT")
+		if canonicalLockKey(realFile) != canonicalLockKey(upper) {
+			t.Fatalf("expected identical lock keys for case aliases: %q vs %q", canonicalLockKey(realFile), canonicalLockKey(upper))
+		}
+	}
+
+	linkPath := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(realFile, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("os.Symlink requires elevated privileges or Developer Mode on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	if canonicalLockKey(realFile) != canonicalLockKey(linkPath) {
+		t.Fatalf("expected symlink and target to share lock key: %q vs %q", canonicalLockKey(realFile), canonicalLockKey(linkPath))
+	}
+
+	reg := DefaultRegistry(dir, "")
+
+	// Edit through symlink must update target while keeping linkPath a symlink.
+	if _, err := reg.Execute(context.Background(), "edit", json.RawMessage(`{"path":"link.txt","edits":[{"oldText":"world","newText":"symlink"}]}`), nil); err != nil {
+		t.Fatalf("edit via symlink: %v", err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("edit replaced symlink with regular file")
+	}
+	got, err := os.ReadFile(realFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "hello symlink\n" {
+		t.Fatalf("target file not updated: %q", string(got))
+	}
+
+	// Write through symlink must also preserve symlink.
+	if _, err := reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"link.txt","content":"rewritten\n"}`), nil); err != nil {
+		t.Fatalf("write via symlink: %v", err)
+	}
+	info, err = os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("write replaced symlink with regular file")
+	}
+	got, err = os.ReadFile(realFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "rewritten\n" {
+		t.Fatalf("target file not rewritten: %q", string(got))
+	}
+}
+
+func TestReadToolOffsetValidationAndLargeFileEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	var sb strings.Builder
+	for i := 1; i <= 500; i++ {
+		sb.WriteString("payload-line-for-read-early-stop-test-0123456789\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. offset <= 0 must be rejected explicitly.
+	for _, raw := range []string{`{"path":"big.log","offset":0}`, `{"path":"big.log","offset":-3}`} {
+		if _, err := reg.Execute(context.Background(), "read", json.RawMessage(raw), nil); err == nil {
+			t.Fatalf("expected error for %s, got nil", raw)
+		}
+	}
+
+	// 2. Normal file size reports exact total lines.
+	res, err := reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":1,"limit":3}`), nil)
+	if err != nil {
+		t.Fatalf("read exact failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "497 more lines in file. Use offset=4 to continue.") {
+		t.Fatalf("expected exact remaining count, got:\n%s", res.Output)
+	}
+	if res.Meta["total_lines"] != 500 {
+		t.Fatalf("expected Meta total_lines=500, got %+v", res.Meta)
+	}
+
+	// 3. Large file (> readExactCountMaxFileBytes) skips scanning the remainder.
+	origCap := readExactCountMaxFileBytes
+	readExactCountMaxFileBytes = 1024
+	defer func() { readExactCountMaxFileBytes = origCap }()
+
+	res, err = reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":2,"limit":2}`), nil)
+	if err != nil {
+		t.Fatalf("read large file failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "More lines remain in large file") || !strings.Contains(res.Output, "offset=4") {
+		t.Fatalf("expected large-file continuation hint, got:\n%s", res.Output)
+	}
+	if _, hasTotal := res.Meta["total_lines"]; hasTotal {
+		t.Fatalf("large file early stop should not claim exact total_lines: %+v", res.Meta)
+	}
+	if _, hasSize := res.Meta["file_size"]; !hasSize {
+		t.Fatalf("expected file_size metadata on large file: %+v", res.Meta)
+	}
+
+	// 4. Reading through the end of a large file still completes cleanly without false "more lines".
+	res, err = reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":499,"limit":5}`), nil)
+	if err != nil {
+		t.Fatalf("read tail of large file failed: %v", err)
+	}
+	if strings.Contains(res.Output, "More lines remain") {
+		t.Fatalf("unexpected continuation hint at EOF:\n%s", res.Output)
+	}
+}
+
 ================================================
 FILE: internal/tool/truncate.go
 ================================================
@@ -5442,7 +6366,11 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 		return Result{}, ctx.Err()
 	}
 
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+	targetPath, err := resolveWriteTarget(absPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return Result{}, fmt.Errorf("create parent directories: %w", err)
 	}
 	if ctx.Err() != nil {
@@ -5450,10 +6378,10 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	}
 
 	perm := os.FileMode(0o644)
-	if info, err := os.Stat(absPath); err == nil {
+	if info, err := os.Stat(targetPath); err == nil {
 		perm = info.Mode().Perm()
 	}
-	if err := atomicWriteFile(absPath, []byte(args.Content), perm); err != nil {
+	if err := atomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
 	}
 
@@ -5793,9 +6721,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -6126,6 +7056,139 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 	expanded := m.viewport.View()
 	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "row-A") || !strings.Contains(expanded, "row-T") {
 		t.Fatalf("expected Ctrl+O to show full tool output:\n%s", expanded)
+	}
+}
+
+func TestTUIRunFinishedShowsUnemittedErrorWithoutDuplicating(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	// Case 1: runFinishedMsg carries a non-cancel error with no prior EventError -> must show notice.
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.Update(runFinishedMsg{err: errors.New("disk full")})
+	if !strings.Contains(m.viewport.View(), "disk full") {
+		t.Fatalf("expected fallback error notice in viewport, got:\n%s", m.viewport.View())
+	}
+
+	// Case 2: EventError already shown before runFinishedMsg -> must not duplicate.
+	m2 := newTUIModel(rt, "")
+	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m2.running = true
+	errBoom := errors.New("boom once")
+	m2.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventError, Err: errBoom}})
+	m2.Update(runFinishedMsg{err: errBoom})
+	count := 0
+	for _, it := range m2.items {
+		if it.kind == itemNotice && it.isError && strings.Contains(it.text, "boom once") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly 1 error notice, got %d", count)
+	}
+}
+
+func TestTUIPasteExpansionSinglePassDeterministic(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Paste #1 literally contains Paste #2's placeholder token and Paste #1's own placeholder token.
+	paste1 := "line1\nline2\nline3\n[Pasted #2 · 6 lines]\n[Pasted #1 · 6 lines]\nline6"
+	paste2 := "a\nb\nc\nd\ne\nf"
+
+	m.Update(tea.PasteMsg{Content: paste1})
+	m.composer.InsertString(" | ")
+	m.Update(tea.PasteMsg{Content: paste2})
+
+	for i := 0; i < 20; i++ {
+		got := m.expandPastes(m.composer.Value())
+		want := paste1 + " | " + paste2
+		if got != want {
+			t.Fatalf("iteration %d: expandPastes self/cross-expanded:\ngot:  %q\nwant: %q", i, got, want)
+		}
+	}
+}
+
+func TestTUIStopActiveRunUnblocksFullStreamChannel(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	cancelled := make(chan struct{})
+	m.startAsyncRun("Busy...", func(ctx context.Context, emit func(agent.Event)) error {
+		// Overflow the 128-item channel with nobody reading; stopActiveRun must unblock and cancel cleanly.
+		for i := 0; i < 300; i++ {
+			emit(agent.Event{Kind: agent.EventTextDelta, Delta: "x"})
+		}
+		<-ctx.Done()
+		close(cancelled)
+		return ctx.Err()
+	})
+
+	// Give goroutine time to fill the buffer and block on emit.
+	time.Sleep(20 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		m.stopActiveRun()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("stopActiveRun hung waiting on blocked stream goroutine")
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatalf("expected active run context to be cancelled on exit")
+	}
+}
+
+func TestWrapLineUsesCellWidthAndWrapsTabs(t *testing.T) {
+	// Tab-indented line has len=28 <= 30, but terminal cell width > 30 so it must wrap.
+	tabbed := "\t\t\t\t\t\t" + "0123456789012345678901"
+	wrapped := wrapLine(tabbed, 30)
+	if !strings.Contains(wrapped, "\n") {
+		t.Fatalf("expected tab-indented line to wrap at width 30, got %q", wrapped)
+	}
+	for _, line := range strings.Split(wrapped, "\n") {
+		if w := lipgloss.Width(line); w > 30 {
+			t.Fatalf("wrapped line exceeds width 30 (got %d): %q", w, line)
+		}
+	}
+
+	// Short CJK line: byte length (36) > width (30), but cell width (24) <= 30 -> returned unchanged without wrapping.
+	cjk := "中文测试文本一共十二个字" // 12 runes, 36 bytes, 24 display cells
+	if got := wrapLine(cjk, 30); got != cjk {
+		t.Fatalf("expected CJK line within cell width 30 to stay unwrapped, got %q", got)
 	}
 }
 
@@ -6464,7 +7527,15 @@ func (st themeStyles) renderMarkdownLight(text string, width int) string {
 }
 
 func wrapLine(s string, width int) string {
-	if width <= 10 || len(s) <= width {
+	if width <= 10 {
+		return s
+	}
+	measured := s
+	if strings.ContainsRune(s, '\t') {
+		// Expand tabs conservatively (8-col terminal tab stops) before deciding whether wrapping is needed.
+		measured = strings.ReplaceAll(s, "\t", "        ")
+	}
+	if lipgloss.Width(measured) <= width {
 		return s
 	}
 	return lipgloss.NewStyle().Width(width).Render(s)
@@ -6481,6 +7552,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -6504,7 +7576,9 @@ const (
 
 // RunTUI launches the full-screen Bubble Tea v2 interactive terminal interface.
 func RunTUI(rt *agent.Runtime, initialPrompt string) error {
-	p := tea.NewProgram(newTUIModel(rt, initialPrompt))
+	m := newTUIModel(rt, initialPrompt)
+	defer m.stopActiveRun()
+	p := tea.NewProgram(m)
 	_, err := p.Run()
 	return err
 }
@@ -6629,18 +7703,22 @@ type tuiModel struct {
 	expandTools  bool
 	followTail   bool
 
-	running      bool
-	runLabel     string
-	runStartedAt time.Time
-	cancelRun    context.CancelFunc
-	streamCh     chan tea.Msg
+	running       bool
+	runLabel      string
+	runStartedAt  time.Time
+	runErrorShown bool
+	cancelRun     context.CancelFunc
+	runDone       chan struct{}
+	streamCh      chan tea.Msg
+	quitCh        chan struct{}
+	quitOnce      sync.Once
 
 	history    []string
 	historyIdx int
 	draft      string
 
-	// Collapsed long paste attachments: token (e.g. "[Pasted #1 · 120 lines]") -> full text.
-	pastes   map[string]string
+	// Collapsed long paste attachments stored in deterministic insertion order.
+	pastes   []pasteEntry
 	pasteSeq int
 
 	lastCtrlC     time.Time
@@ -6650,6 +7728,11 @@ type tuiModel struct {
 	viewportDirty   bool
 	viewportPending bool
 	lastRefreshAt   time.Time
+}
+
+type pasteEntry struct {
+	token   string
+	content string
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -6689,7 +7772,7 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 		spinner:        sp,
 		followTail:     true,
 		historyIdx:     -1,
-		pastes:         make(map[string]string),
+		quitCh:         make(chan struct{}),
 		initialPrompt:  strings.TrimSpace(initialPrompt),
 		stats:          rt.Stats(),
 	}
@@ -6782,7 +7865,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		m.runLabel = ""
 		m.cancelRun = nil
+		m.runDone = nil
 		m.streamCh = nil
+		errShown := m.runErrorShown
+		m.runErrorShown = false
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
@@ -6790,8 +7876,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 		}
-		if msg.err != nil && errors.Is(msg.err, context.Canceled) {
-			m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+			} else if !errShown {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: msg.err.Error(), isError: true})
+			}
 		}
 		m.stats = m.rt.Stats()
 		m.composer.Focus()
@@ -6837,10 +7927,7 @@ func (m *tuiModel) insertPastedText(raw string) {
 		} else {
 			token = fmt.Sprintf("[Pasted #%d · %d chars]", m.pasteSeq, len([]rune(text)))
 		}
-		if m.pastes == nil {
-			m.pastes = make(map[string]string)
-		}
-		m.pastes[token] = text
+		m.pastes = append(m.pastes, pasteEntry{token: token, content: text})
 		m.composer.InsertString(token)
 	} else {
 		m.composer.InsertString(text)
@@ -6852,18 +7939,18 @@ func (m *tuiModel) expandPastes(raw string) string {
 	if len(m.pastes) == 0 {
 		return raw
 	}
-	out := raw
-	for token, content := range m.pastes {
-		out = strings.ReplaceAll(out, token, content)
+	pairs := make([]string, 0, len(m.pastes)*2)
+	for _, p := range m.pastes {
+		pairs = append(pairs, p.token, p.content)
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
 func (m *tuiModel) clearComposer() {
 	m.composer.Reset()
 	m.historyIdx = -1
 	m.draft = ""
-	clear(m.pastes)
+	m.pastes = nil
 	m.pasteSeq = 0
 	m.syncComposerHeight()
 }
@@ -6949,7 +8036,8 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			} else if m.historyIdx > 0 {
 				m.historyIdx--
 			}
-			clear(m.pastes)
+			m.pastes = nil
+			m.pasteSeq = 0
 			m.composer.SetValue(m.history[m.historyIdx])
 			m.composer.CursorEnd()
 			m.syncComposerHeight()
@@ -7038,23 +8126,56 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan tea.Msg, 128)
+	done := make(chan struct{})
+	quitCh := m.quitCh
 
 	m.running = true
 	m.runLabel = label
 	m.runStartedAt = time.Now()
+	m.runErrorShown = false
 	m.cancelRun = cancel
+	m.runDone = done
 	m.streamCh = ch
 	m.composer.Blur()
 
+	sendMsg := func(msg tea.Msg) {
+		if quitCh == nil {
+			ch <- msg
+			return
+		}
+		select {
+		case ch <- msg:
+		case <-quitCh:
+		}
+	}
+
 	go func() {
+		defer close(done)
 		defer close(ch)
 		err := fn(ctx, func(ev agent.Event) {
-			ch <- agentEventMsg{ev: ev}
+			sendMsg(agentEventMsg{ev: ev})
 		})
-		ch <- runFinishedMsg{err: err}
+		sendMsg(runFinishedMsg{err: err})
 	}()
 
 	return tea.Batch(m.spinner.Tick, tickStatus(), waitStreamMsg(ch))
+}
+
+func (m *tuiModel) stopActiveRun() {
+	m.quitOnce.Do(func() {
+		if m.quitCh != nil {
+			close(m.quitCh)
+		}
+	})
+	if m.cancelRun != nil {
+		m.cancelRun()
+	}
+	if m.runDone != nil {
+		select {
+		case <-m.runDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
@@ -7179,6 +8300,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 				if ev.Err != nil {
 					m.items[i].isError = true
 					m.items[i].bashOutput = ev.Err.Error()
+					m.runErrorShown = true
 				}
 				m.items[i].touch()
 				break
@@ -7190,6 +8312,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventCompactionEnd:
 		if ev.Err != nil {
+			m.runErrorShown = true
 			m.items = append(m.items, chatItem{
 				kind:    itemNotice,
 				text:    "Compaction failed: " + ev.Err.Error(),
@@ -7207,6 +8330,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventError:
 		if ev.Err != nil {
+			m.runErrorShown = true
 			m.items = append(m.items, chatItem{
 				kind:    itemNotice,
 				text:    ev.Err.Error(),
@@ -7751,4 +8875,3 @@ go build -o pi.exe ./cmd/pi
 
 - **Add a tool**: implement `tool.Tool` and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
-
