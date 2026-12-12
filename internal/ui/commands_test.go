@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"strings"
 	"testing"
@@ -335,5 +336,43 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 	expanded := m.viewport.View()
 	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "row-A") || !strings.Contains(expanded, "row-T") {
 		t.Fatalf("expected Ctrl+O to show full tool output:\n%s", expanded)
+	}
+}
+
+func TestTUIRunFinishedShowsUnemittedErrorWithoutDuplicating(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	// Case 1: runFinishedMsg carries a non-cancel error with no prior EventError -> must show notice.
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.Update(runFinishedMsg{err: errors.New("disk full")})
+	if !strings.Contains(m.viewport.View(), "disk full") {
+		t.Fatalf("expected fallback error notice in viewport, got:\n%s", m.viewport.View())
+	}
+
+	// Case 2: EventError already shown before runFinishedMsg -> must not duplicate.
+	m2 := newTUIModel(rt, "")
+	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m2.running = true
+	errBoom := errors.New("boom once")
+	m2.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventError, Err: errBoom}})
+	m2.Update(runFinishedMsg{err: errBoom})
+	count := 0
+	for _, it := range m2.items {
+		if it.kind == itemNotice && it.isError && strings.Contains(it.text, "boom once") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly 1 error notice, got %d", count)
 	}
 }

@@ -297,7 +297,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 	send := safeEmit(emit)
 
 	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
-		return fmt.Errorf("persist user message: %w", err)
+		err = fmt.Errorf("persist user message: %w", err)
+		send(Event{Kind: EventError, Err: err})
+		return err
 	}
 
 	send(Event{Kind: EventTurnStart})
@@ -368,7 +370,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
 			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
-				return fmt.Errorf("persist model turn: %w", perr)
+				perr = fmt.Errorf("persist model turn: %w", perr)
+				send(Event{Kind: EventError, Err: perr})
+				return perr
 			}
 			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
 		}
@@ -429,7 +433,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
 		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
-			return fmt.Errorf("persist tool responses: %w", perr)
+			perr = fmt.Errorf("persist tool responses: %w", perr)
+			send(Event{Kind: EventError, Err: perr})
+			return perr
 		}
 		if cancelErr != nil {
 			return cancelErr

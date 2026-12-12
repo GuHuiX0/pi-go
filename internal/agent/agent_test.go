@@ -315,3 +315,39 @@ func TestCancelMidStreamStripsPartialFunctionCall(t *testing.T) {
 		t.Fatalf("follow-up Prompt failed: %v", err)
 	}
 }
+
+func TestPromptPersistenceErrorEmitsEventError(t *testing.T) {
+	dir := t.TempDir()
+	// Create a regular file where the session directory is supposed to be so persistLocked fails on MkdirAll.
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.New(dir, blocker)
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+
+	rt := NewRuntime(Config{
+		Stream: func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+			return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+		},
+		Tools: tool.DefaultRegistry(dir, ""),
+		Store: store,
+		CWD:   dir,
+		Model: "gemini-2.5-pro",
+	})
+
+	var errEvents []error
+	err = rt.Prompt(context.Background(), "hello", func(ev Event) {
+		if ev.Kind == EventError && ev.Err != nil {
+			errEvents = append(errEvents, ev.Err)
+		}
+	})
+	if err == nil {
+		t.Fatalf("expected persistence error, got nil")
+	}
+	if len(errEvents) != 1 || !strings.Contains(errEvents[0].Error(), "persist user message") {
+		t.Fatalf("expected EventError for persist user message, got %v", errEvents)
+	}
+}

@@ -154,11 +154,12 @@ type tuiModel struct {
 	expandTools  bool
 	followTail   bool
 
-	running      bool
-	runLabel     string
-	runStartedAt time.Time
-	cancelRun    context.CancelFunc
-	streamCh     chan tea.Msg
+	running       bool
+	runLabel      string
+	runStartedAt  time.Time
+	runErrorShown bool
+	cancelRun     context.CancelFunc
+	streamCh      chan tea.Msg
 
 	history    []string
 	historyIdx int
@@ -308,6 +309,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runLabel = ""
 		m.cancelRun = nil
 		m.streamCh = nil
+		errShown := m.runErrorShown
+		m.runErrorShown = false
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
@@ -315,8 +318,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 		}
-		if msg.err != nil && errors.Is(msg.err, context.Canceled) {
-			m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+			} else if !errShown {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: msg.err.Error(), isError: true})
+			}
 		}
 		m.stats = m.rt.Stats()
 		m.composer.Focus()
@@ -567,6 +574,7 @@ func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit
 	m.running = true
 	m.runLabel = label
 	m.runStartedAt = time.Now()
+	m.runErrorShown = false
 	m.cancelRun = cancel
 	m.streamCh = ch
 	m.composer.Blur()
@@ -704,6 +712,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 				if ev.Err != nil {
 					m.items[i].isError = true
 					m.items[i].bashOutput = ev.Err.Error()
+					m.runErrorShown = true
 				}
 				m.items[i].touch()
 				break
@@ -715,6 +724,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventCompactionEnd:
 		if ev.Err != nil {
+			m.runErrorShown = true
 			m.items = append(m.items, chatItem{
 				kind:    itemNotice,
 				text:    "Compaction failed: " + ev.Err.Error(),
@@ -732,6 +742,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventError:
 		if ev.Err != nil {
+			m.runErrorShown = true
 			m.items = append(m.items, chatItem{
 				kind:    itemNotice,
 				text:    ev.Err.Error(),
