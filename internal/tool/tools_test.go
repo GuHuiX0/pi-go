@@ -312,3 +312,63 @@ func TestAtomicWriteAndEditPreserveSymlinksAndLockAliases(t *testing.T) {
 		t.Fatalf("target file not rewritten: %q", string(got))
 	}
 }
+
+func TestReadToolOffsetValidationAndLargeFileEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	var sb strings.Builder
+	for i := 1; i <= 500; i++ {
+		sb.WriteString("payload-line-for-read-early-stop-test-0123456789\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. offset <= 0 must be rejected explicitly.
+	for _, raw := range []string{`{"path":"big.log","offset":0}`, `{"path":"big.log","offset":-3}`} {
+		if _, err := reg.Execute(context.Background(), "read", json.RawMessage(raw), nil); err == nil {
+			t.Fatalf("expected error for %s, got nil", raw)
+		}
+	}
+
+	// 2. Normal file size reports exact total lines.
+	res, err := reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":1,"limit":3}`), nil)
+	if err != nil {
+		t.Fatalf("read exact failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "497 more lines in file. Use offset=4 to continue.") {
+		t.Fatalf("expected exact remaining count, got:\n%s", res.Output)
+	}
+	if res.Meta["total_lines"] != 500 {
+		t.Fatalf("expected Meta total_lines=500, got %+v", res.Meta)
+	}
+
+	// 3. Large file (> readExactCountMaxFileBytes) skips scanning the remainder.
+	origCap := readExactCountMaxFileBytes
+	readExactCountMaxFileBytes = 1024
+	defer func() { readExactCountMaxFileBytes = origCap }()
+
+	res, err = reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":2,"limit":2}`), nil)
+	if err != nil {
+		t.Fatalf("read large file failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "More lines remain in large file") || !strings.Contains(res.Output, "offset=4") {
+		t.Fatalf("expected large-file continuation hint, got:\n%s", res.Output)
+	}
+	if _, hasTotal := res.Meta["total_lines"]; hasTotal {
+		t.Fatalf("large file early stop should not claim exact total_lines: %+v", res.Meta)
+	}
+	if _, hasSize := res.Meta["file_size"]; !hasSize {
+		t.Fatalf("expected file_size metadata on large file: %+v", res.Meta)
+	}
+
+	// 4. Reading through the end of a large file still completes cleanly without false "more lines".
+	res, err = reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"big.log","offset":499,"limit":5}`), nil)
+	if err != nil {
+		t.Fatalf("read tail of large file failed: %v", err)
+	}
+	if strings.Contains(res.Output, "More lines remain") {
+		t.Fatalf("unexpected continuation hint at EOF:\n%s", res.Output)
+	}
+}

@@ -12,6 +12,10 @@ import (
 	"strings"
 )
 
+// readExactCountMaxFileBytes caps when ReadTool scans the remainder of a file solely to report
+// an exact total line count. Larger files stop immediately once the requested slice is read.
+var readExactCountMaxFileBytes int64 = 2 * 1024 * 1024
+
 // ReadTool reads text files with optional 1-indexed line offset and limit.
 type ReadTool struct {
 	cwd string
@@ -103,7 +107,10 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	}
 
 	startLine := 0
-	if args.Offset != nil && *args.Offset > 1 {
+	if args.Offset != nil {
+		if *args.Offset <= 0 {
+			return Result{}, errors.New("offset must be >= 1 (1-indexed)")
+		}
 		startLine = *args.Offset - 1
 	}
 	maxUserLines := -1
@@ -122,37 +129,68 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		storedPastCap  bool
 		firstLineBytes int
 		truncatedBy    string
+		hasMore        bool
+		totalKnown     = true
 	)
 
-	for {
+	// 1. Skip lines before startLine without heap-allocating skipped line strings.
+	for totalLines < startLine {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
 		}
-		line, rerr := reader.ReadString('\n')
-		if len(line) == 0 && errors.Is(rerr, io.EOF) {
+		hadData, eof, serr := skipLine(reader)
+		if serr != nil {
+			return Result{}, serr
+		}
+		if hadData {
+			totalLines++
+		}
+		if eof {
 			break
 		}
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return Result{}, rerr
-		}
+	}
 
-		// Strip trailing '\n' (and '\r' if CRLF).
-		cleanLine := strings.TrimSuffix(line, "\n")
-		cleanLine = strings.TrimSuffix(cleanLine, "\r")
-
-		lineIdx := totalLines
-		totalLines++
-
-		inRange := lineIdx >= startLine && (maxUserLines < 0 || lineIdx < startLine+maxUserLines)
-		if inRange && !storedPastCap {
-			if len(selected) == 0 {
-				firstLineBytes = len(cleanLine)
-				if firstLineBytes > DefaultMaxBytes {
-					truncatedBy = "bytes"
-					storedPastCap = true
-				}
+	// 2. Read requested window up to limit / DefaultMaxLines / DefaultMaxBytes.
+	hitEOF := false
+	if totalLines == startLine {
+		if maxUserLines == 0 {
+			_, perr := reader.Peek(1)
+			if errors.Is(perr, io.EOF) {
+				hitEOF = true
+			} else if perr != nil {
+				return Result{}, perr
+			} else {
+				hasMore = true
 			}
-			if !storedPastCap {
+		} else {
+			for {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				line, rerr := reader.ReadString('\n')
+				if len(line) == 0 && errors.Is(rerr, io.EOF) {
+					hitEOF = true
+					break
+				}
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					return Result{}, rerr
+				}
+
+				// Strip trailing '\n' (and '\r' if CRLF).
+				cleanLine := strings.TrimSuffix(line, "\n")
+				cleanLine = strings.TrimSuffix(cleanLine, "\r")
+				totalLines++
+
+				if len(selected) == 0 {
+					firstLineBytes = len(cleanLine)
+					if firstLineBytes > DefaultMaxBytes {
+						truncatedBy = "bytes"
+						storedPastCap = true
+						hasMore = true
+						break
+					}
+				}
+
 				addBytes := len(cleanLine)
 				if len(selected) > 0 {
 					addBytes++ // '\n'
@@ -161,28 +199,60 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 				case len(selected) >= DefaultMaxLines:
 					truncatedBy = "lines"
 					storedPastCap = true
+					hasMore = true
 				case selectedBytes+addBytes > DefaultMaxBytes:
 					truncatedBy = "bytes"
 					storedPastCap = true
+					hasMore = true
 				default:
 					selected = append(selected, cleanLine)
 					selectedBytes += addBytes
 				}
+
+				if errors.Is(rerr, io.EOF) {
+					hitEOF = true
+					break
+				}
+				if storedPastCap {
+					break
+				}
+				if maxUserLines >= 0 && len(selected) >= maxUserLines {
+					_, perr := reader.Peek(1)
+					if errors.Is(perr, io.EOF) {
+						hitEOF = true
+					} else if perr != nil {
+						return Result{}, perr
+					} else {
+						hasMore = true
+					}
+					break
+				}
 			}
 		}
+	} else {
+		hitEOF = true
+	}
 
-		if errors.Is(rerr, io.EOF) {
-			break
+	// 3. Only count remaining lines on reasonably sized files; stop early on huge files.
+	if !hitEOF && !(truncatedBy == "bytes" && len(selected) == 0) {
+		if info.Size() <= readExactCountMaxFileBytes {
+			rem, cerr := countRemainingLines(ctx, reader)
+			if cerr != nil {
+				return Result{}, cerr
+			}
+			totalLines += rem
+		} else {
+			totalKnown = false
 		}
 	}
 
-	if totalLines == 0 {
+	if totalLines == 0 && !hasMore {
 		if startLine > 0 {
 			return Result{}, fmt.Errorf("offset %d is beyond end of file (0 lines total)", startLine+1)
 		}
 		return Result{Output: ""}, nil
 	}
-	if startLine >= totalLines {
+	if !hasMore && startLine >= totalLines {
 		return Result{}, fmt.Errorf("offset %d is beyond end of file (%d lines total)", startLine+1, totalLines)
 	}
 
@@ -201,24 +271,42 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		endDisplay := startDisplay + len(selected) - 1
 		nextOffset := endDisplay + 1
 		var note string
-		if truncatedBy == "lines" {
-			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, nextOffset)
+		meta := map[string]any{"truncated": true}
+		if totalKnown {
+			meta["total_lines"] = totalLines
+			if truncatedBy == "lines" {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, nextOffset)
+			} else {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, FormatSize(DefaultMaxBytes), nextOffset)
+			}
 		} else {
-			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, FormatSize(DefaultMaxBytes), nextOffset)
+			meta["file_size"] = info.Size()
+			if truncatedBy == "lines" {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of large file (%s). Use offset=%d to continue.]", startDisplay, endDisplay, FormatSize(int(info.Size())), nextOffset)
+			} else {
+				note = fmt.Sprintf("\n\n[Showing lines %d-%d of large file (%s) (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, FormatSize(int(info.Size())), FormatSize(DefaultMaxBytes), nextOffset)
+			}
 		}
 		return Result{
 			Output: content + note,
-			Meta:   map[string]any{"truncated": true, "total_lines": totalLines},
+			Meta:   meta,
 		}, nil
 	}
 
-	if maxUserLines >= 0 && startLine+len(selected) < totalLines {
-		remaining := totalLines - (startLine + len(selected))
+	if maxUserLines >= 0 && hasMore {
 		nextOffset := startLine + len(selected) + 1
-		note := fmt.Sprintf("\n\n[%d more lines in file. Use offset=%d to continue.]", remaining, nextOffset)
+		if totalKnown {
+			remaining := totalLines - (startLine + len(selected))
+			note := fmt.Sprintf("\n\n[%d more lines in file. Use offset=%d to continue.]", remaining, nextOffset)
+			return Result{
+				Output: content + note,
+				Meta:   map[string]any{"total_lines": totalLines},
+			}, nil
+		}
+		note := fmt.Sprintf("\n\n[More lines remain in large file (%s). Use offset=%d to continue.]", FormatSize(int(info.Size())), nextOffset)
 		return Result{
 			Output: content + note,
-			Meta:   map[string]any{"total_lines": totalLines},
+			Meta:   map[string]any{"file_size": info.Size()},
 		}, nil
 	}
 
@@ -226,4 +314,48 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		Output: content,
 		Meta:   map[string]any{"total_lines": totalLines},
 	}, nil
+}
+
+func skipLine(r *bufio.Reader) (hadData bool, eof bool, err error) {
+	for {
+		slice, rerr := r.ReadSlice('\n')
+		if len(slice) > 0 {
+			hadData = true
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			return hadData, true, nil
+		}
+		return hadData, false, rerr
+	}
+}
+
+func countRemainingLines(ctx context.Context, r io.Reader) (int, error) {
+	buf := make([]byte, 32*1024)
+	lines := 0
+	var lastByte byte
+	readAny := false
+	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			readAny = true
+			lines += bytes.Count(buf[:n], []byte{'\n'})
+			lastByte = buf[n-1]
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if readAny && lastByte != '\n' {
+		lines++
+	}
+	return lines, nil
 }
