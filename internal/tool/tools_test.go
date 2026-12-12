@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -237,5 +238,77 @@ func TestBashTimeoutAndCancel(t *testing.T) {
 	}
 	if !out.Cancelled || out.TimedOut {
 		t.Fatalf("expected Cancelled=true TimedOut=false, got %+v", out)
+	}
+}
+
+func TestAtomicWriteAndEditPreserveSymlinksAndLockAliases(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(realDir, "Target.txt")
+	if err := os.WriteFile(realFile, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case-insensitive OS lock key normalization.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		upper := filepath.Join(realDir, "TARGET.TXT")
+		if canonicalLockKey(realFile) != canonicalLockKey(upper) {
+			t.Fatalf("expected identical lock keys for case aliases: %q vs %q", canonicalLockKey(realFile), canonicalLockKey(upper))
+		}
+	}
+
+	linkPath := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(realFile, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("os.Symlink requires elevated privileges or Developer Mode on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	if canonicalLockKey(realFile) != canonicalLockKey(linkPath) {
+		t.Fatalf("expected symlink and target to share lock key: %q vs %q", canonicalLockKey(realFile), canonicalLockKey(linkPath))
+	}
+
+	reg := DefaultRegistry(dir, "")
+
+	// Edit through symlink must update target while keeping linkPath a symlink.
+	if _, err := reg.Execute(context.Background(), "edit", json.RawMessage(`{"path":"link.txt","edits":[{"oldText":"world","newText":"symlink"}]}`), nil); err != nil {
+		t.Fatalf("edit via symlink: %v", err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("edit replaced symlink with regular file")
+	}
+	got, err := os.ReadFile(realFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "hello symlink\n" {
+		t.Fatalf("target file not updated: %q", string(got))
+	}
+
+	// Write through symlink must also preserve symlink.
+	if _, err := reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"link.txt","content":"rewritten\n"}`), nil); err != nil {
+		t.Fatalf("write via symlink: %v", err)
+	}
+	info, err = os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("write replaced symlink with regular file")
+	}
+	got, err = os.ReadFile(realFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "rewritten\n" {
+		t.Fatalf("target file not rewritten: %q", string(got))
 	}
 }

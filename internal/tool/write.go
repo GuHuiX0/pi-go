@@ -73,7 +73,11 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 		return Result{}, ctx.Err()
 	}
 
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+	targetPath, err := resolveWriteTarget(absPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return Result{}, fmt.Errorf("create parent directories: %w", err)
 	}
 	if ctx.Err() != nil {
@@ -81,10 +85,10 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	}
 
 	perm := os.FileMode(0o644)
-	if info, err := os.Stat(absPath); err == nil {
+	if info, err := os.Stat(targetPath); err == nil {
 		perm = info.Mode().Perm()
 	}
-	if err := atomicWriteFile(absPath, []byte(args.Content), perm); err != nil {
+	if err := atomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
 	}
 

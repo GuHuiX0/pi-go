@@ -148,11 +148,15 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		return Result{}, ctx.Err()
 	}
 
+	targetPath, err := resolveWriteTarget(absPath)
+	if err != nil {
+		return Result{}, err
+	}
 	perm := os.FileMode(0o644)
-	if info, statErr := os.Stat(absPath); statErr == nil {
+	if info, statErr := os.Stat(targetPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
-	rawBytes, err := os.ReadFile(absPath)
+	rawBytes, err := os.ReadFile(targetPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -175,7 +179,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
-	if err := atomicWriteFile(absPath, []byte(finalBody), perm); err != nil {
+	if err := atomicWriteFile(targetPath, []byte(finalBody), perm); err != nil {
 		return Result{}, err
 	}
 

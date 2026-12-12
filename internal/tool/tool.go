@@ -3,9 +3,11 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -144,7 +146,7 @@ func newFileLocker() *fileLocker {
 }
 
 func (fl *fileLocker) Lock(path string) func() {
-	key := filepath.Clean(path)
+	key := canonicalLockKey(path)
 	fl.mu.Lock()
 	m, ok := fl.locks[key]
 	if !ok {
@@ -157,10 +159,78 @@ func (fl *fileLocker) Lock(path string) func() {
 	return m.Unlock
 }
 
-// atomicWriteFile writes data to a temporary file in the same directory, fsyncs it,
-// and atomically replaces path via os.Rename so crashes cannot leave a half-written file.
+// canonicalLockKey normalizes symlinks and case-insensitive OS paths so aliases share one mutex.
+func canonicalLockKey(path string) string {
+	key := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		key = resolved
+	} else if target, err := resolveWriteTarget(key); err == nil {
+		if dirResolved, derr := filepath.EvalSymlinks(filepath.Dir(target)); derr == nil {
+			key = filepath.Join(dirResolved, filepath.Base(target))
+		} else {
+			key = target
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+// resolveWriteTarget follows symlinks (including dangling symlink chains) so atomic writes
+// update the symlink target rather than replacing the symlink itself with a regular file.
+func resolveWriteTarget(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+
+	cur := path
+	for i := 0; i < 40; i++ {
+		li, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return cur, nil
+			}
+			return "", lerr
+		}
+		if li.Mode()&os.ModeSymlink == 0 {
+			return cur, nil
+		}
+		target, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return "", rerr
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		cur = filepath.Clean(target)
+	}
+	return "", fmt.Errorf("too many symlink hops resolving %s", path)
+}
+
+// atomicWriteFile writes data to a temporary file in the target's directory, fsyncs it,
+// and atomically replaces the target via rename so crashes cannot leave a half-written file
+// and existing symlinks are preserved.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
+	targetPath, err := resolveWriteTarget(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".pi-tmp-*")
 	if err != nil {
 		return err
@@ -188,7 +258,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameWithRetry(tmpPath, targetPath); err != nil {
 		return err
 	}
 	cleanup = false
