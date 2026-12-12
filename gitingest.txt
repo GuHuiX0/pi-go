@@ -1512,8 +1512,10 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
 	return &genai.Content{Role: c.Role, Parts: kept}
 }
 
-// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)
-// and drops unsigned display-only thought summaries while preserving every ThoughtSignature.
+// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt),
+// drops unsigned display-only thought summaries while preserving every ThoughtSignature,
+// and synthesizes "interrupted" FunctionResponses for any unanswered FunctionCalls
+// (e.g. from older or abruptly crashed sessions).
 func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 	var out []*genai.Content
 	for _, c := range in {
@@ -1545,6 +1547,73 @@ func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 		partsCopy := make([]*genai.Part, len(kept))
 		copy(partsCopy, kept)
 		out = append(out, &genai.Content{Role: role, Parts: partsCopy})
+	}
+	return repairUnansweredCalls(out)
+}
+
+func repairUnansweredCalls(contents []*genai.Content) []*genai.Content {
+	out := make([]*genai.Content, 0, len(contents))
+	for i := 0; i < len(contents); i++ {
+		cur := contents[i]
+		out = append(out, cur)
+		if cur.Role != genai.RoleModel {
+			continue
+		}
+		calls := ContentFunctionCalls(cur)
+		if len(calls) == 0 {
+			continue
+		}
+
+		var nextUser *genai.Content
+		if i+1 < len(contents) && contents[i+1].Role == genai.RoleUser {
+			nextUser = contents[i+1]
+		}
+
+		answeredByID := make(map[string]int)
+		answeredByName := make(map[string]int)
+		if nextUser != nil {
+			for _, fr := range ContentFunctionResponses(nextUser) {
+				if fr.ID != "" {
+					answeredByID[fr.ID]++
+				} else {
+					answeredByName[fr.Name]++
+				}
+			}
+		}
+
+		var missing []*genai.Part
+		for _, call := range calls {
+			if call.ID != "" && answeredByID[call.ID] > 0 {
+				answeredByID[call.ID]--
+				continue
+			}
+			if answeredByName[call.Name] > 0 {
+				answeredByName[call.Name]--
+				continue
+			}
+			missing = append(missing, NewFunctionResponsePart(call, "", errors.New("interrupted")))
+		}
+		if len(missing) == 0 {
+			continue
+		}
+
+		if nextUser != nil {
+			existing := nextUser.Parts
+			insertAt := 0
+			for insertAt < len(existing) && existing[insertAt] != nil && existing[insertAt].FunctionResponse != nil {
+				insertAt++
+			}
+			merged := make([]*genai.Part, 0, len(existing)+len(missing))
+			merged = append(merged, existing[:insertAt]...)
+			merged = append(merged, missing...)
+			merged = append(merged, existing[insertAt:]...)
+			nextUser.Parts = merged
+		} else {
+			out = append(out, &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: missing,
+			})
+		}
 	}
 	return out
 }
@@ -1660,9 +1729,12 @@ func TestCollectAndThoughtSignaturePreservation(t *testing.T) {
 		UserContent("hi"),
 		UserContent("check main.go"), // adjacent user turns should merge
 		&decoded,
+		genai.NewContentFromParts([]*genai.Part{
+			NewFunctionResponsePart(&genai.FunctionCall{ID: "fc_1", Name: "read"}, "package main", nil),
+		}, genai.RoleUser),
 	})
-	if len(prepared) != 2 {
-		t.Fatalf("expected 2 merged contents, got %d", len(prepared))
+	if len(prepared) != 3 {
+		t.Fatalf("expected 3 turns (merged user, model, tool response), got %d", len(prepared))
 	}
 	modelParts := prepared[1].Parts
 	foundSig := false
@@ -1687,6 +1759,49 @@ func TestBuildThinkingConfig(t *testing.T) {
 	tc3 := BuildThinkingConfig("gemini-3-pro-preview", ThinkingHigh)
 	if tc3 == nil || tc3.ThinkingLevel != genai.ThinkingLevelHigh || !tc3.IncludeThoughts {
 		t.Fatalf("unexpected 3-pro thinking config: %+v", tc3)
+	}
+}
+
+func TestPrepareContentsForAPIRepairsUnansweredCalls(t *testing.T) {
+	c1 := &genai.FunctionCall{ID: "fc_1", Name: "read", Args: map[string]any{"path": "a.go"}}
+	c2 := &genai.FunctionCall{ID: "fc_2", Name: "edit", Args: map[string]any{"path": "b.go"}}
+
+	// 1. Crashed session: model emitted 2 calls, only fc_1 got a response, then user sent a new prompt.
+	prepared := PrepareContentsForAPI([]*genai.Content{
+		UserContent("do work"),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: c1}, {FunctionCall: c2}}},
+		genai.NewContentFromParts([]*genai.Part{NewFunctionResponsePart(c1, "ok", nil)}, genai.RoleUser),
+		UserContent("resume"),
+	})
+	if len(prepared) != 3 {
+		t.Fatalf("expected 3 turns, got %d", len(prepared))
+	}
+	resps := ContentFunctionResponses(prepared[2])
+	if len(resps) != 2 {
+		t.Fatalf("expected 2 responses after repair, got %d", len(resps))
+	}
+	if resps[0].ID != "fc_1" || resps[1].ID != "fc_2" {
+		t.Fatalf("unexpected response IDs: %q, %q", resps[0].ID, resps[1].ID)
+	}
+	txt2, isErr2 := FunctionResponseText(resps[1])
+	if !isErr2 || txt2 != "interrupted" {
+		t.Fatalf("expected synthesized interrupted error for fc_2, got isErr=%v text=%q", isErr2, txt2)
+	}
+	if ContentText(prepared[2]) != "resume" {
+		t.Fatalf("expected trailing user text preserved, got %q", ContentText(prepared[2]))
+	}
+
+	// 2. Trailing model turn with unanswered call at end of history gets a synthetic user turn.
+	trailing := PrepareContentsForAPI([]*genai.Content{
+		UserContent("start"),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: c1}}},
+	})
+	if len(trailing) != 3 || trailing[2].Role != genai.RoleUser {
+		t.Fatalf("expected synthetic user response turn at end, got %d turns", len(trailing))
+	}
+	trailingResps := ContentFunctionResponses(trailing[2])
+	if len(trailingResps) != 1 || trailingResps[0].ID != "fc_1" {
+		t.Fatalf("unexpected trailing synthetic responses: %+v", trailingResps)
 	}
 }
 
@@ -1932,6 +2047,16 @@ func EstimateContentTokens(c *genai.Content) int {
 	return (chars + 3) / 4
 }
 
+// entryModelContextTokens returns the reported context token count for a completed model turn,
+// or 0 if the entry has no usable usage metadata.
+func entryModelContextTokens(e Entry) int {
+	if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel ||
+		e.Usage == nil || e.StopReason == "aborted" || e.StopReason == "error" {
+		return 0
+	}
+	return e.Usage.ContextTokens()
+}
+
 // EstimateContextTokens estimates the current prompt size using the latest valid model usage
 // (recorded after any compaction) plus estimated tokens of any subsequent entries.
 func EstimateContextTokens(entries []Entry) int {
@@ -1949,14 +2074,10 @@ func EstimateContextTokens(entries []Entry) int {
 	lastUsageEntry := -1
 	var usageTokens int
 	for i := len(entries) - 1; i >= startIdx; i-- {
-		e := entries[i]
-		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
-			if ct := e.Usage.ContextTokens(); ct > 0 {
-				lastUsageEntry = i
-				usageTokens = ct
-				break
-			}
+		if ct := entryModelContextTokens(entries[i]); ct > 0 {
+			lastUsageEntry = i
+			usageTokens = ct
+			break
 		}
 	}
 
@@ -2694,7 +2815,7 @@ type SessionSummary struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
-	MessageCount int   // exact for normal files; 0 when sampled on large (>128KB) files
+	MessageCount int // exact for normal files; 0 when sampled on large (>128KB) files
 	FileSize     int64
 	Preview      string
 }
@@ -3135,13 +3256,10 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		if e.Usage != nil {
 			s.totalUsage.Add(*e.Usage)
 		}
-		if e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
-			if ct := e.Usage.ContextTokens(); ct > 0 {
-				s.contextTokens = ct
-				s.hasModelUsage = true
-				return
-			}
+		if ct := entryModelContextTokens(e); ct > 0 {
+			s.contextTokens = ct
+			s.hasModelUsage = true
+			return
 		}
 		s.contextTokens += estimateEntryTokens(e)
 	case EntryBash:
@@ -3171,9 +3289,7 @@ func (s *Store) recomputeStatsLocked() {
 	s.contextTokens = EstimateContextTokens(s.entries)
 	s.hasModelUsage = false
 	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
-		e := s.entries[i]
-		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" && e.Usage.ContextTokens() > 0 {
+		if entryModelContextTokens(s.entries[i]) > 0 {
 			s.hasModelUsage = true
 			break
 		}
@@ -3359,8 +3475,10 @@ func NewBashTool(cwd string, shellPath string) *BashTool {
 	return &BashTool{cwd: cwd, shellPath: shellPath}
 }
 
-func (t *BashTool) Name() string          { return "bash" }
-func (t *BashTool) PromptSnippet() string { return "Execute bash commands (ls, rg, find, git, tests, etc.)" }
+func (t *BashTool) Name() string { return "bash" }
+func (t *BashTool) PromptSnippet() string {
+	return "Execute bash commands (ls, rg, find, git, tests, etc.)"
+}
 func (t *BashTool) PromptGuidelines() []string {
 	return []string{"Use bash for listing, searching, git operations, builds, and running tests."}
 }
@@ -5129,11 +5247,11 @@ const (
 
 // TruncationResult describes how text was truncated by line or byte limits.
 type TruncationResult struct {
-	Content               string
-	Truncated             bool
-	TruncatedBy           string // "lines", "bytes", or ""
-	TotalLines            int
-	TotalBytes            int
+	Content         string
+	Truncated       bool
+	TruncatedBy     string // "lines", "bytes", or ""
+	TotalLines      int
+	TotalBytes      int
 	OutputLines     int
 	OutputBytes     int
 	LastLinePartial bool
@@ -5886,11 +6004,14 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 	// Seed a finished user item and render once to populate its cache.
 	m.items = append(m.items, chatItem{kind: itemUser, text: "hello"})
 	m.refreshViewport()
-	if !m.items[0].cacheValid {
+	if !m.items[0].cache.valid {
 		t.Fatalf("expected finished user item to be cached")
 	}
+	if !strings.HasPrefix(m.items[0].cache.output, " ") {
+		t.Fatalf("expected horizontal item padding to be cached per item, got %q", m.items[0].cache.output)
+	}
 	// Replace cached string with sentinel to prove streaming does not re-render finished items.
-	m.items[0].cacheRender = "SENTINEL_CACHED_USER"
+	m.items[0].cache.output = "SENTINEL_CACHED_USER"
 
 	// Rapid streaming deltas right after refresh should coalesce via viewportPending/viewportDirty.
 	_, cmd1 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventThoughtDelta, Delta: "deep reasoning"}})
@@ -5916,7 +6037,7 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 	if !strings.Contains(vpView, "Hello world!") {
 		t.Fatalf("expected flushed streaming text in viewport, got:\n%s", vpView)
 	}
-	if m.items[1].cacheValid {
+	if m.items[1].cache.valid {
 		t.Fatalf("streaming assistant item must not be cached before EventAssistantEnd")
 	}
 
@@ -5928,8 +6049,16 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 
 	// EventAssistantEnd finalizes and caches the assistant item.
 	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventAssistantEnd}})
-	if !m.items[1].isFinished() || !m.items[1].cacheValid {
+	if !m.items[1].isFinished() || !m.items[1].cache.valid {
 		t.Fatalf("expected assistant item finalized and cached after EventAssistantEnd")
+	}
+
+	// Mutating a finished item via touch() invalidates its cached render.
+	m.items[0].text = "updated prompt"
+	m.items[0].touch()
+	m.refreshViewport()
+	if !strings.Contains(m.viewport.View(), "updated prompt") || strings.Contains(m.viewport.View(), "SENTINEL_CACHED_USER") {
+		t.Fatalf("expected touch() to invalidate finished item cache:\n%s", m.viewport.View())
 	}
 
 	// Ctrl+T toggles showThinking and invalidates the cache key so thought body appears.
@@ -5968,7 +6097,7 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 
 	call := &genai.FunctionCall{ID: "c1", Name: "bash", Args: map[string]any{"command": "seq 1 20"}}
 	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "c1", FunctionCall: call}})
-	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cacheValid {
+	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cache.valid {
 		t.Fatalf("in-progress tool item must not be finished/cached")
 	}
 
@@ -5984,7 +6113,7 @@ func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
 		FunctionCall: call,
 		ToolResult:   &tool.Result{Output: fullOut},
 	}})
-	if !m.items[0].isFinished() || !m.items[0].cacheValid {
+	if !m.items[0].isFinished() || !m.items[0].cache.valid {
 		t.Fatalf("completed tool item should be cached")
 	}
 	collapsed := m.viewport.View()
@@ -6046,18 +6175,19 @@ type themeStyles struct {
 	composerIdle  lipgloss.Style
 	composerBusy  lipgloss.Style
 	statusLine    lipgloss.Style
+	itemPad       lipgloss.Style
 	dim           lipgloss.Style
 }
 
 func defaultStyles() themeStyles {
-	accent := lipgloss.Color("39")    // bright cyan-blue
-	subtle := lipgloss.Color("242")   // muted gray
-	border := lipgloss.Color("238")   // dark gray border
-	green := lipgloss.Color("78")     // soft green
-	red := lipgloss.Color("203")      // soft red
-	amber := lipgloss.Color("214")    // amber/yellow
-	purple := lipgloss.Color("141")   // soft lavender for thoughts
-	surface := lipgloss.Color("235")  // subtle dark background
+	accent := lipgloss.Color("39")   // bright cyan-blue
+	subtle := lipgloss.Color("242")  // muted gray
+	border := lipgloss.Color("238")  // dark gray border
+	green := lipgloss.Color("78")    // soft green
+	red := lipgloss.Color("203")     // soft red
+	amber := lipgloss.Color("214")   // amber/yellow
+	purple := lipgloss.Color("141")  // soft lavender for thoughts
+	surface := lipgloss.Color("235") // subtle dark background
 	textBright := lipgloss.Color("255")
 
 	return themeStyles{
@@ -6164,6 +6294,8 @@ func defaultStyles() themeStyles {
 			Padding(0, 1),
 		statusLine: lipgloss.NewStyle().
 			Foreground(amber).
+			Padding(0, 1),
+		itemPad: lipgloss.NewStyle().
 			Padding(0, 1),
 		dim: lipgloss.NewStyle().
 			Foreground(subtle),
@@ -6422,12 +6554,22 @@ type chatItem struct {
 	compactRead    []string
 	compactMod     []string
 
-	// Cached rendered output for finished items.
-	cacheValid        bool
-	cacheRender       string
-	cacheWidth        int
-	cacheShowThinking bool
-	cacheExpandTools  bool
+	version uint64
+	cache   itemRenderCache
+}
+
+type itemRenderCache struct {
+	valid        bool
+	output       string
+	version      uint64
+	width        int
+	showThinking bool
+	expandTools  bool
+}
+
+func (it *chatItem) touch() {
+	it.version++
+	it.cache.valid = false
 }
 
 func (it *chatItem) isFinished() bool {
@@ -6644,6 +6786,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
+				m.items[i].touch()
 				break
 			}
 		}
@@ -6950,16 +7093,19 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		m.runLabel = "Thinking..."
 		item := m.ensureStreamingAssistant()
 		item.thought += ev.Delta
+		item.touch()
 
 	case agent.EventTextDelta:
 		m.runLabel = "Responding..."
 		item := m.ensureStreamingAssistant()
 		item.text += ev.Delta
+		item.touch()
 
 	case agent.EventAssistantEnd:
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemAssistant && m.items[i].streaming {
 				m.items[i].streaming = false
+				m.items[i].touch()
 				break
 			}
 		}
@@ -6978,6 +7124,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
 				m.items[i].toolOutput = ev.Output
+				m.items[i].touch()
 				break
 			}
 		}
@@ -6997,6 +7144,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 						m.items[i].toolOutput = ev.Err.Error()
 					}
 				}
+				m.items[i].touch()
 				break
 			}
 		}
@@ -7012,6 +7160,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemBash && !m.items[i].bashDone {
 				m.items[i].bashOutput = ev.Output
+				m.items[i].touch()
 				break
 			}
 		}
@@ -7031,6 +7180,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 					m.items[i].isError = true
 					m.items[i].bashOutput = ev.Err.Error()
 				}
+				m.items[i].touch()
 				break
 			}
 		}
@@ -7102,6 +7252,7 @@ func (m *tuiModel) loadItemsFromStore() {
 							text, isErr := llm.FunctionResponseText(fr)
 							m.items[idx].toolOutput = text
 							m.items[idx].isError = isErr
+							m.items[idx].touch()
 						}
 					}
 				}
@@ -7270,36 +7421,43 @@ func (m *tuiModel) renderTranscript() string {
 			m.styles.dim.Render("Tools: read, write, edit, bash"),
 			m.styles.dim.Render("Type a prompt, /help for commands, or !<cmd> to run bash."),
 		}, "\n")
-		return "\n" + lipgloss.NewStyle().Padding(0, 1).Render(welcome)
+		return "\n" + m.styles.itemPad.Render(welcome)
 	}
 
 	blocks := make([]string, 0, len(m.items))
 	for i := range m.items {
 		it := &m.items[i]
-		if it.isFinished() && it.cacheValid &&
-			it.cacheWidth == contentWidth &&
-			it.cacheShowThinking == m.showThinking &&
-			it.cacheExpandTools == m.expandTools {
-			if it.cacheRender != "" {
-				blocks = append(blocks, it.cacheRender)
+		if it.isFinished() && it.cache.valid &&
+			it.cache.version == it.version &&
+			it.cache.width == contentWidth &&
+			it.cache.showThinking == m.showThinking &&
+			it.cache.expandTools == m.expandTools {
+			if it.cache.output != "" {
+				blocks = append(blocks, it.cache.output)
 			}
 			continue
 		}
 		rendered := m.renderItem(*it, contentWidth)
+		if rendered != "" {
+			rendered = m.styles.itemPad.Render(rendered)
+		}
 		if it.isFinished() {
-			it.cacheRender = rendered
-			it.cacheWidth = contentWidth
-			it.cacheShowThinking = m.showThinking
-			it.cacheExpandTools = m.expandTools
-			it.cacheValid = true
+			it.cache = itemRenderCache{
+				valid:        true,
+				output:       rendered,
+				version:      it.version,
+				width:        contentWidth,
+				showThinking: m.showThinking,
+				expandTools:  m.expandTools,
+			}
 		} else {
-			it.cacheValid = false
+			it.cache.valid = false
 		}
 		if rendered != "" {
 			blocks = append(blocks, rendered)
 		}
 	}
-	return lipgloss.NewStyle().Padding(0, 1).Render(strings.Join(blocks, "\n\n"))
+	return strings.Join(blocks, "\n\n")
 }
 
 func (m *tuiModel) renderItem(it chatItem, width int) string {
