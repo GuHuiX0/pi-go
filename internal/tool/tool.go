@@ -31,6 +31,12 @@ type Tool interface {
 	Execute(ctx context.Context, args json.RawMessage, onUpdate func(string)) (Result, error)
 }
 
+// ReadOnlyTool may be implemented by side-effect-free tools that can safely execute
+// concurrently with other read-only tools in the same model turn.
+type ReadOnlyTool interface {
+	ReadOnly() bool
+}
+
 // Registry stores tools in deterministic registration order.
 type Registry struct {
 	order []string
@@ -66,6 +72,16 @@ func (r *Registry) Register(t Tool) {
 func (r *Registry) Get(name string) (Tool, bool) {
 	t, ok := r.tools[name]
 	return t, ok
+}
+
+// IsReadOnly reports whether name refers to a registered tool opting into parallel read-only execution.
+func (r *Registry) IsReadOnly(name string) bool {
+	t, ok := r.tools[name]
+	if !ok {
+		return false
+	}
+	ro, ok := t.(ReadOnlyTool)
+	return ok && ro.ReadOnly()
 }
 
 // All returns all registered tools in registration order.

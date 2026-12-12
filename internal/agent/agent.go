@@ -14,7 +14,10 @@ import (
 	"pi-go/internal/tool"
 )
 
-const DefaultMaxTurns = 64
+const (
+	DefaultMaxTurns  = 64
+	maxParallelTools = 8
+)
 
 // EventKind identifies lifecycle and streaming events emitted by Runtime.
 type EventKind string
@@ -285,10 +288,15 @@ func (r *Runtime) SystemPrompt() string {
 }
 
 func safeEmit(emit func(Event)) func(Event) {
-	if emit != nil {
-		return emit
+	if emit == nil {
+		return func(Event) {}
 	}
-	return func(Event) {}
+	var mu sync.Mutex
+	return func(ev Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		emit(ev)
+	}
 }
 
 // Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
@@ -382,54 +390,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 			return nil
 		}
 
-		// Execute requested function calls and always persist a matching FunctionResponse
-		// for every call so mid-turn cancellation never leaves unanswered calls in history.
-		respParts := make([]*genai.Part, 0, len(calls))
-		var cancelErr error
-		for _, call := range calls {
-			if ctx.Err() != nil {
-				cancelErr = ctx.Err()
-				respParts = append(respParts, llm.NewFunctionResponsePart(call, "", errors.New("cancelled")))
-				continue
-			}
-			callSeq++
-			callKey := call.ID
-			if callKey == "" {
-				callKey = fmt.Sprintf("call_%d", callSeq)
-			}
-
-			send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
-
-			var (
-				res     tool.Result
-				toolErr error
-			)
-			if r.hooks.BeforeToolCall != nil {
-				toolErr = r.hooks.BeforeToolCall(ctx, call)
-			}
-			if toolErr == nil {
-				res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
-					send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
-				})
-			}
-			if r.hooks.AfterToolCall != nil {
-				r.hooks.AfterToolCall(ctx, call, &res, toolErr)
-			}
-
-			resCopy := res
-			send(Event{
-				Kind:         EventToolEnd,
-				CallKey:      callKey,
-				FunctionCall: call,
-				ToolResult:   &resCopy,
-				Err:          toolErr,
-			})
-
-			respParts = append(respParts, llm.NewFunctionResponsePart(call, res.Output, toolErr))
-			if ctx.Err() != nil {
-				cancelErr = ctx.Err()
-			}
-		}
+		// Execute requested function calls, running consecutive read-only calls concurrently,
+		// and always persist a matching FunctionResponse for every call in original order.
+		respParts, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
 		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
@@ -445,6 +408,108 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 	err := fmt.Errorf("agent reached max turns (%d)", r.maxTurns)
 	send(Event{Kind: EventError, Err: err})
 	return err
+}
+
+func (r *Runtime) executeToolCalls(
+	ctx context.Context,
+	calls []*genai.FunctionCall,
+	callSeq *int,
+	send func(Event),
+) ([]*genai.Part, error) {
+	respParts := make([]*genai.Part, len(calls))
+	var cancelErr error
+
+	for i := 0; i < len(calls); {
+		if ctx.Err() != nil {
+			cancelErr = ctx.Err()
+			for j := i; j < len(calls); j++ {
+				respParts[j] = llm.NewFunctionResponsePart(calls[j], "", errors.New("cancelled"))
+			}
+			break
+		}
+
+		// Group consecutive read-only calls into one concurrent batch.
+		batchEnd := i + 1
+		if r.tools.IsReadOnly(calls[i].Name) {
+			for batchEnd < len(calls) && r.tools.IsReadOnly(calls[batchEnd].Name) {
+				batchEnd++
+			}
+		}
+
+		batchLen := batchEnd - i
+		if batchLen == 1 {
+			key := nextCallKey(calls[i], callSeq)
+			respParts[i] = r.runSingleToolCall(ctx, calls[i], key, send)
+		} else {
+			keys := make([]string, batchLen)
+			for off := 0; off < batchLen; off++ {
+				keys[off] = nextCallKey(calls[i+off], callSeq)
+				send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[i+off]})
+			}
+			sem := make(chan struct{}, min(batchLen, maxParallelTools))
+			var wg sync.WaitGroup
+			for off := 0; off < batchLen; off++ {
+				idx := i + off
+				call := calls[idx]
+				key := keys[off]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					respParts[idx] = r.runToolCallBody(ctx, call, key, send)
+				}()
+			}
+			wg.Wait()
+		}
+
+		if ctx.Err() != nil {
+			cancelErr = ctx.Err()
+		}
+		i = batchEnd
+	}
+	return respParts, cancelErr
+}
+
+func nextCallKey(call *genai.FunctionCall, seq *int) string {
+	*seq++
+	if call != nil && call.ID != "" {
+		return call.ID
+	}
+	return fmt.Sprintf("call_%d", *seq)
+}
+
+func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) *genai.Part {
+	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
+	return r.runToolCallBody(ctx, call, callKey, send)
+}
+
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) *genai.Part {
+	var (
+		res     tool.Result
+		toolErr error
+	)
+	if r.hooks.BeforeToolCall != nil {
+		toolErr = r.hooks.BeforeToolCall(ctx, call)
+	}
+	if toolErr == nil {
+		res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
+			send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
+		})
+	}
+	if r.hooks.AfterToolCall != nil {
+		r.hooks.AfterToolCall(ctx, call, &res, toolErr)
+	}
+
+	resCopy := res
+	send(Event{
+		Kind:         EventToolEnd,
+		CallKey:      callKey,
+		FunctionCall: call,
+		ToolResult:   &resCopy,
+		Err:          toolErr,
+	})
+	return llm.NewFunctionResponsePart(call, res.Output, toolErr)
 }
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).

@@ -662,6 +662,27 @@ func (m *tuiModel) ensureStreamingAssistant() *chatItem {
 	return &m.items[len(m.items)-1]
 }
 
+func (m *tuiModel) updateRunningToolLabel(latestName string) {
+	active := 0
+	lastActiveName := latestName
+	for i := len(m.items) - 1; i >= 0; i-- {
+		if m.items[i].kind == itemTool && !m.items[i].toolDone {
+			active++
+			if lastActiveName == "" && m.items[i].toolCall != nil {
+				lastActiveName = m.items[i].toolCall.Name
+			}
+		}
+	}
+	switch {
+	case active == 0:
+		m.runLabel = "Thinking..."
+	case active == 1 && lastActiveName != "":
+		m.runLabel = fmt.Sprintf("Running %s...", lastActiveName)
+	default:
+		m.runLabel = fmt.Sprintf("Running %d tools...", active)
+	}
+}
+
 func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 	switch ev.Kind {
 	case agent.EventThoughtDelta:
@@ -687,12 +708,12 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
-			m.runLabel = fmt.Sprintf("Running %s...", ev.FunctionCall.Name)
 			m.items = append(m.items, chatItem{
 				kind:     itemTool,
 				toolKey:  ev.CallKey,
 				toolCall: ev.FunctionCall,
 			})
+			m.updateRunningToolLabel(ev.FunctionCall.Name)
 		}
 
 	case agent.EventToolUpdate:
@@ -705,7 +726,6 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		}
 
 	case agent.EventToolEnd:
-		m.runLabel = "Thinking..."
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
 				m.items[i].toolDone = true
@@ -723,6 +743,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 				break
 			}
 		}
+		m.updateRunningToolLabel("")
 
 	case agent.EventBashStart:
 		m.items = append(m.items, chatItem{

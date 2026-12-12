@@ -27,6 +27,7 @@ func NewReadTool(cwd string) *ReadTool {
 }
 
 func (t *ReadTool) Name() string          { return "read" }
+func (t *ReadTool) ReadOnly() bool        { return true }
 func (t *ReadTool) PromptSnippet() string { return "Read file contents" }
 func (t *ReadTool) PromptGuidelines() []string {
 	return []string{"Use read to examine files instead of cat or sed."}

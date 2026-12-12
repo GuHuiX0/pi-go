@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -165,7 +167,7 @@ func TestCancelMidToolLoopPersistsAllResponses(t *testing.T) {
 						Content: &genai.Content{
 							Role: genai.RoleModel,
 							Parts: []*genai.Part{
-								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "a.txt"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "write", Args: map[string]any{"path": "a.txt", "content": "updated A\n"}}},
 								{FunctionCall: &genai.FunctionCall{ID: "tc_2", Name: "read", Args: map[string]any{"path": "b.txt"}}},
 							},
 						},
@@ -230,7 +232,7 @@ func TestCancelMidToolLoopPersistsAllResponses(t *testing.T) {
 		t.Fatalf("expected 2 matching FunctionResponses persisted on cancel, got %d", len(resps))
 	}
 	out1, isErr1 := llm.FunctionResponseText(resps[0])
-	if resps[0].ID != "tc_1" || isErr1 || !strings.Contains(out1, "content A") {
+	if resps[0].ID != "tc_1" || isErr1 || !strings.Contains(out1, "a.txt") {
 		t.Fatalf("unexpected tc_1 response: id=%q isErr=%v text=%q", resps[0].ID, isErr1, out1)
 	}
 	out2, isErr2 := llm.FunctionResponseText(resps[1])
@@ -349,5 +351,150 @@ func TestPromptPersistenceErrorEmitsEventError(t *testing.T) {
 	}
 	if len(errEvents) != 1 || !strings.Contains(errEvents[0].Error(), "persist user message") {
 		t.Fatalf("expected EventError for persist user message, got %v", errEvents)
+	}
+}
+
+type barrierReadTool struct {
+	started chan string
+	release chan struct{}
+}
+
+func (b *barrierReadTool) Name() string               { return "ro_barrier" }
+func (b *barrierReadTool) ReadOnly() bool             { return true }
+func (b *barrierReadTool) Description() string        { return "test parallel read-only tool" }
+func (b *barrierReadTool) PromptSnippet() string      { return "" }
+func (b *barrierReadTool) PromptGuidelines() []string { return nil }
+func (b *barrierReadTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (b *barrierReadTool) Execute(ctx context.Context, raw json.RawMessage, _ func(string)) (tool.Result, error) {
+	var args struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	b.started <- args.ID
+	select {
+	case <-b.release:
+		return tool.Result{Output: "ok:" + args.ID}, nil
+	case <-ctx.Done():
+		return tool.Result{}, ctx.Err()
+	}
+}
+
+type seqMutateTool struct {
+	mu          sync.Mutex
+	sawReleased bool
+	release     chan struct{}
+}
+
+func (s *seqMutateTool) Name() string               { return "mutate_after" }
+func (s *seqMutateTool) Description() string        { return "test sequential mutating tool" }
+func (s *seqMutateTool) PromptSnippet() string      { return "" }
+func (s *seqMutateTool) PromptGuidelines() []string { return nil }
+func (s *seqMutateTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (s *seqMutateTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) (tool.Result, error) {
+	select {
+	case <-s.release:
+		s.mu.Lock()
+		s.sawReleased = true
+		s.mu.Unlock()
+	default:
+	}
+	return tool.Result{Output: "mutated"}, nil
+}
+
+func TestParallelReadOnlyToolCallsPreserveOrderAndBarrier(t *testing.T) {
+	dir := t.TempDir()
+	barrier := &barrierReadTool{
+		started: make(chan string, 2),
+		release: make(chan struct{}),
+	}
+	mutate := &seqMutateTool{release: barrier.release}
+
+	reg := tool.NewRegistry()
+	reg.Register(barrier)
+	reg.Register(mutate)
+
+	// Release the barrier ONLY once BOTH parallel read-only calls have started concurrently.
+	bothConcurrent := make(chan bool, 1)
+	go func() {
+		seen := 0
+		timeout := time.After(2 * time.Second)
+		for seen < 2 {
+			select {
+			case <-barrier.started:
+				seen++
+			case <-timeout:
+				bothConcurrent <- false
+				close(barrier.release)
+				return
+			}
+		}
+		bothConcurrent <- true
+		close(barrier.release)
+	}()
+
+	var captured [][]*genai.Content
+	callNum := 0
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		callNum++
+		idx := callNum
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx == 1 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{ID: "r1", Name: "ro_barrier", Args: map[string]any{"id": "first"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "r2", Name: "ro_barrier", Args: map[string]any{"id": "second"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "m1", Name: "mutate_after", Args: map[string]any{}}},
+							},
+						},
+					}},
+				}, nil)
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("all done", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	rt := NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     reg,
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	if err := rt.Prompt(context.Background(), "parallel check", nil); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if !<-bothConcurrent {
+		t.Fatalf("read-only tool calls did not execute concurrently")
+	}
+	if !mutate.sawReleased {
+		t.Fatalf("mutating tool ran before parallel read-only batch finished")
+	}
+
+	// Responses must remain in exact original call order: r1, r2, m1.
+	resps := llm.ContentFunctionResponses(captured[1][len(captured[1])-1])
+	if len(resps) != 3 || resps[0].ID != "r1" || resps[1].ID != "r2" || resps[2].ID != "m1" {
+		t.Fatalf("unexpected response order: %+v", resps)
+	}
+	if out, _ := llm.FunctionResponseText(resps[0]); out != "ok:first" {
+		t.Fatalf("r1 output = %q, want ok:first", out)
+	}
+	if out, _ := llm.FunctionResponseText(resps[1]); out != "ok:second" {
+		t.Fatalf("r2 output = %q, want ok:second", out)
 	}
 }
