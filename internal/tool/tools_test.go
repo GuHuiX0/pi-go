@@ -1,12 +1,15 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestReadWriteEditTools(t *testing.T) {
@@ -91,5 +94,135 @@ func TestTruncateTail(t *testing.T) {
 	res := TruncateTail(strings.Join(lines, "\n"), 10, DefaultMaxBytes)
 	if !res.Truncated || res.OutputLines != 10 || res.TruncatedBy != "lines" {
 		t.Fatalf("unexpected truncation: %+v", res)
+	}
+}
+
+func TestBashStreamingBufferLargeOutputKeepsTrueTail(t *testing.T) {
+	buf := newStreamingBuffer(DefaultMaxLines, DefaultMaxBytes, bashTailBufferBytes, nil)
+
+	const totalTarget = 12 * 1024 * 1024 // 12MB (> old 10MB cap)
+	head := []byte("START_HEADER_LINE\n")
+	if _, err := buf.Write(head); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk := bytes.Repeat([]byte("0123456789abcdef中文\n"), 4096) // ~94KB per write with multi-byte UTF-8
+	written := len(head)
+	for written < totalTarget {
+		if _, err := buf.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		written += len(chunk)
+	}
+
+	marker := []byte("FINAL_ERROR_MARKER_AT_12MB\n")
+	if _, err := buf.Write(marker); err != nil {
+		t.Fatal(err)
+	}
+	written += len(marker)
+
+	tail, spillPath := buf.Finish()
+	if spillPath == "" {
+		t.Fatalf("expected spill file for 12MB output")
+	}
+	t.Cleanup(func() { _ = os.Remove(spillPath) })
+
+	if len(tail) > bashTailBufferBytes {
+		t.Fatalf("tail buffer exceeded cap: %d > %d", len(tail), bashTailBufferBytes)
+	}
+	if !utf8.ValidString(tail) {
+		t.Fatalf("rolling tail buffer broke UTF-8 boundary")
+	}
+
+	trunc := TruncateTail(tail, DefaultMaxLines, DefaultMaxBytes)
+	if !trunc.Truncated {
+		t.Fatalf("expected TruncateTail to report Truncated=true")
+	}
+	if !strings.HasSuffix(trunc.Content, "FINAL_ERROR_MARKER_AT_12MB") {
+		t.Fatalf("expected true ending marker in truncated tail, got suffix %q", trunc.Content[max(0, len(trunc.Content)-60):])
+	}
+
+	info, err := os.Stat(spillPath)
+	if err != nil {
+		t.Fatalf("stat spill file: %v", err)
+	}
+	if int(info.Size()) != written {
+		t.Fatalf("spill file size = %d, want full %d bytes", info.Size(), written)
+	}
+	f, err := os.Open(spillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	gotHead := make([]byte, len(head))
+	if _, err := f.ReadAt(gotHead, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotHead, head) {
+		t.Fatalf("spill file head mismatch: %q", gotHead)
+	}
+	gotEnd := make([]byte, len(marker))
+	if _, err := f.ReadAt(gotEnd, int64(written-len(marker))); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotEnd, marker) {
+		t.Fatalf("spill file tail mismatch: %q", gotEnd)
+	}
+}
+
+func TestBashBackgroundProcessDoesNotHang(t *testing.T) {
+	dir := t.TempDir()
+	origDelay := bashWaitDelay
+	bashWaitDelay = 300 * time.Millisecond
+	defer func() { bashWaitDelay = origDelay }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	out, err := RunBash(ctx, dir, "", "sleep 3 & echo launched", 0, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunBash failed: %v", err)
+	}
+	if elapsed >= 2500*time.Millisecond {
+		t.Fatalf("RunBash hung waiting on background process (%s)", elapsed)
+	}
+	if out.TimedOut || out.Cancelled {
+		t.Fatalf("expected normal exit, got timedOut=%v cancelled=%v", out.TimedOut, out.Cancelled)
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("expected exit code 0 when shell exited cleanly, got %d", out.ExitCode)
+	}
+	if !strings.Contains(out.Output, "launched") {
+		t.Fatalf("expected stdout before background wait delay, got %q", out.Output)
+	}
+}
+
+func TestBashTimeoutAndCancel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Timeout
+	out, err := RunBash(context.Background(), dir, "", "sleep 5", 300*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("RunBash timeout returned error: %v", err)
+	}
+	if !out.TimedOut || out.Cancelled {
+		t.Fatalf("expected TimedOut=true Cancelled=false, got %+v", out)
+	}
+
+	// 2. Context cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	out, err = RunBash(ctx, dir, "", "sleep 5", 0, nil)
+	if err != nil {
+		t.Fatalf("RunBash cancel returned error: %v", err)
+	}
+	if !out.Cancelled || out.TimedOut {
+		t.Fatalf("expected Cancelled=true TimedOut=false, got %+v", out)
 	}
 }

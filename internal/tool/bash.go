@@ -13,14 +13,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	bashCommandEnvVar        = "PI_BASH_COMMAND"
 	windowsEnvCommandRunner  = `: "${PI_BASH_COMMAND?pi: missing PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
-	maxBufferedBashBytes     = 10 * 1024 * 1024 // 10MB safety cap
+	bashTailBufferBytes      = 256 * 1024 // rolling tail window kept in RAM (>5x DefaultMaxBytes)
 	bashStreamUpdateInterval = 100 * time.Millisecond
 )
+
+// bashWaitDelay limits how long cmd.Wait waits for inherited stdio pipes after
+// the shell process exits (e.g. when a command spawns a background daemon).
+var bashWaitDelay = 3 * time.Second
 
 // BashOutput holds the structured result of a bash command execution.
 type BashOutput struct {
@@ -165,9 +170,13 @@ func RunBash(
 		cmdArgs = append(cmdArgs, command)
 	}
 
-	cmd := exec.Command(shell, cmdArgs...)
+	cmd := exec.CommandContext(runCtx, shell, cmdArgs...)
 	cmd.Dir = cwd
 	configureShellProcess(cmd)
+	cmd.Cancel = func() error {
+		return killProcessTree(cmd)
+	}
+	cmd.WaitDelay = bashWaitDelay
 
 	env := os.Environ()
 	if transport == "env" {
@@ -179,62 +188,59 @@ func RunBash(
 		cmd.Stdin = strings.NewReader(command + "\n")
 	}
 
-	writer := newStreamingBuffer(onUpdate)
+	writer := newStreamingBuffer(DefaultMaxLines, DefaultMaxBytes, bashTailBufferBytes, onUpdate)
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		writer.Close()
+		if runCtx.Err() != nil {
+			timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+			return BashOutput{
+				TimedOut:  timedOut,
+				Cancelled: !timedOut,
+				Duration:  time.Since(start),
+			}, nil
+		}
 		return BashOutput{}, fmt.Errorf("start bash (%s): %w", shell, err)
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
+	waitErr := cmd.Wait()
 
-	var waitErr error
 	timedOut := false
 	cancelled := false
-
-	select {
-	case waitErr = <-done:
-	case <-runCtx.Done():
+	if waitErr != nil && runCtx.Err() != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			timedOut = true
 		} else {
 			cancelled = true
 		}
-		killProcessTree(cmd)
-		select {
-		case waitErr = <-done:
-		case <-time.After(3 * time.Second):
-		}
 	}
 
-	writer.FlushFinal()
-	fullRaw := writer.String()
-	trunc := TruncateTail(fullRaw, DefaultMaxLines, DefaultMaxBytes)
+	tailRaw, spillPath := writer.Finish()
+	trunc := TruncateTail(tailRaw, DefaultMaxLines, DefaultMaxBytes)
 
 	res := BashOutput{
-		Output:    trunc.Content,
-		TimedOut:  timedOut,
-		Cancelled: cancelled,
-		Truncated: trunc.Truncated,
-		Duration:  time.Since(start),
-	}
-
-	if trunc.Truncated {
-		if spillPath, err := SpillToTempFile("pi-go-bash", fullRaw); err == nil {
-			res.FullOutputPath = spillPath
-		}
+		Output:         trunc.Content,
+		TimedOut:       timedOut,
+		Cancelled:      cancelled,
+		Truncated:      trunc.Truncated,
+		FullOutputPath: spillPath,
+		Duration:       time.Since(start),
 	}
 
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
+		switch {
+		case errors.As(waitErr, &exitErr):
 			res.ExitCode = exitErr.ExitCode()
-		} else if !timedOut && !cancelled {
+		case errors.Is(waitErr, exec.ErrWaitDelay):
+			// Shell exited while a background child kept stdio pipes open; preserve the shell's exit code.
+			if cmd.ProcessState != nil {
+				res.ExitCode = cmd.ProcessState.ExitCode()
+			}
+		case !timedOut && !cancelled:
 			res.ExitCode = 1
 		}
 	}
@@ -318,54 +324,152 @@ func shellConfigForPath(path string) (string, []string, string, error) {
 	return path, []string{"-c"}, "argv", nil
 }
 
-// streamingBuffer safely accumulates command output and emits throttled tail updates.
+// streamingBuffer keeps a bounded rolling tail in RAM, streams full output to a temp file
+// once truncation thresholds are crossed, and emits throttled tail updates for the TUI.
 type streamingBuffer struct {
 	mu         sync.Mutex
-	buf        bytes.Buffer
+	maxLines   int
+	maxBytes   int
+	tailCap    int
+	tail       []byte
+	totalBytes int
+	newlines   int
+	lastByte   byte
+	spilled    bool
+	spillFile  *os.File
+	spillPath  string
+	spillErr   error
 	onUpdate   func(string)
 	lastUpdate time.Time
 	dirty      bool
 }
 
-func newStreamingBuffer(onUpdate func(string)) *streamingBuffer {
-	return &streamingBuffer{onUpdate: onUpdate}
+func newStreamingBuffer(maxLines, maxBytes, tailCap int, onUpdate func(string)) *streamingBuffer {
+	if tailCap < maxBytes*2 {
+		tailCap = maxBytes * 2
+	}
+	return &streamingBuffer{
+		maxLines: maxLines,
+		maxBytes: maxBytes,
+		tailCap:  tailCap,
+		onUpdate: onUpdate,
+	}
+}
+
+func (s *streamingBuffer) lineCountLocked() int {
+	if s.totalBytes == 0 {
+		return 0
+	}
+	if s.lastByte == '\n' {
+		return s.newlines
+	}
+	return s.newlines + 1
 }
 
 func (s *streamingBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.buf.Len() < maxBufferedBashBytes {
-		remain := maxBufferedBashBytes - s.buf.Len()
-		if len(p) > remain {
-			s.buf.Write(p[:remain])
+	s.totalBytes += len(p)
+	s.newlines += bytes.Count(p, []byte{'\n'})
+	s.lastByte = p[len(p)-1]
+
+	// Lazily open spill file as soon as output crosses truncation thresholds.
+	// Since tailCap > maxBytes, s.tail still holds 100% of prior bytes on first trigger.
+	needSpill := s.totalBytes > s.maxBytes || s.lineCountLocked() > s.maxLines
+	if needSpill && !s.spilled && s.spillErr == nil {
+		f, err := os.CreateTemp("", "pi-go-bash-*.log")
+		if err != nil {
+			s.spillErr = err
 		} else {
-			s.buf.Write(p)
+			s.spillFile = f
+			s.spillPath = f.Name()
+			s.spilled = true
+			if len(s.tail) > 0 {
+				if _, werr := f.Write(s.tail); werr != nil {
+					s.failSpillLocked(werr)
+				}
+			}
 		}
 	}
-	s.dirty = true
 
+	if s.spillFile != nil {
+		if _, werr := s.spillFile.Write(p); werr != nil {
+			s.failSpillLocked(werr)
+		}
+	}
+
+	// Keep only the trailing s.tailCap bytes in RAM.
+	if len(p) >= s.tailCap {
+		s.tail = append(s.tail[:0], p[len(p)-s.tailCap:]...)
+		s.tail = trimLeadingPartialUTF8(s.tail)
+	} else {
+		s.tail = append(s.tail, p...)
+		if len(s.tail) > s.tailCap {
+			drop := len(s.tail) - s.tailCap
+			trimmed := trimLeadingPartialUTF8(s.tail[drop:])
+			copy(s.tail, trimmed)
+			s.tail = s.tail[:len(trimmed)]
+		}
+	}
+
+	s.dirty = true
 	if s.onUpdate != nil && time.Since(s.lastUpdate) >= bashStreamUpdateInterval {
 		s.lastUpdate = time.Now()
 		s.dirty = false
-		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
 		s.onUpdate(snap)
 	}
 	return len(p), nil
 }
 
-func (s *streamingBuffer) FlushFinal() {
+func (s *streamingBuffer) failSpillLocked(err error) {
+	s.spillErr = err
+	if s.spillFile != nil {
+		_ = s.spillFile.Close()
+		s.spillFile = nil
+	}
+	if s.spillPath != "" {
+		_ = os.Remove(s.spillPath)
+		s.spillPath = ""
+	}
+}
+
+func (s *streamingBuffer) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spillFile != nil {
+		_ = s.spillFile.Close()
+		s.spillFile = nil
+	}
+}
+
+func (s *streamingBuffer) Finish() (tail string, spillPath string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.onUpdate != nil && s.dirty {
 		s.dirty = false
-		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
 		s.onUpdate(snap)
 	}
+	if s.spillFile != nil {
+		if err := s.spillFile.Close(); err != nil {
+			s.spillFile = nil
+			s.failSpillLocked(err)
+		} else {
+			s.spillFile = nil
+		}
+	}
+	return string(s.tail), s.spillPath
 }
 
-func (s *streamingBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
+func trimLeadingPartialUTF8(b []byte) []byte {
+	i := 0
+	for i < len(b) && i < utf8.UTFMax && !utf8.RuneStart(b[i]) {
+		i++
+	}
+	return b[i:]
 }
