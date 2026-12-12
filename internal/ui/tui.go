@@ -935,7 +935,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 		if body != "" {
 			inner += "\n" + body
 		}
-		return m.styles.toolBorder.Width(max(24, width-2)).Render(inner)
+		return m.styles.toolBorder.Width(max(24, width)).Render(inner)
 
 	case itemBash:
 		prefix := "!"
@@ -968,7 +968,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 		if it.bashTrunc && it.bashSpill != "" {
 			inner += "\n" + m.styles.dim.Render("Full output: "+it.bashSpill)
 		}
-		return m.styles.bashBorder.Width(max(24, width-2)).Render(inner)
+		return m.styles.bashBorder.Width(max(24, width)).Render(inner)
 
 	case itemCompaction:
 		title := fmt.Sprintf("Context compacted (~%s tokens summarized)", formatTokens(it.compactBefore))
@@ -1039,7 +1039,7 @@ func (m *tuiModel) View() tea.View {
 		if m.running {
 			boxStyle = m.styles.composerBusy
 		}
-		composerBox := boxStyle.Width(max(20, m.width-2)).Render(m.composer.View())
+		composerBox := boxStyle.Width(max(20, m.width)).Render(m.composer.View())
 
 		// 4. Footer bar.
 		ctxPct := 0.0

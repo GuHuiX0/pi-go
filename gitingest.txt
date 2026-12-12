@@ -4941,6 +4941,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"google.golang.org/genai"
 
 	"pi-go/internal/agent"
@@ -5026,6 +5027,15 @@ func TestTUIComposerAutoHeight(t *testing.T) {
 	}
 	if lines := strings.Split(m.composer.View(), "\n"); len(lines) != 1 {
 		t.Fatalf("expected 1 rendered line when empty, got %d:\n%s", len(lines), m.composer.View())
+	}
+	// Verify composer box spans the exact terminal width (symmetric left/right edges).
+	rendered := strings.Split(m.View().Content, "\n")
+	for _, line := range rendered {
+		if strings.HasPrefix(line, "╭") || strings.Contains(line, "╭") {
+			if w := lipgloss.Width(line); w != 100 {
+				t.Fatalf("expected composer top border width 100, got %d", w)
+			}
+		}
 	}
 
 	// Shift+Enter inserts a newline and grows composer cleanly to 2 rows with › only on line 0.
@@ -5380,7 +5390,7 @@ func (st themeStyles) renderMarkdownLight(text string, width int) string {
 		if codeLang != "" {
 			header = st.dim.Render("```"+codeLang) + "\n"
 		}
-		block := st.codeBlock.Width(max(20, width-2)).Render(header + strings.Join(codeBuf, "\n"))
+		block := st.codeBlock.Width(max(20, width)).Render(header + strings.Join(codeBuf, "\n"))
 		out = append(out, block)
 		codeBuf = nil
 		codeLang = ""
@@ -6361,7 +6371,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 		if body != "" {
 			inner += "\n" + body
 		}
-		return m.styles.toolBorder.Width(max(24, width-2)).Render(inner)
+		return m.styles.toolBorder.Width(max(24, width)).Render(inner)
 
 	case itemBash:
 		prefix := "!"
@@ -6394,7 +6404,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 		if it.bashTrunc && it.bashSpill != "" {
 			inner += "\n" + m.styles.dim.Render("Full output: "+it.bashSpill)
 		}
-		return m.styles.bashBorder.Width(max(24, width-2)).Render(inner)
+		return m.styles.bashBorder.Width(max(24, width)).Render(inner)
 
 	case itemCompaction:
 		title := fmt.Sprintf("Context compacted (~%s tokens summarized)", formatTokens(it.compactBefore))
@@ -6465,7 +6475,7 @@ func (m *tuiModel) View() tea.View {
 		if m.running {
 			boxStyle = m.styles.composerBusy
 		}
-		composerBox := boxStyle.Width(max(20, m.width-2)).Render(m.composer.View())
+		composerBox := boxStyle.Width(max(20, m.width)).Render(m.composer.View())
 
 		// 4. Footer bar.
 		ctxPct := 0.0

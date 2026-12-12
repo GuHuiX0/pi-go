@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"google.golang.org/genai"
 
 	"pi-go/internal/agent"
@@ -92,6 +93,15 @@ func TestTUIComposerAutoHeight(t *testing.T) {
 	}
 	if lines := strings.Split(m.composer.View(), "\n"); len(lines) != 1 {
 		t.Fatalf("expected 1 rendered line when empty, got %d:\n%s", len(lines), m.composer.View())
+	}
+	// Verify composer box spans the exact terminal width (symmetric left/right edges).
+	rendered := strings.Split(m.View().Content, "\n")
+	for _, line := range rendered {
+		if strings.HasPrefix(line, "╭") || strings.Contains(line, "╭") {
+			if w := lipgloss.Width(line); w != 100 {
+				t.Fatalf("expected composer top border width 100, got %d", w)
+			}
+		}
 	}
 
 	// Shift+Enter inserts a newline and grows composer cleanly to 2 rows with › only on line 0.

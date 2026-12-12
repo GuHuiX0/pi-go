@@ -277,7 +277,7 @@ func (st themeStyles) renderMarkdownLight(text string, width int) string {
 		if codeLang != "" {
 			header = st.dim.Render("```"+codeLang) + "\n"
 		}
-		block := st.codeBlock.Width(max(20, width-2)).Render(header + strings.Join(codeBuf, "\n"))
+		block := st.codeBlock.Width(max(20, width)).Render(header + strings.Join(codeBuf, "\n"))
 		out = append(out, block)
 		codeBuf = nil
 		codeLang = ""
