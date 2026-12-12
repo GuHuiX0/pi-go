@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
@@ -889,7 +890,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 				sections = append(sections, m.styles.thoughtBody.Render(wrapLine(strings.TrimSpace(it.thought), max(20, width-4))))
 			} else {
 				sections = append(sections, m.styles.thoughtHeader.Render(
-					fmt.Sprintf("[thinking · %d chars · Ctrl+T to show]", len(it.thought)),
+					fmt.Sprintf("[thinking · %d chars · Ctrl+T to show]", utf8.RuneCountInString(it.thought)),
 				))
 			}
 		}
@@ -1005,10 +1006,7 @@ func (m *tuiModel) View() tea.View {
 		stats := m.stats
 
 		// 1. Header bar.
-		cwdShort := filepath.ToSlash(stats.CWD)
-		if maxCWD := max(16, m.width-34); len(cwdShort) > maxCWD {
-			cwdShort = "..." + cwdShort[len(cwdShort)-maxCWD+3:]
-		}
+		cwdShort := truncateLeftRunes(filepath.ToSlash(stats.CWD), max(16, m.width-34))
 		headerLeft := m.styles.headerBrand.Render("pi-go") + "  " + m.styles.headerMeta.Render(cwdShort)
 		headerRight := m.styles.headerMeta.Render("session:" + stats.SessionID)
 		headerGap := max(1, m.width-lipgloss.Width(headerLeft)-lipgloss.Width(headerRight)-2)

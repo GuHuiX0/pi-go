@@ -406,10 +406,11 @@ func serializeEntriesForSummary(entries []Entry) string {
 }
 
 func truncateSummaryText(s string, maxChars int) string {
-	if len(s) <= maxChars {
+	runes := []rune(s)
+	if len(runes) <= maxChars {
 		return s
 	}
-	return fmt.Sprintf("%s\n[... %d more bytes truncated]", s[:maxChars], len(s)-maxChars)
+	return fmt.Sprintf("%s\n[... %d more chars truncated]", string(runes[:maxChars]), len(runes)-maxChars)
 }
 
 func buildSummarizationPrompt(transcript string, prev *CompactionRecord, custom string) string {

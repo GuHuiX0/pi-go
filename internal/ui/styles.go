@@ -210,10 +210,25 @@ func formatToolCallArg(call *genai.FunctionCall) string {
 
 func truncateOneLine(s string, maxLen int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:max(0, maxLen)])
+	}
+	return string(runes[:maxLen-3]) + "..."
+}
+
+func truncateLeftRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[len(runes)-max(0, maxRunes):])
+	}
+	return "..." + string(runes[len(runes)-(maxRunes-3):])
 }
 
 func (st themeStyles) renderDiff(diff string, maxLines int, expanded bool) string {

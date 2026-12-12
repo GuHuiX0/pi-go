@@ -346,8 +346,8 @@ func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
 				}
 				if sum.Preview == "" && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
 					txt := strings.Join(strings.Fields(llm.ContentText(e.Content)), " ")
-					if len(txt) > 80 {
-						txt = txt[:77] + "..."
+					if runes := []rune(txt); len(runes) > 80 {
+						txt = string(runes[:77]) + "..."
 					}
 					sum.Preview = txt
 				}

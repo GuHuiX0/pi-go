@@ -5,6 +5,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -171,5 +172,25 @@ func TestTUINativePasteMsgAndCollapsedPill(t *testing.T) {
 	expectedFull := strings.Join(longLines, "\n") + " summarize this"
 	if len(m2.items) != 1 || m2.items[0].text != expectedFull {
 		t.Fatalf("expected expanded full prompt of %d bytes, got len=%d", len(expectedFull), len(m2.items[0].text))
+	}
+}
+
+func TestUTF8SafeUITruncation(t *testing.T) {
+	cjk := "你好世界这是一个非常长的中文字符串用于测试截断"
+	got := truncateOneLine(cjk, 10)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != 10 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("truncateOneLine invalid: %q (runes=%d)", got, utf8.RuneCountInString(got))
+	}
+	// Edge case: maxLen <= 3 must not panic.
+	if small := truncateOneLine(cjk, 2); !utf8.ValidString(small) || utf8.RuneCountInString(small) != 2 {
+		t.Fatalf("truncateOneLine(maxLen=2) invalid: %q", small)
+	}
+
+	left := truncateLeftRunes("/Users/开发者/非常长的目录名称/项目源码/pi-go", 14)
+	if !utf8.ValidString(left) || utf8.RuneCountInString(left) != 14 || !strings.HasPrefix(left, "...") {
+		t.Fatalf("truncateLeftRunes invalid: %q (runes=%d)", left, utf8.RuneCountInString(left))
+	}
+	if smallLeft := truncateLeftRunes(cjk, 2); !utf8.ValidString(smallLeft) || utf8.RuneCountInString(smallLeft) != 2 {
+		t.Fatalf("truncateLeftRunes(maxRunes=2) invalid: %q", smallLeft)
 	}
 }

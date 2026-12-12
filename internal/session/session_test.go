@@ -5,6 +5,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 
@@ -120,5 +121,42 @@ func TestCompactionProjectionAndFileTracking(t *testing.T) {
 	}
 	if got := llm.ContentText(view.Contents[len(view.Contents)-1]); got != "Step 3" {
 		t.Fatalf("expected final message Step 3, got %q", got)
+	}
+}
+
+func TestUTF8SafeTruncation(t *testing.T) {
+	// Session preview truncation on multi-byte CJK text must remain valid UTF-8.
+	dir := t.TempDir()
+	store, err := New("/tmp/项目", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longCJK := strings.Repeat("中文测试字符", 30) // 180 runes, 540 bytes
+	if _, err := store.AppendContent(llm.UserContent(longCJK), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	summaries, err := ListSessions("/tmp/项目", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("expected 1 summary, got %d", len(summaries))
+	}
+	prev := summaries[0].Preview
+	if !utf8.ValidString(prev) {
+		t.Fatalf("session preview contains invalid UTF-8: %q", prev)
+	}
+	if !strings.HasSuffix(prev, "...") || utf8.RuneCountInString(prev) != 80 {
+		t.Fatalf("expected 80-rune preview ending with ..., got %d runes: %q", utf8.RuneCountInString(prev), prev)
+	}
+
+	// Compaction summary truncation must also remain valid UTF-8.
+	trunc := truncateSummaryText(longCJK, 20)
+	if !utf8.ValidString(trunc) {
+		t.Fatalf("truncateSummaryText produced invalid UTF-8: %q", trunc)
+	}
+	if !strings.HasPrefix(trunc, string([]rune(longCJK)[:20])) {
+		t.Fatalf("unexpected truncated prefix: %q", trunc)
 	}
 }
