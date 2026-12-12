@@ -372,3 +372,19 @@ func TestReadToolOffsetValidationAndLargeFileEarlyStop(t *testing.T) {
 		t.Fatalf("unexpected continuation hint at EOF:\n%s", res.Output)
 	}
 }
+
+func TestProbeShellEnvCachesResult(t *testing.T) {
+	dir := t.TempDir()
+	env1 := ProbeShellEnv(dir, "")
+	if !env1.Probed || env1.ShellPath == "" {
+		t.Fatalf("expected ProbeShellEnv to probe shell, got %+v", env1)
+	}
+	start := time.Now()
+	env2 := ProbeShellEnv(dir, "")
+	if env1 != env2 {
+		t.Fatalf("cached ShellEnv mismatch: %+v vs %+v", env1, env2)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected cached ProbeShellEnv to return immediately, took %s", elapsed)
+	}
+}

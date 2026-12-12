@@ -38,6 +38,43 @@ type BashOutput struct {
 	Duration       time.Duration
 }
 
+// ShellEnv reports CLI tool availability probed once in the resolved bash shell.
+type ShellEnv struct {
+	ShellPath string
+	HasRG     bool
+	HasGit    bool
+	Probed    bool
+}
+
+var shellEnvCache sync.Map // resolved shell path -> ShellEnv
+
+// ProbeShellEnv checks once per resolved shell path whether rg and git are available.
+func ProbeShellEnv(cwd, customShell string) ShellEnv {
+	shell, _, _, err := resolveBashShell(customShell)
+	if err != nil {
+		return ShellEnv{}
+	}
+	if cached, ok := shellEnvCache.Load(shell); ok {
+		return cached.(ShellEnv)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	out, err := RunBash(ctx, cwd, shell, `command -v rg >/dev/null 2>&1 && echo RG=1; command -v git >/dev/null 2>&1 && echo GIT=1; true`, 0, nil)
+	if err != nil || out.TimedOut || out.Cancelled {
+		return ShellEnv{ShellPath: shell}
+	}
+	env := ShellEnv{
+		ShellPath: shell,
+		HasRG:     strings.Contains(out.Output, "RG=1"),
+		HasGit:    strings.Contains(out.Output, "GIT=1"),
+		Probed:    true,
+	}
+	shellEnvCache.Store(shell, env)
+	return env
+}
+
 // BashTool executes shell commands via bash.
 type BashTool struct {
 	cwd       string

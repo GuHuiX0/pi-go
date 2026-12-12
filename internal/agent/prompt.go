@@ -16,6 +16,7 @@ type PromptOptions struct {
 	AppendSystemPrompt string
 	CWD                string
 	Tools              []tool.Tool
+	ShellEnv           tool.ShellEnv
 }
 
 // BuildSystemPrompt constructs a clean, structured system prompt tailored to the registered tools.
@@ -67,13 +68,37 @@ func BuildSystemPrompt(opts PromptOptions) string {
 		sections = append(sections, "<addendum>\n"+strings.TrimSpace(opts.AppendSystemPrompt)+"\n</addendum>")
 	}
 
-	envInfo := fmt.Sprintf("<environment>\ncwd: %s\nos: %s/%s\ndate: %s\n</environment>",
-		filepath.ToSlash(opts.CWD),
-		runtime.GOOS,
-		runtime.GOARCH,
-		time.Now().Format("2006-01-02"),
-	)
-	sections = append(sections, envInfo)
+	envLines := []string{
+		fmt.Sprintf("cwd: %s", filepath.ToSlash(opts.CWD)),
+		fmt.Sprintf("os: %s/%s", runtime.GOOS, runtime.GOARCH),
+		fmt.Sprintf("date: %s", time.Now().Format("2006-01-02")),
+	}
+	if opts.ShellEnv.Probed {
+		var avail, missing []string
+		if opts.ShellEnv.HasRG {
+			avail = append(avail, "rg")
+		} else {
+			missing = append(missing, "rg")
+		}
+		if opts.ShellEnv.HasGit {
+			avail = append(avail, "git")
+		} else {
+			missing = append(missing, "git")
+		}
+		if len(avail) > 0 {
+			envLines = append(envLines, "shell_tools: "+strings.Join(avail, ", "))
+		}
+		if len(missing) > 0 {
+			envLines = append(envLines, "missing_shell_tools: "+strings.Join(missing, ", "))
+		}
+		switch {
+		case !opts.ShellEnv.HasRG && opts.ShellEnv.HasGit:
+			envLines = append(envLines, "search_hint: rg is unavailable in this shell; prefer `git grep` (or `grep -rn`) instead of `rg`.")
+		case !opts.ShellEnv.HasRG && !opts.ShellEnv.HasGit:
+			envLines = append(envLines, "search_hint: rg and git are unavailable in this shell; use `grep -rn` and `find`.")
+		}
+	}
+	sections = append(sections, "<environment>\n"+strings.Join(envLines, "\n")+"\n</environment>")
 
 	return strings.Join(sections, "\n\n")
 }

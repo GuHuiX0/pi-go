@@ -73,6 +73,7 @@ type Config struct {
 	CWD                string
 	SessionDir         string
 	ShellPath          string
+	ShellEnv           *tool.ShellEnv
 	Model              string
 	ThinkingLevel      llm.ThinkingLevel
 	CustomPrompt       string
@@ -106,6 +107,8 @@ type Runtime struct {
 	cwd                string
 	sessionDir         string
 	shellPath          string
+	shellEnvOnce       sync.Once
+	shellEnv           tool.ShellEnv
 	model              string
 	thinking           llm.ThinkingLevel
 	customPrompt       string
@@ -147,7 +150,7 @@ func NewRuntime(cfg Config) *Runtime {
 		thinking = view.ThinkingLevel
 	}
 
-	return &Runtime{
+	rt := &Runtime{
 		stream:             cfg.Stream,
 		tools:              toolsReg,
 		store:              store,
@@ -163,6 +166,11 @@ func NewRuntime(cfg Config) *Runtime {
 		hooks:              cfg.Hooks,
 		noSession:          cfg.NoSession,
 	}
+	if cfg.ShellEnv != nil {
+		rt.shellEnv = *cfg.ShellEnv
+		rt.shellEnvOnce.Do(func() {})
+	}
+	return rt
 }
 
 func (r *Runtime) Store() *session.Store {
@@ -277,6 +285,15 @@ func (r *Runtime) Stats() SessionStats {
 	}
 }
 
+func (r *Runtime) resolvedShellEnv() tool.ShellEnv {
+	r.shellEnvOnce.Do(func() {
+		if _, hasBash := r.tools.Get("bash"); hasBash {
+			r.shellEnv = tool.ProbeShellEnv(r.cwd, r.shellPath)
+		}
+	})
+	return r.shellEnv
+}
+
 // SystemPrompt renders the current system prompt.
 func (r *Runtime) SystemPrompt() string {
 	return BuildSystemPrompt(PromptOptions{
@@ -284,6 +301,7 @@ func (r *Runtime) SystemPrompt() string {
 		AppendSystemPrompt: r.appendSystemPrompt,
 		CWD:                r.cwd,
 		Tools:              r.tools.All(),
+		ShellEnv:           r.resolvedShellEnv(),
 	})
 }
 

@@ -498,3 +498,34 @@ func TestParallelReadOnlyToolCallsPreserveOrderAndBarrier(t *testing.T) {
 		t.Fatalf("r2 output = %q, want ok:second", out)
 	}
 }
+
+func TestBuildSystemPromptReportsShellToolAvailability(t *testing.T) {
+	// Missing rg, git available -> explicit git grep guidance.
+	pNoRG := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: false, HasGit: true},
+	})
+	if !strings.Contains(pNoRG, "shell_tools: git") ||
+		!strings.Contains(pNoRG, "missing_shell_tools: rg") ||
+		!strings.Contains(pNoRG, "git grep") {
+		t.Fatalf("expected git grep hint when rg is missing, got:\n%s", pNoRG)
+	}
+
+	// Both available -> no missing tools or fallback hint.
+	pBoth := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: true, HasGit: true},
+	})
+	if !strings.Contains(pBoth, "shell_tools: rg, git") || strings.Contains(pBoth, "missing_shell_tools") || strings.Contains(pBoth, "search_hint") {
+		t.Fatalf("unexpected prompt when both rg and git exist:\n%s", pBoth)
+	}
+
+	// Neither available -> grep -rn / find fallback hint.
+	pNeither := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: false, HasGit: false},
+	})
+	if !strings.Contains(pNeither, "missing_shell_tools: rg, git") || !strings.Contains(pNeither, "grep -rn") {
+		t.Fatalf("expected grep/find hint when both missing, got:\n%s", pNeither)
+	}
+}
