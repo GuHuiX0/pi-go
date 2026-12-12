@@ -281,12 +281,16 @@ func formatSessionsList(list []session.SessionSummary, currentID string) string 
 		if preview == "" {
 			preview = "(empty)"
 		}
-		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%d msgs)  %s\n",
+		countLabel := fmt.Sprintf("%d msgs", s.MessageCount)
+		if s.MessageCount == 0 && s.FileSize > 0 {
+			countLabel = fmt.Sprintf("%.1fKB", float64(s.FileSize)/1024)
+		}
+		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%s)  %s\n",
 			marker,
 			i+1,
 			s.ID,
 			s.UpdatedAt.Local().Format("2006-01-02 15:04"),
-			s.MessageCount,
+			countLabel,
 			preview,
 		)
 	}

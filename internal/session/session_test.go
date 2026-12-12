@@ -160,3 +160,97 @@ func TestUTF8SafeTruncation(t *testing.T) {
 		t.Fatalf("unexpected truncated prefix: %q", trunc)
 	}
 }
+
+func TestStoreCachedStatsMatchesRecomputed(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/stats", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(stage string) {
+		t.Helper()
+		st := store.Stats()
+		entries := store.Entries()
+		wantCtx := EstimateContextTokens(entries)
+		wantUsage := BuildContextFromEntries(entries).TotalUsage
+		if st.ContextTokens != wantCtx {
+			t.Fatalf("%s: cached ContextTokens=%d, want %d", stage, st.ContextTokens, wantCtx)
+		}
+		if st.TotalUsage != wantUsage {
+			t.Fatalf("%s: cached TotalUsage=%+v, want %+v", stage, st.TotalUsage, wantUsage)
+		}
+		if st.EntryCount != len(entries) {
+			t.Fatalf("%s: cached EntryCount=%d, want %d", stage, st.EntryCount, len(entries))
+		}
+	}
+
+	check("empty")
+	_, _ = store.AppendContent(llm.UserContent("initial question about architecture"), "", "", nil)
+	check("after user")
+	_, _ = store.AppendBash(BashRecord{Command: "ls", Output: "main.go\ngo.mod\n"})
+	check("after bash in context")
+	_, _ = store.AppendBash(BashRecord{Command: "secret", Output: "ignored", ExcludeFromContext: true})
+	check("after bash excluded")
+	_, _ = store.AppendContent(
+		genai.NewContentFromText("answer one", genai.RoleModel),
+		"gemini-2.5-pro",
+		"stop",
+		&llm.Usage{InputTokens: 120, OutputTokens: 30, TotalTokens: 150},
+	)
+	check("after model with usage")
+	_, _ = store.AppendContent(llm.UserContent("follow up prompt"), "", "", nil)
+	check("after follow-up user")
+	_, _ = store.AppendBash(BashRecord{Command: "pwd", Output: "/tmp/stats"})
+	check("after bash post-usage")
+	_, _ = store.AppendCompaction(CompactionRecord{
+		Summary:      "Summary of earlier work.",
+		TokensBefore: 500,
+	})
+	check("after compaction")
+	_, _ = store.AppendContent(llm.UserContent("post-compaction turn"), "", "", nil)
+	check("after post-compaction user")
+
+	// Re-opening from disk must also produce identical cached stats.
+	reopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Stats() != store.Stats() {
+		t.Fatalf("reopened stats %+v != live stats %+v", reopened.Stats(), store.Stats())
+	}
+}
+
+func TestSummarizeLargeSessionFileHeadTail(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/large", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.AppendConfig("gemini-2.5-flash", llm.ThinkingLow)
+	_, _ = store.AppendContent(llm.UserContent("First user prompt in large session"), "", "", nil)
+
+	// Pad middle beyond sessionSummaryFullScanMaxBytes (128KB).
+	bigPayload := strings.Repeat("middle output line\n", 1000)
+	for i := 0; i < 12; i++ {
+		_, _ = store.AppendContent(genai.NewContentFromText(bigPayload, genai.RoleModel), "gemini-2.5-flash", "stop", nil)
+	}
+	_, _ = store.AppendConfig("gemini-2.5-pro", llm.ThinkingHigh)
+
+	list, err := ListSessions("/tmp/large", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(list))
+	}
+	if list[0].Preview != "First user prompt in large session" {
+		t.Fatalf("expected head preview preserved, got %q", list[0].Preview)
+	}
+	if list[0].Model != "gemini-2.5-pro" {
+		t.Fatalf("expected tail model gemini-2.5-pro, got %q", list[0].Model)
+	}
+	if list[0].FileSize <= sessionSummaryFullScanMaxBytes {
+		t.Fatalf("expected test file > %d bytes, got %d", sessionSummaryFullScanMaxBytes, list[0].FileSize)
+	}
+}

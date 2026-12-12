@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,8 +110,18 @@ type SessionSummary struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
-	MessageCount int
+	MessageCount int   // exact for normal files; 0 when sampled on large (>128KB) files
+	FileSize     int64
 	Preview      string
+}
+
+// StoreStats is an O(1) snapshot of running session counters.
+type StoreStats struct {
+	SessionID     string
+	SessionPath   string
+	ContextTokens int
+	TotalUsage    llm.Usage
+	EntryCount    int
 }
 
 // ContextView is the reconstructed native Gemini conversation state built from session entries.
@@ -125,13 +136,16 @@ type ContextView struct {
 
 // Store manages one append-only JSONL session (or an in-memory ephemeral session).
 type Store struct {
-	mu          sync.RWMutex
-	id          string
-	cwd         string
-	filePath    string // empty when in-memory (--no-session)
-	headerSaved bool
-	createdAt   time.Time
-	entries     []Entry
+	mu            sync.RWMutex
+	id            string
+	cwd           string
+	filePath      string // empty when in-memory (--no-session)
+	headerSaved   bool
+	createdAt     time.Time
+	entries       []Entry
+	totalUsage    llm.Usage
+	contextTokens int
+	hasModelUsage bool
 }
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
@@ -231,16 +245,41 @@ func Open(path string) (*Store, error) {
 	if s.id == "" {
 		s.id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
+	s.recomputeStatsLocked()
 	return s, nil
 }
 
 // ContinueLatest opens the most recently updated session for cwd, or creates a new one if none exists.
 func ContinueLatest(cwd, sessionDir string) (*Store, error) {
-	list, err := ListSessions(cwd, sessionDir)
-	if err != nil || len(list) == 0 {
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
 		return New(cwd, sessionDir)
 	}
-	return Open(list[0].Path)
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return New(cwd, sessionDir)
+	}
+	var (
+		newestPath string
+		newestTime time.Time
+	)
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
+			continue
+		}
+		info, ierr := de.Info()
+		if ierr != nil {
+			continue
+		}
+		if newestPath == "" || info.ModTime().After(newestTime) {
+			newestPath = filepath.Join(dir, de.Name())
+			newestTime = info.ModTime()
+		}
+	}
+	if newestPath == "" {
+		return New(cwd, sessionDir)
+	}
+	return Open(newestPath)
 }
 
 // FindSession locates a session file by path, exact ID, or unique ID prefix.
@@ -299,7 +338,7 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, summarizeSessionFile(fullPath, info.ModTime()))
+		out = append(out, summarizeSessionFile(fullPath, info.Size(), info.ModTime()))
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -308,11 +347,66 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 	return out, nil
 }
 
-func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
+const (
+	sessionSummaryFullScanMaxBytes = 128 * 1024
+	sessionSummarySampleBytes      = 64 * 1024
+)
+
+type summaryLine struct {
+	Type      EntryType       `json:"type"`
+	ID        string          `json:"id"`
+	CWD       string          `json:"cwd"`
+	Timestamp time.Time       `json:"timestamp"`
+	Model     string          `json:"model"`
+	Config    *ConfigRecord   `json:"config"`
+	Content   json.RawMessage `json:"content"`
+}
+
+func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
+	var e summaryLine
+	if json.Unmarshal(raw, &e) != nil {
+		return
+	}
+	switch e.Type {
+	case EntryHeader:
+		if e.ID != "" {
+			sum.ID = e.ID
+		}
+		sum.CWD = e.CWD
+		sum.CreatedAt = e.Timestamp
+	case EntryConfig:
+		if e.Config != nil && e.Config.Model != "" {
+			sum.Model = e.Config.Model
+		}
+	case EntryContent:
+		if len(e.Content) == 0 || string(e.Content) == "null" {
+			return
+		}
+		if countMessages {
+			sum.MessageCount++
+		}
+		if e.Model != "" {
+			sum.Model = e.Model
+		}
+		if sum.Preview == "" {
+			var c genai.Content
+			if json.Unmarshal(e.Content, &c) == nil && c.Role == genai.RoleUser && !llm.IsFunctionResponseContent(&c) {
+				txt := strings.Join(strings.Fields(llm.ContentText(&c)), " ")
+				if runes := []rune(txt); len(runes) > 80 {
+					txt = string(runes[:77]) + "..."
+				}
+				sum.Preview = txt
+			}
+		}
+	}
+}
+
+func summarizeSessionFile(path string, fileSize int64, modTime time.Time) SessionSummary {
 	sum := SessionSummary{
 		ID:        strings.TrimSuffix(filepath.Base(path), ".jsonl"),
 		Path:      path,
 		UpdatedAt: modTime,
+		FileSize:  fileSize,
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -320,36 +414,39 @@ func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
 	}
 	defer f.Close()
 
+	if fileSize <= sessionSummaryFullScanMaxBytes {
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+		for scanner.Scan() {
+			applySummaryLine(&sum, scanner.Bytes(), true)
+		}
+		return sum
+	}
+
+	// Large session file: read head for header + initial user preview, then seek to tail for latest model.
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
-	for scanner.Scan() {
-		var e Entry
-		if json.Unmarshal(scanner.Bytes(), &e) != nil {
-			continue
+	headBytes := 0
+	for lines := 0; scanner.Scan(); lines++ {
+		raw := scanner.Bytes()
+		headBytes += len(raw) + 1
+		applySummaryLine(&sum, raw, false)
+		if sum.Preview != "" && headBytes >= sessionSummarySampleBytes {
+			break
 		}
-		switch e.Type {
-		case EntryHeader:
-			if e.ID != "" {
-				sum.ID = e.ID
-			}
-			sum.CWD = e.CWD
-			sum.CreatedAt = e.Timestamp
-		case EntryConfig:
-			if e.Config != nil && e.Config.Model != "" {
-				sum.Model = e.Config.Model
-			}
-		case EntryContent:
-			if e.Content != nil {
-				sum.MessageCount++
-				if e.Model != "" {
-					sum.Model = e.Model
-				}
-				if sum.Preview == "" && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
-					txt := strings.Join(strings.Fields(llm.ContentText(e.Content)), " ")
-					if runes := []rune(txt); len(runes) > 80 {
-						txt = string(runes[:77]) + "..."
-					}
-					sum.Preview = txt
+		if lines >= 20 && headBytes >= sessionSummarySampleBytes {
+			break
+		}
+	}
+
+	if offset := fileSize - sessionSummarySampleBytes; offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err == nil {
+			tailScanner := bufio.NewScanner(f)
+			tailScanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+			// Skip the first partial line landed on by the raw byte seek.
+			if tailScanner.Scan() {
+				for tailScanner.Scan() {
+					applySummaryLine(&sum, tailScanner.Bytes(), false)
 				}
 			}
 		}
@@ -360,6 +457,19 @@ func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
 func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
 func (s *Store) CWD() string      { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
 func (s *Store) FilePath() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+
+// Stats returns an O(1) snapshot of running token and entry counters.
+func (s *Store) Stats() StoreStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return StoreStats{
+		SessionID:     s.id,
+		SessionPath:   s.filePath,
+		ContextTokens: s.contextTokens,
+		TotalUsage:    s.totalUsage,
+		EntryCount:    len(s.entries),
+	}
+}
 
 func (s *Store) Entries() []Entry {
 	s.mu.RLock()
@@ -429,7 +539,61 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 		}
 	}
 	s.entries = append(s.entries, e)
+	s.applyStatsEntryLocked(e)
 	return e, nil
+}
+
+func (s *Store) applyStatsEntryLocked(e Entry) {
+	switch e.Type {
+	case EntryCompaction:
+		s.recomputeStatsLocked()
+	case EntryContent:
+		if e.Usage != nil {
+			s.totalUsage.Add(*e.Usage)
+		}
+		if e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
+			if ct := e.Usage.ContextTokens(); ct > 0 {
+				s.contextTokens = ct
+				s.hasModelUsage = true
+				return
+			}
+		}
+		s.contextTokens += estimateEntryTokens(e)
+	case EntryBash:
+		if e.Bash == nil || e.Bash.ExcludeFromContext {
+			return
+		}
+		if s.hasModelUsage {
+			s.contextTokens += estimateEntryTokens(e)
+		} else {
+			s.contextTokens += EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
+		}
+	}
+}
+
+func (s *Store) recomputeStatsLocked() {
+	var total llm.Usage
+	lastCompIdx := -1
+	for i, e := range s.entries {
+		if e.Type == EntryCompaction && e.Compaction != nil {
+			lastCompIdx = i
+		}
+		if e.Type == EntryContent && e.Usage != nil {
+			total.Add(*e.Usage)
+		}
+	}
+	s.totalUsage = total
+	s.contextTokens = EstimateContextTokens(s.entries)
+	s.hasModelUsage = false
+	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
+		e := s.entries[i]
+		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" && e.Usage.ContextTokens() > 0 {
+			s.hasModelUsage = true
+			break
+		}
+	}
 }
 
 func (s *Store) persistLocked(e Entry) error {

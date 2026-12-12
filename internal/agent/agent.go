@@ -258,20 +258,19 @@ func (r *Runtime) Stats() SessionStats {
 	thinking := r.thinking
 	r.mu.RUnlock()
 
-	entries := store.Entries()
-	view := session.BuildContextFromEntries(entries)
+	st := store.Stats()
 	modelInfo := llm.LookupModel(model)
 
 	return SessionStats{
-		SessionID:     store.ID(),
-		SessionPath:   store.FilePath(),
+		SessionID:     st.SessionID,
+		SessionPath:   st.SessionPath,
 		CWD:           r.cwd,
 		Model:         model,
 		ThinkingLevel: thinking,
-		ContextTokens: session.EstimateContextTokens(entries),
+		ContextTokens: st.ContextTokens,
 		ContextWindow: modelInfo.ContextWindow,
-		TotalUsage:    view.TotalUsage,
-		EntryCount:    len(entries),
+		TotalUsage:    st.TotalUsage,
+		EntryCount:    st.EntryCount,
 	}
 }
 
