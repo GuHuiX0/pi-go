@@ -534,20 +534,19 @@ func (r *Runtime) Stats() SessionStats {
 	thinking := r.thinking
 	r.mu.RUnlock()
 
-	entries := store.Entries()
-	view := session.BuildContextFromEntries(entries)
+	st := store.Stats()
 	modelInfo := llm.LookupModel(model)
 
 	return SessionStats{
-		SessionID:     store.ID(),
-		SessionPath:   store.FilePath(),
+		SessionID:     st.SessionID,
+		SessionPath:   st.SessionPath,
 		CWD:           r.cwd,
 		Model:         model,
 		ThinkingLevel: thinking,
-		ContextTokens: session.EstimateContextTokens(entries),
+		ContextTokens: st.ContextTokens,
 		ContextWindow: modelInfo.ContextWindow,
-		TotalUsage:    view.TotalUsage,
-		EntryCount:    len(entries),
+		TotalUsage:    st.TotalUsage,
+		EntryCount:    st.EntryCount,
 	}
 }
 
@@ -561,14 +560,17 @@ func (r *Runtime) SystemPrompt() string {
 	})
 }
 
+func safeEmit(emit func(Event)) func(Event) {
+	if emit != nil {
+		return emit
+	}
+	return func(Event) {}
+}
+
 // Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
 // or ctx is cancelled.
 func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
 		return fmt.Errorf("persist user message: %w", err)
@@ -630,9 +632,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 					continue
 				}
 			}
-			if turnRes.Content != nil && llm.ContentText(turnRes.Content) != "" {
-				_, _ = store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
+				_, _ = store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -652,11 +654,15 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 			return nil
 		}
 
-		// Execute requested function calls and send all FunctionResponses back as one user turn.
+		// Execute requested function calls and always persist a matching FunctionResponse
+		// for every call so mid-turn cancellation never leaves unanswered calls in history.
 		respParts := make([]*genai.Part, 0, len(calls))
+		var cancelErr error
 		for _, call := range calls {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				cancelErr = ctx.Err()
+				respParts = append(respParts, llm.NewFunctionResponsePart(call, "", errors.New("cancelled")))
+				continue
 			}
 			callSeq++
 			callKey := call.ID
@@ -691,26 +697,18 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 				Err:          toolErr,
 			})
 
-			payload := map[string]any{"output": res.Output}
-			if toolErr != nil {
-				errMsg := res.Output
-				if errMsg == "" {
-					errMsg = toolErr.Error()
-				}
-				payload = map[string]any{"error": errMsg}
+			respParts = append(respParts, llm.NewFunctionResponsePart(call, res.Output, toolErr))
+			if ctx.Err() != nil {
+				cancelErr = ctx.Err()
 			}
-			respParts = append(respParts, &genai.Part{
-				FunctionResponse: &genai.FunctionResponse{
-					ID:       call.ID,
-					Name:     call.Name,
-					Response: payload,
-				},
-			})
 		}
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
 		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
 			return fmt.Errorf("persist tool responses: %w", perr)
+		}
+		if cancelErr != nil {
+			return cancelErr
 		}
 	}
 
@@ -721,11 +719,7 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
 func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromContext bool, emit func(Event)) (session.BashRecord, error) {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
 
@@ -772,11 +766,7 @@ func (r *Runtime) maybeAutoCompact(ctx context.Context, reason string, emit func
 }
 
 func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, emit func(Event)) (session.CompactionRecord, error) {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	send(Event{Kind: EventCompactionStart, Reason: reason})
 	rec, err := session.Compact(ctx, r.stream, r.Model(), r.Store().Entries(), r.compaction, custom)
@@ -799,6 +789,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"path/filepath"
@@ -930,6 +921,188 @@ func TestAgentMultiTurnToolLoopAndBashEscape(t *testing.T) {
 	}
 }
 
+func TestCancelMidToolLoopPersistsAllResponses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("content A\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("content B\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		captured [][]*genai.Content
+	)
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		mu.Lock()
+		idx := calls
+		calls++
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+		mu.Unlock()
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx == 0 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "a.txt"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "tc_2", Name: "read", Args: map[string]any{"path": "b.txt"}}},
+							},
+						},
+					}},
+				}, nil)
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("Recovered cleanly.", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var executed []string
+
+	rt := NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+		Hooks: Hooks{
+			AfterToolCall: func(_ context.Context, call *genai.FunctionCall, _ *tool.Result, _ error) {
+				executed = append(executed, call.ID)
+				cancel() // cancel immediately after the first tool completes
+			},
+		},
+	})
+
+	err := rt.Prompt(ctx, "Read both files", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(executed) != 1 || executed[0] != "tc_1" {
+		t.Fatalf("expected only tc_1 to execute before cancel, got %v", executed)
+	}
+
+	// Follow-up prompt must succeed and send matching FunctionResponses for BOTH tc_1 and tc_2.
+	if err := rt.Prompt(context.Background(), "Continue", nil); err != nil {
+		t.Fatalf("follow-up Prompt failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 Gemini calls total, got %d", calls)
+	}
+
+	history := captured[1]
+	if len(history) < 3 {
+		t.Fatalf("expected at least 3 turns in follow-up request, got %d", len(history))
+	}
+	modelTurn := history[1]
+	userFollowUp := history[2]
+	if len(llm.ContentFunctionCalls(modelTurn)) != 2 {
+		t.Fatalf("expected 2 calls in model turn, got %d", len(llm.ContentFunctionCalls(modelTurn)))
+	}
+	resps := llm.ContentFunctionResponses(userFollowUp)
+	if len(resps) != 2 {
+		t.Fatalf("expected 2 matching FunctionResponses persisted on cancel, got %d", len(resps))
+	}
+	out1, isErr1 := llm.FunctionResponseText(resps[0])
+	if resps[0].ID != "tc_1" || isErr1 || !strings.Contains(out1, "content A") {
+		t.Fatalf("unexpected tc_1 response: id=%q isErr=%v text=%q", resps[0].ID, isErr1, out1)
+	}
+	out2, isErr2 := llm.FunctionResponseText(resps[1])
+	if resps[1].ID != "tc_2" || !isErr2 || !strings.Contains(out2, "cancelled") {
+		t.Fatalf("unexpected tc_2 cancelled response: id=%q isErr=%v text=%q", resps[1].ID, isErr2, out2)
+	}
+	if !strings.Contains(llm.ContentText(userFollowUp), "Continue") {
+		t.Fatalf("expected merged follow-up user text, got %q", llm.ContentText(userFollowUp))
+	}
+}
+
+func TestCancelMidStreamStripsPartialFunctionCall(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var calls int
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		calls++
+		callNum := calls
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if callNum == 1 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{Text: "Partial explanation before cancel."},
+								{FunctionCall: &genai.FunctionCall{ID: "tc_orphan", Name: "read", Args: map[string]any{"path": "a.txt"}}},
+							},
+						},
+					}},
+				}, nil)
+				cancel()
+				yield(nil, context.Canceled)
+				return
+			}
+			// Verify no orphaned FunctionCall is sent on subsequent prompt.
+			for _, c := range contents {
+				if len(llm.ContentFunctionCalls(c)) > 0 {
+					t.Errorf("found orphaned FunctionCall in subsequent request: %+v", c.Parts)
+				}
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("All good.", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	rt := NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	err := rt.Prompt(ctx, "Start work", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Partial visible text should be preserved, without the unexecuted FunctionCall.
+	view := rt.Store().BuildContext()
+	foundText := false
+	for _, c := range view.Contents {
+		if len(llm.ContentFunctionCalls(c)) > 0 {
+			t.Fatalf("unexpected FunctionCall persisted on aborted stream: %+v", c.Parts)
+		}
+		if strings.Contains(llm.ContentText(c), "Partial explanation") {
+			foundText = true
+		}
+	}
+	if !foundText {
+		t.Fatalf("expected partial assistant text to be preserved")
+	}
+
+	if err := rt.Prompt(context.Background(), "Try again", nil); err != nil {
+		t.Fatalf("follow-up Prompt failed: %v", err)
+	}
+}
+
 ================================================
 FILE: internal/agent/prompt.go
 ================================================
@@ -1020,6 +1193,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"strings"
@@ -1282,6 +1456,60 @@ func ContentFunctionResponses(c *genai.Content) []*genai.FunctionResponse {
 // IsFunctionResponseContent reports whether c carries tool responses.
 func IsFunctionResponseContent(c *genai.Content) bool {
 	return len(ContentFunctionResponses(c)) > 0
+}
+
+// NewFunctionResponsePart builds a FunctionResponse part using the standard {"output"} or {"error"} payload.
+func NewFunctionResponsePart(call *genai.FunctionCall, output string, err error) *genai.Part {
+	payload := map[string]any{"output": output}
+	if err != nil {
+		errMsg := output
+		if errMsg == "" {
+			errMsg = err.Error()
+		}
+		payload = map[string]any{"error": errMsg}
+	}
+	return &genai.Part{
+		FunctionResponse: &genai.FunctionResponse{
+			ID:       call.ID,
+			Name:     call.Name,
+			Response: payload,
+		},
+	}
+}
+
+// FunctionResponseText extracts display text and error status from a FunctionResponse payload.
+func FunctionResponseText(fr *genai.FunctionResponse) (text string, isError bool) {
+	if fr == nil || fr.Response == nil {
+		return "", false
+	}
+	if s, ok := fr.Response["output"].(string); ok {
+		return s, false
+	}
+	if s, ok := fr.Response["error"].(string); ok {
+		return s, true
+	}
+	if b, err := json.Marshal(fr.Response); err == nil {
+		return string(b), false
+	}
+	return "", false
+}
+
+// StripFunctionCalls returns a copy of c with FunctionCall parts removed, or nil if no parts remain.
+// Used when persisting partial aborted streams so history never contains unanswered tool calls.
+func StripFunctionCalls(c *genai.Content) *genai.Content {
+	if c == nil || len(c.Parts) == 0 {
+		return nil
+	}
+	kept := make([]*genai.Part, 0, len(c.Parts))
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionCall == nil {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return &genai.Content{Role: c.Role, Parts: kept}
 }
 
 // PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)
@@ -1991,13 +2219,9 @@ func serializeEntriesForSummary(entries []Entry) string {
 			case genai.RoleUser:
 				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
 					for _, fr := range responses {
-						val := ""
-						if s, ok := fr.Response["output"].(string); ok {
-							val = s
-						} else if s, ok := fr.Response["error"].(string); ok {
-							val = "ERROR: " + s
-						} else if b, err := json.Marshal(fr.Response); err == nil {
-							val = string(b)
+						val, isErr := llm.FunctionResponseText(fr)
+						if isErr {
+							val = "ERROR: " + val
 						}
 						parts = append(parts, fmt.Sprintf("[Tool result %s]: %s", fr.Name, truncateSummaryText(val, summaryToolMaxChars)))
 					}
@@ -2024,10 +2248,11 @@ func serializeEntriesForSummary(entries []Entry) string {
 }
 
 func truncateSummaryText(s string, maxChars int) string {
-	if len(s) <= maxChars {
+	runes := []rune(s)
+	if len(runes) <= maxChars {
 		return s
 	}
-	return fmt.Sprintf("%s\n[... %d more bytes truncated]", s[:maxChars], len(s)-maxChars)
+	return fmt.Sprintf("%s\n[... %d more chars truncated]", string(runes[:maxChars]), len(runes)-maxChars)
 }
 
 func buildSummarizationPrompt(transcript string, prev *CompactionRecord, custom string) string {
@@ -2104,6 +2329,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 
@@ -2222,6 +2448,137 @@ func TestCompactionProjectionAndFileTracking(t *testing.T) {
 	}
 }
 
+func TestUTF8SafeTruncation(t *testing.T) {
+	// Session preview truncation on multi-byte CJK text must remain valid UTF-8.
+	dir := t.TempDir()
+	store, err := New("/tmp/项目", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longCJK := strings.Repeat("中文测试字符", 30) // 180 runes, 540 bytes
+	if _, err := store.AppendContent(llm.UserContent(longCJK), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	summaries, err := ListSessions("/tmp/项目", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("expected 1 summary, got %d", len(summaries))
+	}
+	prev := summaries[0].Preview
+	if !utf8.ValidString(prev) {
+		t.Fatalf("session preview contains invalid UTF-8: %q", prev)
+	}
+	if !strings.HasSuffix(prev, "...") || utf8.RuneCountInString(prev) != 80 {
+		t.Fatalf("expected 80-rune preview ending with ..., got %d runes: %q", utf8.RuneCountInString(prev), prev)
+	}
+
+	// Compaction summary truncation must also remain valid UTF-8.
+	trunc := truncateSummaryText(longCJK, 20)
+	if !utf8.ValidString(trunc) {
+		t.Fatalf("truncateSummaryText produced invalid UTF-8: %q", trunc)
+	}
+	if !strings.HasPrefix(trunc, string([]rune(longCJK)[:20])) {
+		t.Fatalf("unexpected truncated prefix: %q", trunc)
+	}
+}
+
+func TestStoreCachedStatsMatchesRecomputed(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/stats", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(stage string) {
+		t.Helper()
+		st := store.Stats()
+		entries := store.Entries()
+		wantCtx := EstimateContextTokens(entries)
+		wantUsage := BuildContextFromEntries(entries).TotalUsage
+		if st.ContextTokens != wantCtx {
+			t.Fatalf("%s: cached ContextTokens=%d, want %d", stage, st.ContextTokens, wantCtx)
+		}
+		if st.TotalUsage != wantUsage {
+			t.Fatalf("%s: cached TotalUsage=%+v, want %+v", stage, st.TotalUsage, wantUsage)
+		}
+		if st.EntryCount != len(entries) {
+			t.Fatalf("%s: cached EntryCount=%d, want %d", stage, st.EntryCount, len(entries))
+		}
+	}
+
+	check("empty")
+	_, _ = store.AppendContent(llm.UserContent("initial question about architecture"), "", "", nil)
+	check("after user")
+	_, _ = store.AppendBash(BashRecord{Command: "ls", Output: "main.go\ngo.mod\n"})
+	check("after bash in context")
+	_, _ = store.AppendBash(BashRecord{Command: "secret", Output: "ignored", ExcludeFromContext: true})
+	check("after bash excluded")
+	_, _ = store.AppendContent(
+		genai.NewContentFromText("answer one", genai.RoleModel),
+		"gemini-2.5-pro",
+		"stop",
+		&llm.Usage{InputTokens: 120, OutputTokens: 30, TotalTokens: 150},
+	)
+	check("after model with usage")
+	_, _ = store.AppendContent(llm.UserContent("follow up prompt"), "", "", nil)
+	check("after follow-up user")
+	_, _ = store.AppendBash(BashRecord{Command: "pwd", Output: "/tmp/stats"})
+	check("after bash post-usage")
+	_, _ = store.AppendCompaction(CompactionRecord{
+		Summary:      "Summary of earlier work.",
+		TokensBefore: 500,
+	})
+	check("after compaction")
+	_, _ = store.AppendContent(llm.UserContent("post-compaction turn"), "", "", nil)
+	check("after post-compaction user")
+
+	// Re-opening from disk must also produce identical cached stats.
+	reopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Stats() != store.Stats() {
+		t.Fatalf("reopened stats %+v != live stats %+v", reopened.Stats(), store.Stats())
+	}
+}
+
+func TestSummarizeLargeSessionFileHeadTail(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/large", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.AppendConfig("gemini-2.5-flash", llm.ThinkingLow)
+	_, _ = store.AppendContent(llm.UserContent("First user prompt in large session"), "", "", nil)
+
+	// Pad middle beyond sessionSummaryFullScanMaxBytes (128KB).
+	bigPayload := strings.Repeat("middle output line\n", 1000)
+	for i := 0; i < 12; i++ {
+		_, _ = store.AppendContent(genai.NewContentFromText(bigPayload, genai.RoleModel), "gemini-2.5-flash", "stop", nil)
+	}
+	_, _ = store.AppendConfig("gemini-2.5-pro", llm.ThinkingHigh)
+
+	list, err := ListSessions("/tmp/large", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(list))
+	}
+	if list[0].Preview != "First user prompt in large session" {
+		t.Fatalf("expected head preview preserved, got %q", list[0].Preview)
+	}
+	if list[0].Model != "gemini-2.5-pro" {
+		t.Fatalf("expected tail model gemini-2.5-pro, got %q", list[0].Model)
+	}
+	if list[0].FileSize <= sessionSummaryFullScanMaxBytes {
+		t.Fatalf("expected test file > %d bytes, got %d", sessionSummaryFullScanMaxBytes, list[0].FileSize)
+	}
+}
+
 ================================================
 FILE: internal/session/store.go
 ================================================
@@ -2234,6 +2591,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -2336,8 +2694,18 @@ type SessionSummary struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
-	MessageCount int
+	MessageCount int   // exact for normal files; 0 when sampled on large (>128KB) files
+	FileSize     int64
 	Preview      string
+}
+
+// StoreStats is an O(1) snapshot of running session counters.
+type StoreStats struct {
+	SessionID     string
+	SessionPath   string
+	ContextTokens int
+	TotalUsage    llm.Usage
+	EntryCount    int
 }
 
 // ContextView is the reconstructed native Gemini conversation state built from session entries.
@@ -2352,13 +2720,16 @@ type ContextView struct {
 
 // Store manages one append-only JSONL session (or an in-memory ephemeral session).
 type Store struct {
-	mu          sync.RWMutex
-	id          string
-	cwd         string
-	filePath    string // empty when in-memory (--no-session)
-	headerSaved bool
-	createdAt   time.Time
-	entries     []Entry
+	mu            sync.RWMutex
+	id            string
+	cwd           string
+	filePath      string // empty when in-memory (--no-session)
+	headerSaved   bool
+	createdAt     time.Time
+	entries       []Entry
+	totalUsage    llm.Usage
+	contextTokens int
+	hasModelUsage bool
 }
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
@@ -2458,16 +2829,41 @@ func Open(path string) (*Store, error) {
 	if s.id == "" {
 		s.id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
+	s.recomputeStatsLocked()
 	return s, nil
 }
 
 // ContinueLatest opens the most recently updated session for cwd, or creates a new one if none exists.
 func ContinueLatest(cwd, sessionDir string) (*Store, error) {
-	list, err := ListSessions(cwd, sessionDir)
-	if err != nil || len(list) == 0 {
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
 		return New(cwd, sessionDir)
 	}
-	return Open(list[0].Path)
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return New(cwd, sessionDir)
+	}
+	var (
+		newestPath string
+		newestTime time.Time
+	)
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
+			continue
+		}
+		info, ierr := de.Info()
+		if ierr != nil {
+			continue
+		}
+		if newestPath == "" || info.ModTime().After(newestTime) {
+			newestPath = filepath.Join(dir, de.Name())
+			newestTime = info.ModTime()
+		}
+	}
+	if newestPath == "" {
+		return New(cwd, sessionDir)
+	}
+	return Open(newestPath)
 }
 
 // FindSession locates a session file by path, exact ID, or unique ID prefix.
@@ -2526,7 +2922,7 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, summarizeSessionFile(fullPath, info.ModTime()))
+		out = append(out, summarizeSessionFile(fullPath, info.Size(), info.ModTime()))
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -2535,11 +2931,66 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 	return out, nil
 }
 
-func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
+const (
+	sessionSummaryFullScanMaxBytes = 128 * 1024
+	sessionSummarySampleBytes      = 64 * 1024
+)
+
+type summaryLine struct {
+	Type      EntryType       `json:"type"`
+	ID        string          `json:"id"`
+	CWD       string          `json:"cwd"`
+	Timestamp time.Time       `json:"timestamp"`
+	Model     string          `json:"model"`
+	Config    *ConfigRecord   `json:"config"`
+	Content   json.RawMessage `json:"content"`
+}
+
+func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
+	var e summaryLine
+	if json.Unmarshal(raw, &e) != nil {
+		return
+	}
+	switch e.Type {
+	case EntryHeader:
+		if e.ID != "" {
+			sum.ID = e.ID
+		}
+		sum.CWD = e.CWD
+		sum.CreatedAt = e.Timestamp
+	case EntryConfig:
+		if e.Config != nil && e.Config.Model != "" {
+			sum.Model = e.Config.Model
+		}
+	case EntryContent:
+		if len(e.Content) == 0 || string(e.Content) == "null" {
+			return
+		}
+		if countMessages {
+			sum.MessageCount++
+		}
+		if e.Model != "" {
+			sum.Model = e.Model
+		}
+		if sum.Preview == "" {
+			var c genai.Content
+			if json.Unmarshal(e.Content, &c) == nil && c.Role == genai.RoleUser && !llm.IsFunctionResponseContent(&c) {
+				txt := strings.Join(strings.Fields(llm.ContentText(&c)), " ")
+				if runes := []rune(txt); len(runes) > 80 {
+					txt = string(runes[:77]) + "..."
+				}
+				sum.Preview = txt
+			}
+		}
+	}
+}
+
+func summarizeSessionFile(path string, fileSize int64, modTime time.Time) SessionSummary {
 	sum := SessionSummary{
 		ID:        strings.TrimSuffix(filepath.Base(path), ".jsonl"),
 		Path:      path,
 		UpdatedAt: modTime,
+		FileSize:  fileSize,
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -2547,36 +2998,39 @@ func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
 	}
 	defer f.Close()
 
+	if fileSize <= sessionSummaryFullScanMaxBytes {
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+		for scanner.Scan() {
+			applySummaryLine(&sum, scanner.Bytes(), true)
+		}
+		return sum
+	}
+
+	// Large session file: read head for header + initial user preview, then seek to tail for latest model.
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
-	for scanner.Scan() {
-		var e Entry
-		if json.Unmarshal(scanner.Bytes(), &e) != nil {
-			continue
+	headBytes := 0
+	for lines := 0; scanner.Scan(); lines++ {
+		raw := scanner.Bytes()
+		headBytes += len(raw) + 1
+		applySummaryLine(&sum, raw, false)
+		if sum.Preview != "" && headBytes >= sessionSummarySampleBytes {
+			break
 		}
-		switch e.Type {
-		case EntryHeader:
-			if e.ID != "" {
-				sum.ID = e.ID
-			}
-			sum.CWD = e.CWD
-			sum.CreatedAt = e.Timestamp
-		case EntryConfig:
-			if e.Config != nil && e.Config.Model != "" {
-				sum.Model = e.Config.Model
-			}
-		case EntryContent:
-			if e.Content != nil {
-				sum.MessageCount++
-				if e.Model != "" {
-					sum.Model = e.Model
-				}
-				if sum.Preview == "" && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
-					txt := strings.Join(strings.Fields(llm.ContentText(e.Content)), " ")
-					if len(txt) > 80 {
-						txt = txt[:77] + "..."
-					}
-					sum.Preview = txt
+		if lines >= 20 && headBytes >= sessionSummarySampleBytes {
+			break
+		}
+	}
+
+	if offset := fileSize - sessionSummarySampleBytes; offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err == nil {
+			tailScanner := bufio.NewScanner(f)
+			tailScanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+			// Skip the first partial line landed on by the raw byte seek.
+			if tailScanner.Scan() {
+				for tailScanner.Scan() {
+					applySummaryLine(&sum, tailScanner.Bytes(), false)
 				}
 			}
 		}
@@ -2587,6 +3041,19 @@ func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
 func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
 func (s *Store) CWD() string      { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
 func (s *Store) FilePath() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+
+// Stats returns an O(1) snapshot of running token and entry counters.
+func (s *Store) Stats() StoreStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return StoreStats{
+		SessionID:     s.id,
+		SessionPath:   s.filePath,
+		ContextTokens: s.contextTokens,
+		TotalUsage:    s.totalUsage,
+		EntryCount:    len(s.entries),
+	}
+}
 
 func (s *Store) Entries() []Entry {
 	s.mu.RLock()
@@ -2656,7 +3123,61 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 		}
 	}
 	s.entries = append(s.entries, e)
+	s.applyStatsEntryLocked(e)
 	return e, nil
+}
+
+func (s *Store) applyStatsEntryLocked(e Entry) {
+	switch e.Type {
+	case EntryCompaction:
+		s.recomputeStatsLocked()
+	case EntryContent:
+		if e.Usage != nil {
+			s.totalUsage.Add(*e.Usage)
+		}
+		if e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
+			if ct := e.Usage.ContextTokens(); ct > 0 {
+				s.contextTokens = ct
+				s.hasModelUsage = true
+				return
+			}
+		}
+		s.contextTokens += estimateEntryTokens(e)
+	case EntryBash:
+		if e.Bash == nil || e.Bash.ExcludeFromContext {
+			return
+		}
+		if s.hasModelUsage {
+			s.contextTokens += estimateEntryTokens(e)
+		} else {
+			s.contextTokens += EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
+		}
+	}
+}
+
+func (s *Store) recomputeStatsLocked() {
+	var total llm.Usage
+	lastCompIdx := -1
+	for i, e := range s.entries {
+		if e.Type == EntryCompaction && e.Compaction != nil {
+			lastCompIdx = i
+		}
+		if e.Type == EntryContent && e.Usage != nil {
+			total.Add(*e.Usage)
+		}
+	}
+	s.totalUsage = total
+	s.contextTokens = EstimateContextTokens(s.entries)
+	s.hasModelUsage = false
+	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
+		e := s.entries[i]
+		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" && e.Usage.ContextTokens() > 0 {
+			s.hasModelUsage = true
+			break
+		}
+	}
 }
 
 func (s *Store) persistLocked(e Entry) error {
@@ -2802,14 +3323,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	bashCommandEnvVar        = "PI_BASH_COMMAND"
 	windowsEnvCommandRunner  = `: "${PI_BASH_COMMAND?pi: missing PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
-	maxBufferedBashBytes     = 10 * 1024 * 1024 // 10MB safety cap
+	bashTailBufferBytes      = 256 * 1024 // rolling tail window kept in RAM (>5x DefaultMaxBytes)
 	bashStreamUpdateInterval = 100 * time.Millisecond
 )
+
+// bashWaitDelay limits how long cmd.Wait waits for inherited stdio pipes after
+// the shell process exits (e.g. when a command spawns a background daemon).
+var bashWaitDelay = 3 * time.Second
 
 // BashOutput holds the structured result of a bash command execution.
 type BashOutput struct {
@@ -2954,9 +3480,13 @@ func RunBash(
 		cmdArgs = append(cmdArgs, command)
 	}
 
-	cmd := exec.Command(shell, cmdArgs...)
+	cmd := exec.CommandContext(runCtx, shell, cmdArgs...)
 	cmd.Dir = cwd
 	configureShellProcess(cmd)
+	cmd.Cancel = func() error {
+		return killProcessTree(cmd)
+	}
+	cmd.WaitDelay = bashWaitDelay
 
 	env := os.Environ()
 	if transport == "env" {
@@ -2968,62 +3498,59 @@ func RunBash(
 		cmd.Stdin = strings.NewReader(command + "\n")
 	}
 
-	writer := newStreamingBuffer(onUpdate)
+	writer := newStreamingBuffer(DefaultMaxLines, DefaultMaxBytes, bashTailBufferBytes, onUpdate)
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		writer.Close()
+		if runCtx.Err() != nil {
+			timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+			return BashOutput{
+				TimedOut:  timedOut,
+				Cancelled: !timedOut,
+				Duration:  time.Since(start),
+			}, nil
+		}
 		return BashOutput{}, fmt.Errorf("start bash (%s): %w", shell, err)
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
+	waitErr := cmd.Wait()
 
-	var waitErr error
 	timedOut := false
 	cancelled := false
-
-	select {
-	case waitErr = <-done:
-	case <-runCtx.Done():
+	if waitErr != nil && runCtx.Err() != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			timedOut = true
 		} else {
 			cancelled = true
 		}
-		killProcessTree(cmd)
-		select {
-		case waitErr = <-done:
-		case <-time.After(3 * time.Second):
-		}
 	}
 
-	writer.FlushFinal()
-	fullRaw := writer.String()
-	trunc := TruncateTail(fullRaw, DefaultMaxLines, DefaultMaxBytes)
+	tailRaw, spillPath := writer.Finish()
+	trunc := TruncateTail(tailRaw, DefaultMaxLines, DefaultMaxBytes)
 
 	res := BashOutput{
-		Output:    trunc.Content,
-		TimedOut:  timedOut,
-		Cancelled: cancelled,
-		Truncated: trunc.Truncated,
-		Duration:  time.Since(start),
-	}
-
-	if trunc.Truncated {
-		if spillPath, err := SpillToTempFile("pi-go-bash", fullRaw); err == nil {
-			res.FullOutputPath = spillPath
-		}
+		Output:         trunc.Content,
+		TimedOut:       timedOut,
+		Cancelled:      cancelled,
+		Truncated:      trunc.Truncated,
+		FullOutputPath: spillPath,
+		Duration:       time.Since(start),
 	}
 
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
+		switch {
+		case errors.As(waitErr, &exitErr):
 			res.ExitCode = exitErr.ExitCode()
-		} else if !timedOut && !cancelled {
+		case errors.Is(waitErr, exec.ErrWaitDelay):
+			// Shell exited while a background child kept stdio pipes open; preserve the shell's exit code.
+			if cmd.ProcessState != nil {
+				res.ExitCode = cmd.ProcessState.ExitCode()
+			}
+		case !timedOut && !cancelled:
 			res.ExitCode = 1
 		}
 	}
@@ -3107,56 +3634,154 @@ func shellConfigForPath(path string) (string, []string, string, error) {
 	return path, []string{"-c"}, "argv", nil
 }
 
-// streamingBuffer safely accumulates command output and emits throttled tail updates.
+// streamingBuffer keeps a bounded rolling tail in RAM, streams full output to a temp file
+// once truncation thresholds are crossed, and emits throttled tail updates for the TUI.
 type streamingBuffer struct {
 	mu         sync.Mutex
-	buf        bytes.Buffer
+	maxLines   int
+	maxBytes   int
+	tailCap    int
+	tail       []byte
+	totalBytes int
+	newlines   int
+	lastByte   byte
+	spilled    bool
+	spillFile  *os.File
+	spillPath  string
+	spillErr   error
 	onUpdate   func(string)
 	lastUpdate time.Time
 	dirty      bool
 }
 
-func newStreamingBuffer(onUpdate func(string)) *streamingBuffer {
-	return &streamingBuffer{onUpdate: onUpdate}
+func newStreamingBuffer(maxLines, maxBytes, tailCap int, onUpdate func(string)) *streamingBuffer {
+	if tailCap < maxBytes*2 {
+		tailCap = maxBytes * 2
+	}
+	return &streamingBuffer{
+		maxLines: maxLines,
+		maxBytes: maxBytes,
+		tailCap:  tailCap,
+		onUpdate: onUpdate,
+	}
+}
+
+func (s *streamingBuffer) lineCountLocked() int {
+	if s.totalBytes == 0 {
+		return 0
+	}
+	if s.lastByte == '\n' {
+		return s.newlines
+	}
+	return s.newlines + 1
 }
 
 func (s *streamingBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.buf.Len() < maxBufferedBashBytes {
-		remain := maxBufferedBashBytes - s.buf.Len()
-		if len(p) > remain {
-			s.buf.Write(p[:remain])
+	s.totalBytes += len(p)
+	s.newlines += bytes.Count(p, []byte{'\n'})
+	s.lastByte = p[len(p)-1]
+
+	// Lazily open spill file as soon as output crosses truncation thresholds.
+	// Since tailCap > maxBytes, s.tail still holds 100% of prior bytes on first trigger.
+	needSpill := s.totalBytes > s.maxBytes || s.lineCountLocked() > s.maxLines
+	if needSpill && !s.spilled && s.spillErr == nil {
+		f, err := os.CreateTemp("", "pi-go-bash-*.log")
+		if err != nil {
+			s.spillErr = err
 		} else {
-			s.buf.Write(p)
+			s.spillFile = f
+			s.spillPath = f.Name()
+			s.spilled = true
+			if len(s.tail) > 0 {
+				if _, werr := f.Write(s.tail); werr != nil {
+					s.failSpillLocked(werr)
+				}
+			}
 		}
 	}
-	s.dirty = true
 
+	if s.spillFile != nil {
+		if _, werr := s.spillFile.Write(p); werr != nil {
+			s.failSpillLocked(werr)
+		}
+	}
+
+	// Keep only the trailing s.tailCap bytes in RAM.
+	if len(p) >= s.tailCap {
+		s.tail = append(s.tail[:0], p[len(p)-s.tailCap:]...)
+		s.tail = trimLeadingPartialUTF8(s.tail)
+	} else {
+		s.tail = append(s.tail, p...)
+		if len(s.tail) > s.tailCap {
+			drop := len(s.tail) - s.tailCap
+			trimmed := trimLeadingPartialUTF8(s.tail[drop:])
+			copy(s.tail, trimmed)
+			s.tail = s.tail[:len(trimmed)]
+		}
+	}
+
+	s.dirty = true
 	if s.onUpdate != nil && time.Since(s.lastUpdate) >= bashStreamUpdateInterval {
 		s.lastUpdate = time.Now()
 		s.dirty = false
-		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
 		s.onUpdate(snap)
 	}
 	return len(p), nil
 }
 
-func (s *streamingBuffer) FlushFinal() {
+func (s *streamingBuffer) failSpillLocked(err error) {
+	s.spillErr = err
+	if s.spillFile != nil {
+		_ = s.spillFile.Close()
+		s.spillFile = nil
+	}
+	if s.spillPath != "" {
+		_ = os.Remove(s.spillPath)
+		s.spillPath = ""
+	}
+}
+
+func (s *streamingBuffer) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spillFile != nil {
+		_ = s.spillFile.Close()
+		s.spillFile = nil
+	}
+}
+
+func (s *streamingBuffer) Finish() (tail string, spillPath string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.onUpdate != nil && s.dirty {
 		s.dirty = false
-		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
 		s.onUpdate(snap)
 	}
+	if s.spillFile != nil {
+		if err := s.spillFile.Close(); err != nil {
+			s.spillFile = nil
+			s.failSpillLocked(err)
+		} else {
+			s.spillFile = nil
+		}
+	}
+	return string(s.tail), s.spillPath
 }
 
-func (s *streamingBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
+func trimLeadingPartialUTF8(b []byte) []byte {
+	i := 0
+	for i < len(b) && i < utf8.UTFMax && !utf8.RuneStart(b[i]) {
+		i++
+	}
+	return b[i:]
 }
 
 ================================================
@@ -3167,6 +3792,7 @@ FILE: internal/tool/bash_unix.go
 package tool
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 )
@@ -3175,11 +3801,14 @@ func configureShellProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func killProcessTree(cmd *exec.Cmd) {
+func killProcessTree(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
-		return
+		return nil
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return cmd.Process.Kill()
+	}
+	return nil
 }
 
 ================================================
@@ -3201,12 +3830,14 @@ func configureShellProcess(cmd *exec.Cmd) {
 	}
 }
 
-func killProcessTree(cmd *exec.Cmd) {
+func killProcessTree(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
-		return
+		return nil
 	}
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
-	_ = cmd.Process.Kill()
+	if err := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run(); err == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }
 
 ================================================
@@ -3362,6 +3993,10 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		return Result{}, ctx.Err()
 	}
 
+	perm := os.FileMode(0o644)
+	if info, statErr := os.Stat(absPath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
 	rawBytes, err := os.ReadFile(absPath)
 	if err != nil {
 		return Result{}, err
@@ -3385,7 +4020,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
-	if err := os.WriteFile(absPath, []byte(finalBody), 0o644); err != nil {
+	if err := atomicWriteFile(absPath, []byte(finalBody), perm); err != nil {
 		return Result{}, err
 	}
 
@@ -4193,18 +4828,59 @@ func (fl *fileLocker) Lock(path string) func() {
 	return m.Unlock
 }
 
+// atomicWriteFile writes data to a temporary file in the same directory, fsyncs it,
+// and atomically replaces path via os.Rename so crashes cannot leave a half-written file.
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".pi-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 ================================================
 FILE: internal/tool/tools_test.go
 ================================================
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestReadWriteEditTools(t *testing.T) {
@@ -4266,6 +4942,19 @@ func TestReadWriteEditTools(t *testing.T) {
 	if string(raw) != "ALPHA\nbeta\ngamma   \n" {
 		t.Fatalf("unexpected fuzzy result: %q", string(raw))
 	}
+
+	// 5. Atomic writes and edits must leave no leftover .pi-tmp-* files behind.
+	for _, checkDir := range []string{dir, filepath.Join(dir, "sub")} {
+		entries, err := os.ReadDir(checkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".pi-tmp-") {
+				t.Fatalf("leftover temp file in %s: %s", checkDir, e.Name())
+			}
+		}
+	}
 }
 
 func TestBashTool(t *testing.T) {
@@ -4292,6 +4981,136 @@ func TestTruncateTail(t *testing.T) {
 	}
 }
 
+func TestBashStreamingBufferLargeOutputKeepsTrueTail(t *testing.T) {
+	buf := newStreamingBuffer(DefaultMaxLines, DefaultMaxBytes, bashTailBufferBytes, nil)
+
+	const totalTarget = 12 * 1024 * 1024 // 12MB (> old 10MB cap)
+	head := []byte("START_HEADER_LINE\n")
+	if _, err := buf.Write(head); err != nil {
+		t.Fatal(err)
+	}
+
+	chunk := bytes.Repeat([]byte("0123456789abcdef中文\n"), 4096) // ~94KB per write with multi-byte UTF-8
+	written := len(head)
+	for written < totalTarget {
+		if _, err := buf.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		written += len(chunk)
+	}
+
+	marker := []byte("FINAL_ERROR_MARKER_AT_12MB\n")
+	if _, err := buf.Write(marker); err != nil {
+		t.Fatal(err)
+	}
+	written += len(marker)
+
+	tail, spillPath := buf.Finish()
+	if spillPath == "" {
+		t.Fatalf("expected spill file for 12MB output")
+	}
+	t.Cleanup(func() { _ = os.Remove(spillPath) })
+
+	if len(tail) > bashTailBufferBytes {
+		t.Fatalf("tail buffer exceeded cap: %d > %d", len(tail), bashTailBufferBytes)
+	}
+	if !utf8.ValidString(tail) {
+		t.Fatalf("rolling tail buffer broke UTF-8 boundary")
+	}
+
+	trunc := TruncateTail(tail, DefaultMaxLines, DefaultMaxBytes)
+	if !trunc.Truncated {
+		t.Fatalf("expected TruncateTail to report Truncated=true")
+	}
+	if !strings.HasSuffix(trunc.Content, "FINAL_ERROR_MARKER_AT_12MB") {
+		t.Fatalf("expected true ending marker in truncated tail, got suffix %q", trunc.Content[max(0, len(trunc.Content)-60):])
+	}
+
+	info, err := os.Stat(spillPath)
+	if err != nil {
+		t.Fatalf("stat spill file: %v", err)
+	}
+	if int(info.Size()) != written {
+		t.Fatalf("spill file size = %d, want full %d bytes", info.Size(), written)
+	}
+	f, err := os.Open(spillPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	gotHead := make([]byte, len(head))
+	if _, err := f.ReadAt(gotHead, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotHead, head) {
+		t.Fatalf("spill file head mismatch: %q", gotHead)
+	}
+	gotEnd := make([]byte, len(marker))
+	if _, err := f.ReadAt(gotEnd, int64(written-len(marker))); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotEnd, marker) {
+		t.Fatalf("spill file tail mismatch: %q", gotEnd)
+	}
+}
+
+func TestBashBackgroundProcessDoesNotHang(t *testing.T) {
+	dir := t.TempDir()
+	origDelay := bashWaitDelay
+	bashWaitDelay = 300 * time.Millisecond
+	defer func() { bashWaitDelay = origDelay }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	out, err := RunBash(ctx, dir, "", "sleep 3 & echo launched", 0, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunBash failed: %v", err)
+	}
+	if elapsed >= 2500*time.Millisecond {
+		t.Fatalf("RunBash hung waiting on background process (%s)", elapsed)
+	}
+	if out.TimedOut || out.Cancelled {
+		t.Fatalf("expected normal exit, got timedOut=%v cancelled=%v", out.TimedOut, out.Cancelled)
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("expected exit code 0 when shell exited cleanly, got %d", out.ExitCode)
+	}
+	if !strings.Contains(out.Output, "launched") {
+		t.Fatalf("expected stdout before background wait delay, got %q", out.Output)
+	}
+}
+
+func TestBashTimeoutAndCancel(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Timeout
+	out, err := RunBash(context.Background(), dir, "", "sleep 5", 300*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("RunBash timeout returned error: %v", err)
+	}
+	if !out.TimedOut || out.Cancelled {
+		t.Fatalf("expected TimedOut=true Cancelled=false, got %+v", out)
+	}
+
+	// 2. Context cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	out, err = RunBash(ctx, dir, "", "sleep 5", 0, nil)
+	if err != nil {
+		t.Fatalf("RunBash cancel returned error: %v", err)
+	}
+	if !out.Cancelled || out.TimedOut {
+		t.Fatalf("expected Cancelled=true TimedOut=false, got %+v", out)
+	}
+}
+
 ================================================
 FILE: internal/tool/truncate.go
 ================================================
@@ -4299,7 +5118,6 @@ package tool
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"unicode/utf8"
 )
@@ -4316,12 +5134,11 @@ type TruncationResult struct {
 	TruncatedBy           string // "lines", "bytes", or ""
 	TotalLines            int
 	TotalBytes            int
-	OutputLines           int
-	OutputBytes           int
-	FirstLineExceedsLimit bool
-	LastLinePartial       bool
-	MaxLines              int
-	MaxBytes              int
+	OutputLines     int
+	OutputBytes     int
+	LastLinePartial bool
+	MaxLines        int
+	MaxBytes        int
 }
 
 // FormatSize formats a byte count as B, KB, or MB.
@@ -4345,74 +5162,6 @@ func splitLinesForCounting(content string) []string {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
-}
-
-// TruncateHead keeps the leading lines up to maxLines or maxBytes (whichever hits first).
-func TruncateHead(content string, maxLines, maxBytes int) TruncationResult {
-	if maxLines <= 0 {
-		maxLines = DefaultMaxLines
-	}
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
-	}
-
-	totalBytes := len(content)
-	lines := splitLinesForCounting(content)
-	totalLines := len(lines)
-
-	if totalLines <= maxLines && totalBytes <= maxBytes {
-		return TruncationResult{
-			Content:     content,
-			TotalLines:  totalLines,
-			TotalBytes:  totalBytes,
-			OutputLines: totalLines,
-			OutputBytes: totalBytes,
-			MaxLines:    maxLines,
-			MaxBytes:    maxBytes,
-		}
-	}
-
-	if len(lines) > 0 && len(lines[0]) > maxBytes {
-		return TruncationResult{
-			Truncated:             true,
-			TruncatedBy:           "bytes",
-			TotalLines:            totalLines,
-			TotalBytes:            totalBytes,
-			FirstLineExceedsLimit: true,
-			MaxLines:              maxLines,
-			MaxBytes:              maxBytes,
-		}
-	}
-
-	out := make([]string, 0, min(len(lines), maxLines))
-	outBytes := 0
-	truncatedBy := "lines"
-
-	for i := 0; i < len(lines) && i < maxLines; i++ {
-		lineBytes := len(lines[i])
-		if i > 0 {
-			lineBytes++ // '\n'
-		}
-		if outBytes+lineBytes > maxBytes {
-			truncatedBy = "bytes"
-			break
-		}
-		out = append(out, lines[i])
-		outBytes += lineBytes
-	}
-
-	joined := strings.Join(out, "\n")
-	return TruncationResult{
-		Content:     joined,
-		Truncated:   true,
-		TruncatedBy: truncatedBy,
-		TotalLines:  totalLines,
-		TotalBytes:  totalBytes,
-		OutputLines: len(out),
-		OutputBytes: len(joined),
-		MaxLines:    maxLines,
-		MaxBytes:    maxBytes,
-	}
 }
 
 // TruncateTail keeps the trailing lines up to maxLines or maxBytes (whichever hits first).
@@ -4495,24 +5244,6 @@ func tailBytesUTF8(s string, maxBytes int) string {
 		start++
 	}
 	return s[start:]
-}
-
-// SpillToTempFile persists full output to a temp file when tool output is truncated.
-func SpillToTempFile(prefix, content string) (string, error) {
-	f, err := os.CreateTemp("", prefix+"-*.log")
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	_, werr := f.WriteString(content)
-	cerr := f.Close()
-	if werr != nil {
-		return "", werr
-	}
-	if cerr != nil {
-		return "", cerr
-	}
-	return name, nil
 }
 
 ================================================
@@ -4600,7 +5331,11 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 		return Result{}, ctx.Err()
 	}
 
-	if err := os.WriteFile(absPath, []byte(args.Content), 0o644); err != nil {
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(absPath); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := atomicWriteFile(absPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
 	}
 
@@ -4897,12 +5632,16 @@ func formatSessionsList(list []session.SessionSummary, currentID string) string 
 		if preview == "" {
 			preview = "(empty)"
 		}
-		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%d msgs)  %s\n",
+		countLabel := fmt.Sprintf("%d msgs", s.MessageCount)
+		if s.MessageCount == 0 && s.FileSize > 0 {
+			countLabel = fmt.Sprintf("%.1fKB", float64(s.FileSize)/1024)
+		}
+		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%s)  %s\n",
 			marker,
 			i+1,
 			s.ID,
 			s.UpdatedAt.Local().Format("2006-01-02 15:04"),
-			s.MessageCount,
+			countLabel,
 			preview,
 		)
 	}
@@ -4939,6 +5678,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -5105,6 +5845,158 @@ func TestTUINativePasteMsgAndCollapsedPill(t *testing.T) {
 	expectedFull := strings.Join(longLines, "\n") + " summarize this"
 	if len(m2.items) != 1 || m2.items[0].text != expectedFull {
 		t.Fatalf("expected expanded full prompt of %d bytes, got len=%d", len(expectedFull), len(m2.items[0].text))
+	}
+}
+
+func TestUTF8SafeUITruncation(t *testing.T) {
+	cjk := "你好世界这是一个非常长的中文字符串用于测试截断"
+	got := truncateOneLine(cjk, 10)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != 10 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("truncateOneLine invalid: %q (runes=%d)", got, utf8.RuneCountInString(got))
+	}
+	// Edge case: maxLen <= 3 must not panic.
+	if small := truncateOneLine(cjk, 2); !utf8.ValidString(small) || utf8.RuneCountInString(small) != 2 {
+		t.Fatalf("truncateOneLine(maxLen=2) invalid: %q", small)
+	}
+
+	left := truncateLeftRunes("/Users/开发者/非常长的目录名称/项目源码/pi-go", 14)
+	if !utf8.ValidString(left) || utf8.RuneCountInString(left) != 14 || !strings.HasPrefix(left, "...") {
+		t.Fatalf("truncateLeftRunes invalid: %q (runes=%d)", left, utf8.RuneCountInString(left))
+	}
+	if smallLeft := truncateLeftRunes(cjk, 2); !utf8.ValidString(smallLeft) || utf8.RuneCountInString(smallLeft) != 2 {
+		t.Fatalf("truncateLeftRunes(maxRunes=2) invalid: %q", smallLeft)
+	}
+}
+
+func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+
+	// Seed a finished user item and render once to populate its cache.
+	m.items = append(m.items, chatItem{kind: itemUser, text: "hello"})
+	m.refreshViewport()
+	if !m.items[0].cacheValid {
+		t.Fatalf("expected finished user item to be cached")
+	}
+	// Replace cached string with sentinel to prove streaming does not re-render finished items.
+	m.items[0].cacheRender = "SENTINEL_CACHED_USER"
+
+	// Rapid streaming deltas right after refresh should coalesce via viewportPending/viewportDirty.
+	_, cmd1 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventThoughtDelta, Delta: "deep reasoning"}})
+	if !m.viewportDirty || !m.viewportPending || cmd1 == nil {
+		t.Fatalf("expected rapid delta to throttle redraw: dirty=%v pending=%v cmd=%v", m.viewportDirty, m.viewportPending, cmd1 != nil)
+	}
+	// Second rapid delta should coalesce without scheduling another flush timer.
+	_, cmd2 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "Hello "}})
+	if cmd2 != nil {
+		t.Fatalf("expected coalesced delta not to schedule duplicate flush timer")
+	}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "world!"}})
+
+	// Flush tick updates viewport with accumulated text while reusing finished item 0's cache.
+	m.Update(flushViewportMsg{})
+	if m.viewportDirty || m.viewportPending {
+		t.Fatalf("expected flushViewportMsg to clear dirty/pending flags")
+	}
+	vpView := m.viewport.View()
+	if !strings.Contains(vpView, "SENTINEL_CACHED_USER") {
+		t.Fatalf("expected finished item 0 to reuse cached render")
+	}
+	if !strings.Contains(vpView, "Hello world!") {
+		t.Fatalf("expected flushed streaming text in viewport, got:\n%s", vpView)
+	}
+	if m.items[1].cacheValid {
+		t.Fatalf("streaming assistant item must not be cached before EventAssistantEnd")
+	}
+
+	// EventUsage should not trigger viewport dirty state.
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventUsage, Usage: &llm.Usage{TotalTokens: 42}}})
+	if m.viewportDirty {
+		t.Fatalf("EventUsage should not mark viewport dirty")
+	}
+
+	// EventAssistantEnd finalizes and caches the assistant item.
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventAssistantEnd}})
+	if !m.items[1].isFinished() || !m.items[1].cacheValid {
+		t.Fatalf("expected assistant item finalized and cached after EventAssistantEnd")
+	}
+
+	// Ctrl+T toggles showThinking and invalidates the cache key so thought body appears.
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	if !m.showThinking {
+		t.Fatalf("expected Ctrl+T to enable showThinking")
+	}
+	if !strings.Contains(m.viewport.View(), "deep reasoning") {
+		t.Fatalf("expected Ctrl+T to re-render with visible thinking:\n%s", m.viewport.View())
+	}
+
+	// runFinishedMsg with context.Canceled stops running and appends notice.
+	m.Update(runFinishedMsg{err: context.Canceled})
+	if m.running {
+		t.Fatalf("expected running=false after runFinishedMsg")
+	}
+	if !strings.Contains(m.viewport.View(), "Cancelled.") {
+		t.Fatalf("expected Cancelled notice in viewport:\n%s", m.viewport.View())
+	}
+}
+
+func TestTUIUpdateToolLifecycleAndExpandToggle(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m.running = true
+
+	call := &genai.FunctionCall{ID: "c1", Name: "bash", Args: map[string]any{"command": "seq 1 20"}}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "c1", FunctionCall: call}})
+	if len(m.items) != 1 || m.items[0].isFinished() || m.items[0].cacheValid {
+		t.Fatalf("in-progress tool item must not be finished/cached")
+	}
+
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, "row-"+string(rune('A'+i-1)))
+	}
+	fullOut := strings.Join(lines, "\n")
+
+	m.Update(agentEventMsg{ev: agent.Event{
+		Kind:         agent.EventToolEnd,
+		CallKey:      "c1",
+		FunctionCall: call,
+		ToolResult:   &tool.Result{Output: fullOut},
+	}})
+	if !m.items[0].isFinished() || !m.items[0].cacheValid {
+		t.Fatalf("completed tool item should be cached")
+	}
+	collapsed := m.viewport.View()
+	if !strings.Contains(collapsed, "earlier lines hidden") || strings.Contains(collapsed, "row-A") {
+		t.Fatalf("expected collapsed tool snippet before Ctrl+O:\n%s", collapsed)
+	}
+
+	// Ctrl+O toggles expandTools and invalidates cached tool card.
+	m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expanded := m.viewport.View()
+	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "row-A") || !strings.Contains(expanded, "row-T") {
+		t.Fatalf("expected Ctrl+O to show full tool output:\n%s", expanded)
 	}
 }
 
@@ -5323,10 +6215,25 @@ func formatToolCallArg(call *genai.FunctionCall) string {
 
 func truncateOneLine(s string, maxLen int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:max(0, maxLen)])
+	}
+	return string(runes[:maxLen-3]) + "..."
+}
+
+func truncateLeftRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[len(runes)-max(0, maxRunes):])
+	}
+	return "..." + string(runes[len(runes)-(maxRunes-3):])
 }
 
 func (st themeStyles) renderDiff(diff string, maxLines int, expanded bool) string {
@@ -5438,12 +6345,12 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
@@ -5458,8 +6365,9 @@ import (
 )
 
 const (
-	pasteCollapseLines = 5
-	pasteCollapseChars = 400
+	pasteCollapseLines     = 5
+	pasteCollapseChars     = 400
+	viewportRedrawInterval = 33 * time.Millisecond // ~30fps cap during streaming
 )
 
 // RunTUI launches the full-screen Bubble Tea v2 interactive terminal interface.
@@ -5513,6 +6421,26 @@ type chatItem struct {
 	compactBefore  int
 	compactRead    []string
 	compactMod     []string
+
+	// Cached rendered output for finished items.
+	cacheValid        bool
+	cacheRender       string
+	cacheWidth        int
+	cacheShowThinking bool
+	cacheExpandTools  bool
+}
+
+func (it *chatItem) isFinished() bool {
+	switch it.kind {
+	case itemAssistant:
+		return !it.streaming
+	case itemTool:
+		return it.toolDone
+	case itemBash:
+		return it.bashDone
+	default:
+		return true
+	}
 }
 
 // --- Bubble Tea messages ---
@@ -5520,6 +6448,7 @@ type chatItem struct {
 type agentEventMsg struct{ ev agent.Event }
 type runFinishedMsg struct{ err error }
 type tickStatusMsg time.Time
+type flushViewportMsg struct{}
 type submitInitialMsg string
 
 func waitStreamMsg(ch <-chan tea.Msg) tea.Cmd {
@@ -5575,6 +6504,10 @@ type tuiModel struct {
 	lastCtrlC     time.Time
 	initialPrompt string
 	stats         agent.SessionStats
+
+	viewportDirty   bool
+	viewportPending bool
+	lastRefreshAt   time.Time
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -5672,17 +6605,36 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case flushViewportMsg:
+		m.viewportPending = false
+		if m.viewportDirty {
+			m.refreshViewport()
+		}
+		return m, nil
+
 	case agentEventMsg:
 		m.applyAgentEvent(msg.ev)
-		if msg.ev.Kind == agent.EventUsage || msg.ev.Kind == agent.EventAssistantEnd ||
+		if msg.ev.Kind == agent.EventAssistantEnd ||
 			msg.ev.Kind == agent.EventCompactionEnd || msg.ev.Kind == agent.EventBashEnd {
 			m.stats = m.rt.Stats()
 		}
-		m.refreshViewport()
-		if m.streamCh != nil {
-			return m, waitStreamMsg(m.streamCh)
+		var flushCmd tea.Cmd
+		switch msg.ev.Kind {
+		case agent.EventTextDelta, agent.EventThoughtDelta, agent.EventToolUpdate, agent.EventBashUpdate:
+			flushCmd = m.scheduleViewportRefresh()
+		case agent.EventUsage, agent.EventTurnStart, agent.EventTurnEnd:
+			// No transcript item changed; avoid redundant viewport rebuild.
+		default:
+			m.refreshViewport()
 		}
-		return m, nil
+		var cmds []tea.Cmd
+		if flushCmd != nil {
+			cmds = append(cmds, flushCmd)
+		}
+		if m.streamCh != nil {
+			cmds = append(cmds, waitStreamMsg(m.streamCh))
+		}
+		return m, tea.Batch(cmds...)
 
 	case runFinishedMsg:
 		m.running = false
@@ -5715,8 +6667,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	if !m.running {
+		prev := m.composer.Value()
 		m.composer, cmd = m.composer.Update(msg)
-		m.syncComposerHeight()
+		if m.composer.Value() != prev {
+			m.syncComposerHeight()
+		}
 	}
 	return m, cmd
 }
@@ -6144,14 +7099,9 @@ func (m *tuiModel) loadItemsFromStore() {
 							}
 						}
 						if idx >= 0 {
-							if out, ok := fr.Response["output"].(string); ok {
-								m.items[idx].toolOutput = out
-							} else if errMsg, ok := fr.Response["error"].(string); ok {
-								m.items[idx].toolOutput = errMsg
-								m.items[idx].isError = true
-							} else if b, err := json.Marshal(fr.Response); err == nil {
-								m.items[idx].toolOutput = string(b)
-							}
+							text, isErr := llm.FunctionResponseText(fr)
+							m.items[idx].toolOutput = text
+							m.items[idx].isError = isErr
 						}
 					}
 				}
@@ -6279,10 +7229,32 @@ func (m *tuiModel) resizeLayout() {
 	}
 }
 
+func (m *tuiModel) scheduleViewportRefresh() tea.Cmd {
+	if !m.ready {
+		return nil
+	}
+	elapsed := time.Since(m.lastRefreshAt)
+	if elapsed >= viewportRedrawInterval {
+		m.refreshViewport()
+		return nil
+	}
+	m.viewportDirty = true
+	if m.viewportPending {
+		return nil
+	}
+	m.viewportPending = true
+	delay := viewportRedrawInterval - elapsed
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return flushViewportMsg{}
+	})
+}
+
 func (m *tuiModel) refreshViewport() {
 	if !m.ready {
 		return
 	}
+	m.viewportDirty = false
+	m.lastRefreshAt = time.Now()
 	content := m.renderTranscript()
 	m.viewport.SetContent(content)
 	if m.followTail {
@@ -6302,8 +7274,28 @@ func (m *tuiModel) renderTranscript() string {
 	}
 
 	blocks := make([]string, 0, len(m.items))
-	for _, it := range m.items {
-		if rendered := m.renderItem(it, contentWidth); rendered != "" {
+	for i := range m.items {
+		it := &m.items[i]
+		if it.isFinished() && it.cacheValid &&
+			it.cacheWidth == contentWidth &&
+			it.cacheShowThinking == m.showThinking &&
+			it.cacheExpandTools == m.expandTools {
+			if it.cacheRender != "" {
+				blocks = append(blocks, it.cacheRender)
+			}
+			continue
+		}
+		rendered := m.renderItem(*it, contentWidth)
+		if it.isFinished() {
+			it.cacheRender = rendered
+			it.cacheWidth = contentWidth
+			it.cacheShowThinking = m.showThinking
+			it.cacheExpandTools = m.expandTools
+			it.cacheValid = true
+		} else {
+			it.cacheValid = false
+		}
+		if rendered != "" {
 			blocks = append(blocks, rendered)
 		}
 	}
@@ -6325,7 +7317,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 				sections = append(sections, m.styles.thoughtBody.Render(wrapLine(strings.TrimSpace(it.thought), max(20, width-4))))
 			} else {
 				sections = append(sections, m.styles.thoughtHeader.Render(
-					fmt.Sprintf("[thinking · %d chars · Ctrl+T to show]", len(it.thought)),
+					fmt.Sprintf("[thinking · %d chars · Ctrl+T to show]", utf8.RuneCountInString(it.thought)),
 				))
 			}
 		}
@@ -6441,10 +7433,7 @@ func (m *tuiModel) View() tea.View {
 		stats := m.stats
 
 		// 1. Header bar.
-		cwdShort := filepath.ToSlash(stats.CWD)
-		if maxCWD := max(16, m.width-34); len(cwdShort) > maxCWD {
-			cwdShort = "..." + cwdShort[len(cwdShort)-maxCWD+3:]
-		}
+		cwdShort := truncateLeftRunes(filepath.ToSlash(stats.CWD), max(16, m.width-34))
 		headerLeft := m.styles.headerBrand.Render("pi-go") + "  " + m.styles.headerMeta.Render(cwdShort)
 		headerRight := m.styles.headerMeta.Render("session:" + stats.SessionID)
 		headerGap := max(1, m.width-lipgloss.Width(headerLeft)-lipgloss.Width(headerRight)-2)
