@@ -46,14 +46,14 @@ type themeStyles struct {
 }
 
 func defaultStyles() themeStyles {
-	accent := lipgloss.Color("39")    // bright cyan-blue
-	subtle := lipgloss.Color("242")   // muted gray
-	border := lipgloss.Color("238")   // dark gray border
-	green := lipgloss.Color("78")     // soft green
-	red := lipgloss.Color("203")      // soft red
-	amber := lipgloss.Color("214")    // amber/yellow
-	purple := lipgloss.Color("141")   // soft lavender for thoughts
-	surface := lipgloss.Color("235")  // subtle dark background
+	accent := lipgloss.Color("39")   // bright cyan-blue
+	subtle := lipgloss.Color("242")  // muted gray
+	border := lipgloss.Color("238")  // dark gray border
+	green := lipgloss.Color("78")    // soft green
+	red := lipgloss.Color("203")     // soft red
+	amber := lipgloss.Color("214")   // amber/yellow
+	purple := lipgloss.Color("141")  // soft lavender for thoughts
+	surface := lipgloss.Color("235") // subtle dark background
 	textBright := lipgloss.Color("255")
 
 	return themeStyles{

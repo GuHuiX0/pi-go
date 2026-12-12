@@ -110,7 +110,7 @@ type SessionSummary struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
-	MessageCount int   // exact for normal files; 0 when sampled on large (>128KB) files
+	MessageCount int // exact for normal files; 0 when sampled on large (>128KB) files
 	FileSize     int64
 	Preview      string
 }

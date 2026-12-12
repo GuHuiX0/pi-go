@@ -13,11 +13,11 @@ const (
 
 // TruncationResult describes how text was truncated by line or byte limits.
 type TruncationResult struct {
-	Content               string
-	Truncated             bool
-	TruncatedBy           string // "lines", "bytes", or ""
-	TotalLines            int
-	TotalBytes            int
+	Content         string
+	Truncated       bool
+	TruncatedBy     string // "lines", "bytes", or ""
+	TotalLines      int
+	TotalBytes      int
 	OutputLines     int
 	OutputBytes     int
 	LastLinePartial bool

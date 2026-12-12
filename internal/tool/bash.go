@@ -49,8 +49,10 @@ func NewBashTool(cwd string, shellPath string) *BashTool {
 	return &BashTool{cwd: cwd, shellPath: shellPath}
 }
 
-func (t *BashTool) Name() string          { return "bash" }
-func (t *BashTool) PromptSnippet() string { return "Execute bash commands (ls, rg, find, git, tests, etc.)" }
+func (t *BashTool) Name() string { return "bash" }
+func (t *BashTool) PromptSnippet() string {
+	return "Execute bash commands (ls, rg, find, git, tests, etc.)"
+}
 func (t *BashTool) PromptGuidelines() []string {
 	return []string{"Use bash for listing, searching, git operations, builds, and running tests."}
 }
