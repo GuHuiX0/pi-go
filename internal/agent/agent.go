@@ -1,0 +1,517 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+)
+
+const DefaultMaxTurns = 64
+
+// EventKind identifies lifecycle and streaming events emitted by Runtime.
+type EventKind string
+
+const (
+	EventTurnStart       EventKind = "turn_start"
+	EventTextDelta       EventKind = "text_delta"
+	EventThoughtDelta    EventKind = "thought_delta"
+	EventToolStart       EventKind = "tool_start"
+	EventToolUpdate      EventKind = "tool_update"
+	EventToolEnd         EventKind = "tool_end"
+	EventUsage           EventKind = "usage"
+	EventAssistantEnd    EventKind = "assistant_end"
+	EventCompactionStart EventKind = "compaction_start"
+	EventCompactionEnd   EventKind = "compaction_end"
+	EventBashStart       EventKind = "bash_start"
+	EventBashUpdate      EventKind = "bash_update"
+	EventBashEnd         EventKind = "bash_end"
+	EventError           EventKind = "error"
+	EventTurnEnd         EventKind = "turn_end"
+)
+
+// Event carries incremental updates from the agent loop to the UI.
+type Event struct {
+	Kind               EventKind
+	Delta              string
+	CallKey            string
+	FunctionCall       *genai.FunctionCall
+	ToolResult         *tool.Result
+	Output             string
+	Content            *genai.Content
+	Usage              *llm.Usage
+	Reason             string
+	Compaction         *session.CompactionRecord
+	Bash               *session.BashRecord
+	Command            string
+	ExcludeFromContext bool
+	Err                error
+}
+
+// Hooks lets Go callers customize turns and tool calls directly without a dynamic plugin loader.
+type Hooks struct {
+	BeforeTurn     func(ctx context.Context, contents *[]*genai.Content, cfg *genai.GenerateContentConfig) error
+	BeforeToolCall func(ctx context.Context, call *genai.FunctionCall) error
+	AfterToolCall  func(ctx context.Context, call *genai.FunctionCall, res *tool.Result, err error)
+}
+
+// Config configures a Runtime instance.
+type Config struct {
+	Stream             llm.StreamFunc
+	Tools              *tool.Registry
+	Store              *session.Store
+	CWD                string
+	SessionDir         string
+	ShellPath          string
+	Model              string
+	ThinkingLevel      llm.ThinkingLevel
+	CustomPrompt       string
+	AppendSystemPrompt string
+	Compaction         session.CompactionConfig
+	MaxTurns           int
+	Hooks              Hooks
+	NoSession          bool
+}
+
+// SessionStats summarizes current session metrics for status bars and /stats.
+type SessionStats struct {
+	SessionID     string
+	SessionPath   string
+	CWD           string
+	Model         string
+	ThinkingLevel llm.ThinkingLevel
+	ContextTokens int
+	ContextWindow int
+	TotalUsage    llm.Usage
+	EntryCount    int
+}
+
+// Runtime orchestrates Gemini streaming turns, tool execution, JSONL persistence,
+// auto-compaction, and interactive shell escapes.
+type Runtime struct {
+	mu                 sync.RWMutex
+	stream             llm.StreamFunc
+	tools              *tool.Registry
+	store              *session.Store
+	cwd                string
+	sessionDir         string
+	shellPath          string
+	model              string
+	thinking           llm.ThinkingLevel
+	customPrompt       string
+	appendSystemPrompt string
+	compaction         session.CompactionConfig
+	maxTurns           int
+	hooks              Hooks
+	noSession          bool
+}
+
+// NewRuntime creates a ready-to-use agent Runtime.
+func NewRuntime(cfg Config) *Runtime {
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = llm.DefaultModel
+	}
+	thinking := cfg.ThinkingLevel
+	if thinking == "" {
+		thinking = llm.ThinkingMedium
+	}
+	maxTurns := cfg.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = DefaultMaxTurns
+	}
+	toolsReg := cfg.Tools
+	if toolsReg == nil {
+		toolsReg = tool.DefaultRegistry(cfg.CWD, cfg.ShellPath)
+	}
+	store := cfg.Store
+	if store == nil {
+		store = session.NewMemory(cfg.CWD)
+	}
+
+	view := store.BuildContext()
+	if cfg.Model == "" && view.Model != "" {
+		model = view.Model
+	}
+	if cfg.ThinkingLevel == "" && view.ThinkingLevel != "" {
+		thinking = view.ThinkingLevel
+	}
+
+	return &Runtime{
+		stream:             cfg.Stream,
+		tools:              toolsReg,
+		store:              store,
+		cwd:                cfg.CWD,
+		sessionDir:         cfg.SessionDir,
+		shellPath:          cfg.ShellPath,
+		model:              model,
+		thinking:           thinking,
+		customPrompt:       cfg.CustomPrompt,
+		appendSystemPrompt: cfg.AppendSystemPrompt,
+		compaction:         cfg.Compaction,
+		maxTurns:           maxTurns,
+		hooks:              cfg.Hooks,
+		noSession:          cfg.NoSession,
+	}
+}
+
+func (r *Runtime) Store() *session.Store {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.store
+}
+
+func (r *Runtime) CWD() string        { return r.cwd }
+func (r *Runtime) SessionDir() string { return r.sessionDir }
+
+func (r *Runtime) Model() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.model
+}
+
+func (r *Runtime) ThinkingLevel() llm.ThinkingLevel {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.thinking
+}
+
+// SetModel switches the active Gemini model and records it in the session.
+func (r *Runtime) SetModel(modelID string) error {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return errors.New("model id cannot be empty")
+	}
+	r.mu.Lock()
+	r.model = modelID
+	store := r.store
+	thinking := r.thinking
+	r.mu.Unlock()
+
+	_, err := store.AppendConfig(modelID, thinking)
+	return err
+}
+
+// SetThinking switches the active thinking level and records it in the session.
+func (r *Runtime) SetThinking(level llm.ThinkingLevel) error {
+	r.mu.Lock()
+	r.thinking = level
+	store := r.store
+	model := r.model
+	r.mu.Unlock()
+
+	_, err := store.AppendConfig(model, level)
+	return err
+}
+
+// NewSession resets to a fresh empty session store.
+func (r *Runtime) NewSession() error {
+	var (
+		store *session.Store
+		err   error
+	)
+	if r.noSession {
+		store = session.NewMemory(r.cwd)
+	} else {
+		store, err = session.New(r.cwd, r.sessionDir)
+		if err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+	return nil
+}
+
+// SwitchSession loads an existing session file and restores its saved model/thinking config.
+func (r *Runtime) SwitchSession(path string) error {
+	store, err := session.Open(path)
+	if err != nil {
+		return err
+	}
+	view := store.BuildContext()
+	r.mu.Lock()
+	r.store = store
+	if view.Model != "" {
+		r.model = view.Model
+	}
+	if view.ThinkingLevel != "" {
+		r.thinking = view.ThinkingLevel
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// Stats returns live token/session metadata for status indicators.
+func (r *Runtime) Stats() SessionStats {
+	r.mu.RLock()
+	store := r.store
+	model := r.model
+	thinking := r.thinking
+	r.mu.RUnlock()
+
+	entries := store.Entries()
+	view := session.BuildContextFromEntries(entries)
+	modelInfo := llm.LookupModel(model)
+
+	return SessionStats{
+		SessionID:     store.ID(),
+		SessionPath:   store.FilePath(),
+		CWD:           r.cwd,
+		Model:         model,
+		ThinkingLevel: thinking,
+		ContextTokens: session.EstimateContextTokens(entries),
+		ContextWindow: modelInfo.ContextWindow,
+		TotalUsage:    view.TotalUsage,
+		EntryCount:    len(entries),
+	}
+}
+
+// SystemPrompt renders the current system prompt.
+func (r *Runtime) SystemPrompt() string {
+	return BuildSystemPrompt(PromptOptions{
+		CustomPrompt:       r.customPrompt,
+		AppendSystemPrompt: r.appendSystemPrompt,
+		CWD:                r.cwd,
+		Tools:              r.tools.All(),
+	})
+}
+
+// Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
+// or ctx is cancelled.
+func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
+		return fmt.Errorf("persist user message: %w", err)
+	}
+
+	send(Event{Kind: EventTurnStart})
+	defer send(Event{Kind: EventTurnEnd})
+
+	overflowRetried := false
+	callSeq := 0
+
+	for turn := 0; turn < r.maxTurns; turn++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if err := r.maybeAutoCompact(ctx, "auto", send); err != nil && !errors.Is(err, context.Canceled) {
+			send(Event{Kind: EventError, Err: err})
+		}
+
+		r.mu.RLock()
+		model := r.model
+		thinking := r.thinking
+		store := r.store
+		r.mu.RUnlock()
+
+		view := store.BuildContext()
+		contents := llm.PrepareContentsForAPI(view.Contents)
+		genCfg := &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText(r.SystemPrompt(), genai.RoleUser),
+			Tools:             r.tools.GenAITools(),
+			ThinkingConfig:    llm.BuildThinkingConfig(model, thinking),
+		}
+
+		if r.hooks.BeforeTurn != nil {
+			if err := r.hooks.BeforeTurn(ctx, &contents, genCfg); err != nil {
+				send(Event{Kind: EventError, Err: err})
+				return err
+			}
+		}
+
+		turnRes, err := llm.Collect(ctx, r.stream, model, contents, genCfg, llm.StreamCallbacks{
+			OnText: func(delta string) {
+				send(Event{Kind: EventTextDelta, Delta: delta})
+			},
+			OnThought: func(delta string) {
+				send(Event{Kind: EventThoughtDelta, Delta: delta})
+			},
+			OnUsage: func(u llm.Usage) {
+				uCopy := u
+				send(Event{Kind: EventUsage, Usage: &uCopy})
+			},
+		})
+
+		if err != nil {
+			if llm.IsContextOverflow(err) && !overflowRetried && r.compaction.Enabled {
+				overflowRetried = true
+				if _, cerr := r.compactWithReason(ctx, "overflow", "", send); cerr == nil {
+					continue
+				}
+			}
+			if turnRes.Content != nil && llm.ContentText(turnRes.Content) != "" {
+				_, _ = store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			}
+			if !errors.Is(err, context.Canceled) {
+				send(Event{Kind: EventError, Err: err})
+			}
+			return err
+		}
+
+		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
+			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
+				return fmt.Errorf("persist model turn: %w", perr)
+			}
+			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+		}
+
+		calls := llm.ContentFunctionCalls(turnRes.Content)
+		if len(calls) == 0 {
+			return nil
+		}
+
+		// Execute requested function calls and send all FunctionResponses back as one user turn.
+		respParts := make([]*genai.Part, 0, len(calls))
+		for _, call := range calls {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			callSeq++
+			callKey := call.ID
+			if callKey == "" {
+				callKey = fmt.Sprintf("call_%d", callSeq)
+			}
+
+			send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
+
+			var (
+				res     tool.Result
+				toolErr error
+			)
+			if r.hooks.BeforeToolCall != nil {
+				toolErr = r.hooks.BeforeToolCall(ctx, call)
+			}
+			if toolErr == nil {
+				res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
+					send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
+				})
+			}
+			if r.hooks.AfterToolCall != nil {
+				r.hooks.AfterToolCall(ctx, call, &res, toolErr)
+			}
+
+			resCopy := res
+			send(Event{
+				Kind:         EventToolEnd,
+				CallKey:      callKey,
+				FunctionCall: call,
+				ToolResult:   &resCopy,
+				Err:          toolErr,
+			})
+
+			payload := map[string]any{"output": res.Output}
+			if toolErr != nil {
+				errMsg := res.Output
+				if errMsg == "" {
+					errMsg = toolErr.Error()
+				}
+				payload = map[string]any{"error": errMsg}
+			}
+			respParts = append(respParts, &genai.Part{
+				FunctionResponse: &genai.FunctionResponse{
+					ID:       call.ID,
+					Name:     call.Name,
+					Response: payload,
+				},
+			})
+		}
+
+		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
+		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
+			return fmt.Errorf("persist tool responses: %w", perr)
+		}
+	}
+
+	err := fmt.Errorf("agent reached max turns (%d)", r.maxTurns)
+	send(Event{Kind: EventError, Err: err})
+	return err
+}
+
+// ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
+func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromContext bool, emit func(Event)) (session.BashRecord, error) {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
+
+	out, err := tool.RunBash(ctx, r.cwd, r.shellPath, command, 0, func(chunk string) {
+		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
+	})
+	if err != nil {
+		send(Event{Kind: EventBashEnd, Command: command, Err: err})
+		return session.BashRecord{}, err
+	}
+
+	rec := session.BashRecord{
+		Command:            command,
+		Output:             out.Output,
+		ExitCode:           out.ExitCode,
+		Cancelled:          out.Cancelled,
+		Truncated:          out.Truncated,
+		FullOutputPath:     out.FullOutputPath,
+		ExcludeFromContext: excludeFromContext,
+	}
+	if _, perr := r.Store().AppendBash(rec); perr != nil {
+		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
+		return rec, perr
+	}
+	send(Event{Kind: EventBashEnd, Bash: &rec})
+	return rec, nil
+}
+
+// Compact manually summarizes older session turns with optional focus instructions.
+func (r *Runtime) Compact(ctx context.Context, customInstructions string, emit func(Event)) (session.CompactionRecord, error) {
+	return r.compactWithReason(ctx, "manual", customInstructions, emit)
+}
+
+func (r *Runtime) maybeAutoCompact(ctx context.Context, reason string, emit func(Event)) error {
+	if !r.compaction.Enabled {
+		return nil
+	}
+	stats := r.Stats()
+	if !session.ShouldCompact(stats.ContextTokens, stats.ContextWindow, r.compaction) {
+		return nil
+	}
+	_, err := r.compactWithReason(ctx, reason, "", emit)
+	return err
+}
+
+func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, emit func(Event)) (session.CompactionRecord, error) {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	send(Event{Kind: EventCompactionStart, Reason: reason})
+	rec, err := session.Compact(ctx, r.stream, r.Model(), r.Store().Entries(), r.compaction, custom)
+	if err != nil {
+		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
+		return session.CompactionRecord{}, err
+	}
+	if _, perr := r.Store().AppendCompaction(rec); perr != nil {
+		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
+		return session.CompactionRecord{}, perr
+	}
+	send(Event{Kind: EventCompactionEnd, Reason: reason, Compaction: &rec})
+	return rec, nil
+}

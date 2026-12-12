@@ -1,0 +1,316 @@
+package llm
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"strings"
+
+	"google.golang.org/genai"
+)
+
+// StreamFunc matches (*genai.Models).GenerateContentStream directly.
+// In production it is client.Models.GenerateContentStream; in tests it is a plain closure.
+type StreamFunc func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+
+// NewStreamFunc creates an official google.golang.org/genai client and returns its streaming method.
+func NewStreamFunc(ctx context.Context, apiKey, baseURL string) (StreamFunc, error) {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil, errors.New("gemini api key is required (set GEMINI_API_KEY or GOOGLE_API_KEY)")
+	}
+	cfg := &genai.ClientConfig{
+		APIKey:  key,
+		Backend: genai.BackendGeminiAPI,
+	}
+	if b := strings.TrimRight(strings.TrimSpace(baseURL), "/"); b != "" {
+		// Split optional trailing /v1 or /v1beta into APIVersion so genai doesn't double it.
+		switch {
+		case strings.HasSuffix(b, "/v1beta"):
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimSuffix(b, "/v1beta") + "/", APIVersion: "v1beta"}
+		case strings.HasSuffix(b, "/v1"):
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimSuffix(b, "/v1") + "/", APIVersion: "v1"}
+		default:
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: b + "/"}
+		}
+	}
+	client, err := genai.NewClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return client.Models.GenerateContentStream, nil
+}
+
+// Usage summarizes token counts from Gemini's usageMetadata.
+type Usage struct {
+	InputTokens   int `json:"input_tokens"`
+	OutputTokens  int `json:"output_tokens"`
+	ThoughtTokens int `json:"thought_tokens,omitempty"`
+	CachedTokens  int `json:"cached_tokens,omitempty"`
+	TotalTokens   int `json:"total_tokens"`
+}
+
+func (u Usage) ContextTokens() int {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.InputTokens + u.OutputTokens + u.ThoughtTokens
+}
+
+func (u *Usage) Add(other Usage) {
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.ThoughtTokens += other.ThoughtTokens
+	u.CachedTokens += other.CachedTokens
+	u.TotalTokens += other.TotalTokens
+}
+
+// TurnResult holds the assembled native genai.Content and metadata from one streamed model turn.
+type TurnResult struct {
+	Content    *genai.Content
+	Usage      *Usage
+	StopReason string
+}
+
+// StreamCallbacks receives live incremental text, thought, and usage updates during Collect.
+type StreamCallbacks struct {
+	OnText    func(delta string)
+	OnThought func(delta string)
+	OnUsage   func(usage Usage)
+}
+
+// Collect consumes a Gemini GenerateContentStream, emits live deltas, and assembles a single
+// native *genai.Content with all parts and ThoughtSignatures preserved verbatim.
+func Collect(
+	ctx context.Context,
+	stream StreamFunc,
+	model string,
+	contents []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+	cb StreamCallbacks,
+) (TurnResult, error) {
+	res := TurnResult{
+		Content: &genai.Content{Role: genai.RoleModel},
+	}
+
+	appendTextLike := func(thought bool, text string, sig []byte) {
+		if text == "" && len(sig) == 0 {
+			return
+		}
+		if n := len(res.Content.Parts); n > 0 {
+			last := res.Content.Parts[n-1]
+			if last.FunctionCall == nil && last.FunctionResponse == nil && last.Thought == thought {
+				last.Text += text
+				if len(sig) > 0 {
+					last.ThoughtSignature = append([]byte(nil), sig...)
+				}
+				return
+			}
+		}
+		p := &genai.Part{Text: text, Thought: thought}
+		if len(sig) > 0 {
+			p.ThoughtSignature = append([]byte(nil), sig...)
+		}
+		res.Content.Parts = append(res.Content.Parts, p)
+	}
+
+	for chunk, err := range stream(ctx, model, contents, cfg) {
+		if err != nil {
+			if ctx.Err() != nil {
+				res.StopReason = "aborted"
+				return res, ctx.Err()
+			}
+			return res, err
+		}
+		if chunk == nil {
+			continue
+		}
+
+		if chunk.UsageMetadata != nil {
+			u := Usage{
+				InputTokens:   int(chunk.UsageMetadata.PromptTokenCount),
+				OutputTokens:  int(chunk.UsageMetadata.CandidatesTokenCount),
+				ThoughtTokens: int(chunk.UsageMetadata.ThoughtsTokenCount),
+				CachedTokens:  int(chunk.UsageMetadata.CachedContentTokenCount),
+				TotalTokens:   int(chunk.UsageMetadata.TotalTokenCount),
+			}
+			res.Usage = &u
+			if cb.OnUsage != nil {
+				cb.OnUsage(u)
+			}
+		}
+
+		if len(chunk.Candidates) == 0 {
+			continue
+		}
+		cand := chunk.Candidates[0]
+		if cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
+			res.StopReason = normalizeFinishReason(cand.FinishReason)
+		}
+		if cand.Content == nil {
+			continue
+		}
+
+		for _, p := range cand.Content.Parts {
+			if p == nil {
+				continue
+			}
+			if p.FunctionCall != nil {
+				fcCopy := *p.FunctionCall
+				partCopy := &genai.Part{FunctionCall: &fcCopy}
+				if len(p.ThoughtSignature) > 0 {
+					partCopy.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
+				}
+				res.Content.Parts = append(res.Content.Parts, partCopy)
+				continue
+			}
+			if p.Thought {
+				appendTextLike(true, p.Text, p.ThoughtSignature)
+				if p.Text != "" && cb.OnThought != nil {
+					cb.OnThought(p.Text)
+				}
+				continue
+			}
+			if p.Text != "" || len(p.ThoughtSignature) > 0 {
+				appendTextLike(false, p.Text, p.ThoughtSignature)
+				if p.Text != "" && cb.OnText != nil {
+					cb.OnText(p.Text)
+				}
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		res.StopReason = "aborted"
+		return res, ctx.Err()
+	}
+	return res, nil
+}
+
+func normalizeFinishReason(r genai.FinishReason) string {
+	switch r {
+	case genai.FinishReasonStop:
+		return "stop"
+	case genai.FinishReasonMaxTokens:
+		return "length"
+	default:
+		return strings.ToLower(string(r))
+	}
+}
+
+// --- Native *genai.Content helpers ---
+
+// UserContent builds a plain-text user turn.
+func UserContent(text string) *genai.Content {
+	return genai.NewContentFromText(text, genai.RoleUser)
+}
+
+// ContentText concatenates all visible (non-thought) text parts.
+func ContentText(c *genai.Content) string {
+	if c == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range c.Parts {
+		if p != nil && !p.Thought && p.Text != "" {
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+// ContentThoughts concatenates all thought parts.
+func ContentThoughts(c *genai.Content) string {
+	if c == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range c.Parts {
+		if p != nil && p.Thought && p.Text != "" {
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+// ContentFunctionCalls returns all FunctionCall parts in c.
+func ContentFunctionCalls(c *genai.Content) []*genai.FunctionCall {
+	if c == nil {
+		return nil
+	}
+	var calls []*genai.FunctionCall
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionCall != nil {
+			calls = append(calls, p.FunctionCall)
+		}
+	}
+	return calls
+}
+
+// ContentFunctionResponses returns all FunctionResponse parts in c.
+func ContentFunctionResponses(c *genai.Content) []*genai.FunctionResponse {
+	if c == nil {
+		return nil
+	}
+	var out []*genai.FunctionResponse
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			out = append(out, p.FunctionResponse)
+		}
+	}
+	return out
+}
+
+// IsFunctionResponseContent reports whether c carries tool responses.
+func IsFunctionResponseContent(c *genai.Content) bool {
+	return len(ContentFunctionResponses(c)) > 0
+}
+
+// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)
+// and drops unsigned display-only thought summaries while preserving every ThoughtSignature.
+func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
+	var out []*genai.Content
+	for _, c := range in {
+		if c == nil || len(c.Parts) == 0 {
+			continue
+		}
+		var kept []*genai.Part
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			// Drop display-only thought text unless it carries a ThoughtSignature.
+			if p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		role := c.Role
+		if role == "" {
+			role = genai.RoleUser
+		}
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Parts = append(out[n-1].Parts, kept...)
+			continue
+		}
+		partsCopy := make([]*genai.Part, len(kept))
+		copy(partsCopy, kept)
+		out = append(out, &genai.Content{Role: role, Parts: partsCopy})
+	}
+	return out
+}
+
+// IsContextOverflow reports whether err indicates the prompt exceeded Gemini's context window.
+func IsContextOverflow(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "exceeds the maximum number of tokens") ||
+		strings.Contains(lower, "token count exceeds") ||
+		strings.Contains(lower, "maximum context length") ||
+		strings.Contains(lower, "request payload size exceeds")
+}

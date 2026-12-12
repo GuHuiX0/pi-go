@@ -1,0 +1,477 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+)
+
+const (
+	DefaultReserveTokens    = 16_384
+	DefaultKeepRecentTokens = 20_000
+	summaryToolMaxChars     = 2_000
+)
+
+// CompactionConfig controls automatic and manual context compaction.
+type CompactionConfig struct {
+	Enabled          bool
+	ReserveTokens    int
+	KeepRecentTokens int
+}
+
+// DefaultCompactionConfig returns standard compaction thresholds.
+func DefaultCompactionConfig() CompactionConfig {
+	return CompactionConfig{
+		Enabled:          true,
+		ReserveTokens:    DefaultReserveTokens,
+		KeepRecentTokens: DefaultKeepRecentTokens,
+	}
+}
+
+// FormatCompactionContextMessage wraps a CompactionRecord into the user prompt injected into Gemini context.
+func FormatCompactionContextMessage(c CompactionRecord) string {
+	var sb strings.Builder
+	sb.WriteString("The conversation history before this point was compacted into the following summary:\n\n<summary>\n")
+	sb.WriteString(strings.TrimSpace(c.Summary))
+	sb.WriteString("\n</summary>")
+	if len(c.ReadFiles) > 0 {
+		sb.WriteString("\n\n<read-files>\n")
+		sb.WriteString(strings.Join(c.ReadFiles, "\n"))
+		sb.WriteString("\n</read-files>")
+	}
+	if len(c.ModifiedFiles) > 0 {
+		sb.WriteString("\n\n<modified-files>\n")
+		sb.WriteString(strings.Join(c.ModifiedFiles, "\n"))
+		sb.WriteString("\n</modified-files>")
+	}
+	return sb.String()
+}
+
+// EstimateContentTokens conservatively estimates tokens for a native *genai.Content (chars / 4).
+func EstimateContentTokens(c *genai.Content) int {
+	if c == nil {
+		return 0
+	}
+	chars := 0
+	for _, p := range c.Parts {
+		if p == nil {
+			continue
+		}
+		if !p.Thought && p.Text != "" {
+			chars += len(p.Text)
+		}
+		if p.FunctionCall != nil {
+			chars += len(p.FunctionCall.Name)
+			if b, err := json.Marshal(p.FunctionCall.Args); err == nil {
+				chars += len(b)
+			}
+		}
+		if p.FunctionResponse != nil {
+			chars += len(p.FunctionResponse.Name)
+			if b, err := json.Marshal(p.FunctionResponse.Response); err == nil {
+				chars += len(b)
+			}
+		}
+	}
+	if chars == 0 {
+		return 0
+	}
+	return (chars + 3) / 4
+}
+
+// EstimateContextTokens estimates the current prompt size using the latest valid model usage
+// (recorded after any compaction) plus estimated tokens of any subsequent entries.
+func EstimateContextTokens(entries []Entry) int {
+	view := BuildContextFromEntries(entries)
+	if len(view.Contents) == 0 {
+		return 0
+	}
+
+	// Look for the latest valid model usage recorded after the most recent compaction.
+	startIdx := 0
+	if view.LastCompactionIndex >= 0 {
+		startIdx = view.LastCompactionIndex + 1
+	}
+
+	lastUsageEntry := -1
+	var usageTokens int
+	for i := len(entries) - 1; i >= startIdx; i-- {
+		e := entries[i]
+		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
+			if ct := e.Usage.ContextTokens(); ct > 0 {
+				lastUsageEntry = i
+				usageTokens = ct
+				break
+			}
+		}
+	}
+
+	if lastUsageEntry == -1 {
+		total := 0
+		for _, c := range view.Contents {
+			total += EstimateContentTokens(c)
+		}
+		return total
+	}
+
+	trailing := 0
+	for i := lastUsageEntry + 1; i < len(entries); i++ {
+		trailing += estimateEntryTokens(entries[i])
+	}
+	return usageTokens + trailing
+}
+
+// ShouldCompact checks whether the current context size crossed the compaction threshold.
+func ShouldCompact(contextTokens, contextWindow int, cfg CompactionConfig) bool {
+	if !cfg.Enabled || contextWindow <= 0 {
+		return false
+	}
+	reserve := cfg.ReserveTokens
+	if reserve <= 0 {
+		reserve = DefaultReserveTokens
+	}
+	return contextTokens > contextWindow-reserve
+}
+
+// CompactionPlan holds the split selected before calling Gemini to summarize.
+type CompactionPlan struct {
+	ToSummarize    []Entry
+	FirstKeptID    string
+	Previous       *CompactionRecord
+	TokensBefore   int
+	ReadFiles      []string
+	ModifiedFiles  []string
+	NothingCompact bool
+}
+
+// PrepareCompaction chooses a clean turn-aligned cut point keeping recent tokens verbatim.
+func PrepareCompaction(entries []Entry, cfg CompactionConfig) CompactionPlan {
+	keepTokens := cfg.KeepRecentTokens
+	if keepTokens <= 0 {
+		keepTokens = DefaultKeepRecentTokens
+	}
+
+	tokensBefore := EstimateContextTokens(entries)
+
+	lastCompIdx := -1
+	var prevComp *CompactionRecord
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
+			lastCompIdx = i
+			cp := *entries[i].Compaction
+			prevComp = &cp
+			break
+		}
+	}
+
+	var active []Entry
+	if lastCompIdx >= 0 && prevComp.FirstKeptID != "" {
+		found := false
+		for i := 0; i < lastCompIdx; i++ {
+			if entries[i].ID == prevComp.FirstKeptID {
+				found = true
+			}
+			if found && isConversationEntry(entries[i]) {
+				active = append(active, entries[i])
+			}
+		}
+	}
+	for i := lastCompIdx + 1; i < len(entries); i++ {
+		if isConversationEntry(entries[i]) {
+			active = append(active, entries[i])
+		}
+	}
+
+	if len(active) < 2 {
+		return CompactionPlan{TokensBefore: tokensBefore, NothingCompact: true}
+	}
+
+	cutIdx := len(active)
+	accum := 0
+	for i := len(active) - 1; i >= 0; i-- {
+		accum += estimateEntryTokens(active[i])
+		if accum >= keepTokens && isValidCutBoundary(active[i]) {
+			cutIdx = i
+			break
+		}
+	}
+
+	// For manual /compact on shorter sessions, summarize up to the latest valid user turn.
+	if cutIdx == len(active) {
+		for i := len(active) - 1; i >= 1; i-- {
+			if isValidCutBoundary(active[i]) {
+				cutIdx = i
+				break
+			}
+		}
+	}
+
+	if cutIdx <= 0 || cutIdx >= len(active) {
+		if len(active) >= 2 && isValidCutBoundary(active[len(active)-1]) {
+			cutIdx = len(active) - 1
+		} else {
+			return CompactionPlan{TokensBefore: tokensBefore, NothingCompact: true}
+		}
+	}
+
+	toSummarize := active[:cutIdx]
+	firstKeptID := active[cutIdx].ID
+	readFiles, modifiedFiles := collectFileOps(toSummarize, prevComp)
+
+	return CompactionPlan{
+		ToSummarize:   toSummarize,
+		FirstKeptID:   firstKeptID,
+		Previous:      prevComp,
+		TokensBefore:  tokensBefore,
+		ReadFiles:     readFiles,
+		ModifiedFiles: modifiedFiles,
+	}
+}
+
+func isConversationEntry(e Entry) bool {
+	if e.Type == EntryContent && e.Content != nil {
+		return true
+	}
+	if e.Type == EntryBash && e.Bash != nil && !e.Bash.ExcludeFromContext {
+		return true
+	}
+	return false
+}
+
+// isValidCutBoundary ensures we never start kept history on a FunctionResponse turn
+// (which would orphan it from its preceding model FunctionCall).
+func isValidCutBoundary(e Entry) bool {
+	if e.Type == EntryBash {
+		return true
+	}
+	if e.Type == EntryContent && e.Content != nil {
+		return e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content)
+	}
+	return false
+}
+
+func estimateEntryTokens(e Entry) int {
+	switch e.Type {
+	case EntryContent:
+		return EstimateContentTokens(e.Content)
+	case EntryBash:
+		if e.Bash != nil && !e.Bash.ExcludeFromContext {
+			return (len(e.Bash.Command) + len(e.Bash.Output) + 3) / 4
+		}
+	}
+	return 0
+}
+
+func collectFileOps(entries []Entry, prev *CompactionRecord) (readFiles []string, modifiedFiles []string) {
+	readSet := make(map[string]struct{})
+	modSet := make(map[string]struct{})
+
+	if prev != nil {
+		for _, f := range prev.ReadFiles {
+			readSet[f] = struct{}{}
+		}
+		for _, f := range prev.ModifiedFiles {
+			modSet[f] = struct{}{}
+		}
+	}
+
+	for _, e := range entries {
+		if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel {
+			continue
+		}
+		for _, call := range llm.ContentFunctionCalls(e.Content) {
+			path, _ := call.Args["path"].(string)
+			if path == "" {
+				continue
+			}
+			switch call.Name {
+			case "read":
+				readSet[path] = struct{}{}
+			case "write", "edit":
+				modSet[path] = struct{}{}
+			}
+		}
+	}
+
+	for f := range modSet {
+		modifiedFiles = append(modifiedFiles, f)
+	}
+	for f := range readSet {
+		if _, modified := modSet[f]; !modified {
+			readFiles = append(readFiles, f)
+		}
+	}
+	sort.Strings(readFiles)
+	sort.Strings(modifiedFiles)
+	return readFiles, modifiedFiles
+}
+
+// Compact summarizes older entries via Gemini and returns a CompactionRecord ready to persist.
+func Compact(
+	ctx context.Context,
+	stream llm.StreamFunc,
+	model string,
+	entries []Entry,
+	cfg CompactionConfig,
+	customInstructions string,
+) (CompactionRecord, error) {
+	plan := PrepareCompaction(entries, cfg)
+	if plan.NothingCompact {
+		return CompactionRecord{}, errors.New("nothing to compact yet (conversation is too short)")
+	}
+
+	transcript := serializeEntriesForSummary(plan.ToSummarize)
+	prompt := buildSummarizationPrompt(transcript, plan.Previous, customInstructions)
+
+	genCfg := &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(summarizationSystemPrompt, genai.RoleUser),
+		ThinkingConfig:    llm.BuildThinkingConfig(model, llm.ThinkingLow),
+	}
+
+	res, err := llm.Collect(ctx, stream, model, []*genai.Content{llm.UserContent(prompt)}, genCfg, llm.StreamCallbacks{})
+	if err != nil {
+		return CompactionRecord{}, fmt.Errorf("compaction summarization failed: %w", err)
+	}
+	if res.StopReason == "length" {
+		return CompactionRecord{}, errors.New("compaction summary hit token limit and was incomplete")
+	}
+	summary := strings.TrimSpace(llm.ContentText(res.Content))
+	if summary == "" {
+		return CompactionRecord{}, errors.New("compaction returned an empty summary")
+	}
+
+	return CompactionRecord{
+		Summary:       summary,
+		FirstKeptID:   plan.FirstKeptID,
+		TokensBefore:  plan.TokensBefore,
+		ReadFiles:     plan.ReadFiles,
+		ModifiedFiles: plan.ModifiedFiles,
+	}, nil
+}
+
+func serializeEntriesForSummary(entries []Entry) string {
+	var parts []string
+	for _, e := range entries {
+		switch e.Type {
+		case EntryBash:
+			if e.Bash != nil && !e.Bash.ExcludeFromContext {
+				parts = append(parts, "[User shell]: "+truncateSummaryText(e.Bash.ToLLMText(), summaryToolMaxChars))
+			}
+		case EntryContent:
+			if e.Content == nil {
+				continue
+			}
+			switch e.Content.Role {
+			case genai.RoleUser:
+				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+					for _, fr := range responses {
+						val := ""
+						if s, ok := fr.Response["output"].(string); ok {
+							val = s
+						} else if s, ok := fr.Response["error"].(string); ok {
+							val = "ERROR: " + s
+						} else if b, err := json.Marshal(fr.Response); err == nil {
+							val = string(b)
+						}
+						parts = append(parts, fmt.Sprintf("[Tool result %s]: %s", fr.Name, truncateSummaryText(val, summaryToolMaxChars)))
+					}
+				}
+				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
+					parts = append(parts, "[User]: "+txt)
+				}
+			case genai.RoleModel:
+				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
+					parts = append(parts, "[Assistant]: "+txt)
+				}
+				if calls := llm.ContentFunctionCalls(e.Content); len(calls) > 0 {
+					var desc []string
+					for _, c := range calls {
+						b, _ := json.Marshal(c.Args)
+						desc = append(desc, fmt.Sprintf("%s(%s)", c.Name, truncateSummaryText(string(b), 300)))
+					}
+					parts = append(parts, "[Assistant tool calls]: "+strings.Join(desc, "; "))
+				}
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func truncateSummaryText(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	return fmt.Sprintf("%s\n[... %d more bytes truncated]", s[:maxChars], len(s)-maxChars)
+}
+
+func buildSummarizationPrompt(transcript string, prev *CompactionRecord, custom string) string {
+	var sb strings.Builder
+	sb.WriteString("<conversation>\n")
+	sb.WriteString(transcript)
+	sb.WriteString("\n</conversation>\n\n")
+
+	if prev != nil && strings.TrimSpace(prev.Summary) != "" {
+		sb.WriteString("<previous-summary>\n")
+		sb.WriteString(strings.TrimSpace(prev.Summary))
+		sb.WriteString("\n</previous-summary>\n\n")
+		sb.WriteString(updateSummarizationPrompt)
+	} else {
+		sb.WriteString(initialSummarizationPrompt)
+	}
+
+	if strings.TrimSpace(custom) != "" {
+		sb.WriteString("\n\nAdditional focus instructions from the user:\n")
+		sb.WriteString(strings.TrimSpace(custom))
+	}
+	return sb.String()
+}
+
+const summarizationSystemPrompt = `You are a context summarization assistant. Your task is to read a conversation between a user and a coding assistant and produce a concise, structured checkpoint summary so the assistant can seamlessly continue work.
+
+Do NOT continue the conversation. Do NOT answer pending questions. ONLY output the structured summary.`
+
+const initialSummarizationPrompt = `Summarize the conversation above into a structured context checkpoint using this exact format:
+
+## Goal
+[What the user is trying to accomplish.]
+
+## Constraints & Preferences
+- [Constraints, preferences, or requirements mentioned by the user, or "(none)"]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, or "(none)"]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Exact file paths, symbols, commands, or error messages needed to continue]
+
+Keep each section concise while preserving exact file paths, symbol names, and error messages.`
+
+const updateSummarizationPrompt = `Update <previous-summary> with the new conversation messages above.
+Rules:
+- Preserve still-relevant details from the previous summary.
+- Add new progress, decisions, and context from the new messages.
+- Move completed items from "In Progress" to "Done" and update "Next Steps".
+- Preserve exact file paths, symbol names, and error messages.
+
+Use the exact same structured sections (## Goal, ## Constraints & Preferences, ## Progress [Done/In Progress/Blocked], ## Key Decisions, ## Next Steps, ## Critical Context).`

@@ -1,0 +1,92 @@
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// WriteTool creates or overwrites files, creating parent directories automatically.
+type WriteTool struct {
+	cwd    string
+	locker *fileLocker
+}
+
+// NewWriteTool creates a WriteTool anchored at cwd.
+func NewWriteTool(cwd string, locker *fileLocker) *WriteTool {
+	if locker == nil {
+		locker = newFileLocker()
+	}
+	return &WriteTool{cwd: cwd, locker: locker}
+}
+
+func (t *WriteTool) Name() string          { return "write" }
+func (t *WriteTool) PromptSnippet() string { return "Create or overwrite files" }
+func (t *WriteTool) PromptGuidelines() []string {
+	return []string{"Use write only for new files or complete rewrites."}
+}
+
+func (t *WriteTool) Description() string {
+	return "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
+}
+
+func (t *WriteTool) Parameters() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Path to the file to write (relative or absolute)",
+			},
+			"content": map[string]any{
+				"type":        "string",
+				"description": "Content to write to the file",
+			},
+		},
+		"required": []string{"path", "content"},
+	}
+}
+
+type writeArgs struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
+	var args writeArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return Result{}, fmt.Errorf("invalid write arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return Result{}, errors.New("path is required")
+	}
+
+	absPath := ResolvePath(t.cwd, args.Path)
+	unlock := t.locker.Lock(absPath)
+	defer unlock()
+
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return Result{}, fmt.Errorf("create parent directories: %w", err)
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+
+	if err := os.WriteFile(absPath, []byte(args.Content), 0o644); err != nil {
+		return Result{}, err
+	}
+
+	lines := len(splitLinesForCounting(args.Content))
+	return Result{
+		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(args.Content), lines),
+		Meta:   map[string]any{"bytes": len(args.Content), "lines": lines},
+	}, nil
+}

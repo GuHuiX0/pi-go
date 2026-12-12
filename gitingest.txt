@@ -1,0 +1,6361 @@
+Directory structure:
+└── pi-go/
+    ├── cmd/
+    │   └── pi/
+    │       └── main.go
+    ├── internal/
+    │   ├── agent/
+    │   │   ├── agent.go
+    │   │   ├── agent_test.go
+    │   │   └── prompt.go
+    │   ├── llm/
+    │   │   ├── gemini.go
+    │   │   ├── gemini_test.go
+    │   │   └── models.go
+    │   ├── session/
+    │   │   ├── compaction.go
+    │   │   ├── session_test.go
+    │   │   └── store.go
+    │   ├── tool/
+    │   │   ├── bash.go
+    │   │   ├── bash_unix.go
+    │   │   ├── bash_windows.go
+    │   │   ├── edit.go
+    │   │   ├── read.go
+    │   │   ├── tool.go
+    │   │   ├── tools_test.go
+    │   │   ├── truncate.go
+    │   │   └── write.go
+    │   └── ui/
+    │       ├── commands.go
+    │       ├── commands_test.go
+    │       ├── styles.go
+    │       └── tui.go
+    ├── .gitignore
+    ├── go.mod
+    └── README.md
+
+================================================
+FILE: .gitignore
+================================================
+/pi
+/pi.exe
+*.log
+
+================================================
+FILE: cmd/pi/main.go
+================================================
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+	"pi-go/internal/ui"
+)
+
+const version = "0.2.0"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	var (
+		modelFlag      string
+		thinkingFlag   string
+		apiKeyFlag     string
+		baseURLFlag    string
+		continueFlag   bool
+		sessionFlag    string
+		sessionDirFlag string
+		noSessionFlag  bool
+		sysPromptFlag  string
+		appendSysFlag  string
+		shellFlag      string
+		noCompactFlag  bool
+		listModelsFlag bool
+		versionFlag    bool
+	)
+
+	fs := flag.NewFlagSet("pi", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVar(&modelFlag, "model", "", "Gemini model ID (default: PI_MODEL or gemini-2.5-pro)")
+	fs.StringVar(&modelFlag, "m", "", "Shorthand for --model")
+	fs.StringVar(&thinkingFlag, "thinking", "", "Thinking level: off, minimal, low, medium, high (default: medium)")
+	fs.StringVar(&apiKeyFlag, "api-key", "", "Gemini API key (default: GEMINI_API_KEY or GOOGLE_API_KEY)")
+	fs.StringVar(&baseURLFlag, "base-url", "", "Optional custom Gemini API base URL (default: GEMINI_BASE_URL)")
+	fs.BoolVar(&continueFlag, "continue", false, "Continue the most recent session for this directory")
+	fs.BoolVar(&continueFlag, "c", false, "Shorthand for --continue")
+	fs.StringVar(&sessionFlag, "session", "", "Resume a specific session by ID, prefix, or .jsonl path")
+	fs.StringVar(&sessionFlag, "s", "", "Shorthand for --session")
+	fs.StringVar(&sessionDirFlag, "session-dir", "", "Directory for session JSONL files (default: ~/.pi-go/sessions/<cwd>)")
+	fs.BoolVar(&noSessionFlag, "no-session", false, "Run with an in-memory ephemeral session")
+	fs.StringVar(&sysPromptFlag, "system-prompt", "", "Replace the default system prompt")
+	fs.StringVar(&appendSysFlag, "append-system-prompt", "", "Append extra instructions to the system prompt")
+	fs.StringVar(&shellFlag, "shell", "", "Path to bash executable (default: auto-detected or PI_SHELL)")
+	fs.BoolVar(&noCompactFlag, "no-compaction", false, "Disable automatic context compaction")
+	fs.BoolVar(&listModelsFlag, "list-models", false, "List curated Gemini models and exit")
+	fs.BoolVar(&versionFlag, "version", false, "Print version and exit")
+	fs.BoolVar(&versionFlag, "v", false, "Shorthand for --version")
+
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "pi-go %s — minimal Go coding agent for Gemini\n\n", version)
+		fmt.Fprintln(os.Stderr, "Usage:")
+		fmt.Fprintln(os.Stderr, "  pi [flags] [initial prompt...]")
+		fmt.Fprintln(os.Stderr, "\nFlags:")
+		fs.PrintDefaults()
+		fmt.Fprintln(os.Stderr, "\nEnvironment:")
+		fmt.Fprintln(os.Stderr, "  GEMINI_API_KEY / GOOGLE_API_KEY   Gemini API key")
+		fmt.Fprintln(os.Stderr, "  GEMINI_BASE_URL                   Optional custom Gemini API base URL")
+		fmt.Fprintln(os.Stderr, "  PI_MODEL                          Default Gemini model ID")
+		fmt.Fprintln(os.Stderr, "  PI_SESSION_DIR                    Default session directory")
+		fmt.Fprintln(os.Stderr, "  PI_SHELL                          Custom bash shell path")
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
+		return err
+	}
+
+	if versionFlag {
+		fmt.Printf("pi-go %s\n", version)
+		return nil
+	}
+	if listModelsFlag {
+		for _, m := range llm.DefaultGeminiModels {
+			fmt.Printf("%-30s ctx=%-7d %s\n", m.ID, m.ContextWindow, m.Description)
+		}
+		return nil
+	}
+
+	var thinkingLevel llm.ThinkingLevel
+	if thinkingFlag != "" {
+		lvl, ok := llm.ParseThinkingLevel(thinkingFlag)
+		if !ok {
+			return fmt.Errorf("invalid --thinking %q (valid: off, minimal, low, medium, high)", thinkingFlag)
+		}
+		thinkingLevel = lvl
+	}
+
+	apiKey := firstNonEmpty(apiKeyFlag, os.Getenv("GEMINI_API_KEY"), os.Getenv("GOOGLE_API_KEY"))
+	baseURL := firstNonEmpty(baseURLFlag, os.Getenv("GEMINI_BASE_URL"))
+	modelID := firstNonEmpty(modelFlag, os.Getenv("PI_MODEL"))
+	sessionDir := firstNonEmpty(sessionDirFlag, os.Getenv("PI_SESSION_DIR"))
+	shellPath := firstNonEmpty(shellFlag, os.Getenv("PI_SHELL"))
+
+	stream, err := llm.NewStreamFunc(context.Background(), apiKey, baseURL)
+	if err != nil {
+		return err
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+
+	store, err := openSessionStore(cwd, sessionDir, noSessionFlag, continueFlag, sessionFlag)
+	if err != nil {
+		return err
+	}
+
+	compCfg := session.DefaultCompactionConfig()
+	if noCompactFlag {
+		compCfg.Enabled = false
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:             stream,
+		Tools:              tool.DefaultRegistry(cwd, shellPath),
+		Store:              store,
+		CWD:                cwd,
+		SessionDir:         sessionDir,
+		ShellPath:          shellPath,
+		Model:              modelID,
+		ThinkingLevel:      thinkingLevel,
+		CustomPrompt:       sysPromptFlag,
+		AppendSystemPrompt: appendSysFlag,
+		Compaction:         compCfg,
+		NoSession:          noSessionFlag,
+	})
+
+	return ui.RunTUI(rt, strings.Join(fs.Args(), " "))
+}
+
+func openSessionStore(cwd, sessionDir string, noSession, cont bool, sessionRef string) (*session.Store, error) {
+	if noSession {
+		return session.NewMemory(cwd), nil
+	}
+	if strings.TrimSpace(sessionRef) != "" {
+		path, err := session.FindSession(cwd, sessionDir, sessionRef)
+		if err != nil {
+			return nil, err
+		}
+		return session.Open(path)
+	}
+	if cont {
+		return session.ContinueLatest(cwd, sessionDir)
+	}
+	return session.New(cwd, sessionDir)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+================================================
+FILE: go.mod
+================================================
+module pi-go
+
+go 1.25.5
+
+require (
+	github.com/charmbracelet/bubbles v1.0.1
+	github.com/charmbracelet/bubbletea v1.3.11
+	github.com/charmbracelet/lipgloss v1.1.1
+	google.golang.org/genai v1.82.0
+)
+
+require (
+	cloud.google.com/go v0.116.0 // indirect
+	cloud.google.com/go/auth v0.9.3 // indirect
+	cloud.google.com/go/compute/metadata v0.9.0 // indirect
+	github.com/atotto/clipboard v0.1.4 // indirect
+	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
+	github.com/charmbracelet/colorprofile v0.4.1 // indirect
+	github.com/charmbracelet/x/ansi v0.11.6 // indirect
+	github.com/charmbracelet/x/cellbuf v0.0.15 // indirect
+	github.com/charmbracelet/x/term v0.2.2 // indirect
+	github.com/clipperhouse/displaywidth v0.9.0 // indirect
+	github.com/clipperhouse/stringish v0.1.1 // indirect
+	github.com/clipperhouse/uax29/v2 v2.5.0 // indirect
+	github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f // indirect
+	github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da // indirect
+	github.com/google/go-cmp v0.7.0 // indirect
+	github.com/google/s2a-go v0.1.8 // indirect
+	github.com/googleapis/enterprise-certificate-proxy v0.3.4 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/lucasb-eyer/go-colorful v1.3.0 // indirect
+	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/mattn/go-localereader v0.0.1 // indirect
+	github.com/mattn/go-runewidth v0.0.19 // indirect
+	github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 // indirect
+	github.com/muesli/cancelreader v0.2.2 // indirect
+	github.com/muesli/termenv v0.16.0 // indirect
+	github.com/rivo/uniseg v0.4.7 // indirect
+	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
+	go.opencensus.io v0.24.0 // indirect
+	golang.org/x/crypto v0.50.0 // indirect
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/grpc v1.82.1 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+
+================================================
+FILE: internal/agent/agent.go
+================================================
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+)
+
+const DefaultMaxTurns = 64
+
+// EventKind identifies lifecycle and streaming events emitted by Runtime.
+type EventKind string
+
+const (
+	EventTurnStart       EventKind = "turn_start"
+	EventTextDelta       EventKind = "text_delta"
+	EventThoughtDelta    EventKind = "thought_delta"
+	EventToolStart       EventKind = "tool_start"
+	EventToolUpdate      EventKind = "tool_update"
+	EventToolEnd         EventKind = "tool_end"
+	EventUsage           EventKind = "usage"
+	EventAssistantEnd    EventKind = "assistant_end"
+	EventCompactionStart EventKind = "compaction_start"
+	EventCompactionEnd   EventKind = "compaction_end"
+	EventBashStart       EventKind = "bash_start"
+	EventBashUpdate      EventKind = "bash_update"
+	EventBashEnd         EventKind = "bash_end"
+	EventError           EventKind = "error"
+	EventTurnEnd         EventKind = "turn_end"
+)
+
+// Event carries incremental updates from the agent loop to the UI.
+type Event struct {
+	Kind               EventKind
+	Delta              string
+	CallKey            string
+	FunctionCall       *genai.FunctionCall
+	ToolResult         *tool.Result
+	Output             string
+	Content            *genai.Content
+	Usage              *llm.Usage
+	Reason             string
+	Compaction         *session.CompactionRecord
+	Bash               *session.BashRecord
+	Command            string
+	ExcludeFromContext bool
+	Err                error
+}
+
+// Hooks lets Go callers customize turns and tool calls directly without a dynamic plugin loader.
+type Hooks struct {
+	BeforeTurn     func(ctx context.Context, contents *[]*genai.Content, cfg *genai.GenerateContentConfig) error
+	BeforeToolCall func(ctx context.Context, call *genai.FunctionCall) error
+	AfterToolCall  func(ctx context.Context, call *genai.FunctionCall, res *tool.Result, err error)
+}
+
+// Config configures a Runtime instance.
+type Config struct {
+	Stream             llm.StreamFunc
+	Tools              *tool.Registry
+	Store              *session.Store
+	CWD                string
+	SessionDir         string
+	ShellPath          string
+	Model              string
+	ThinkingLevel      llm.ThinkingLevel
+	CustomPrompt       string
+	AppendSystemPrompt string
+	Compaction         session.CompactionConfig
+	MaxTurns           int
+	Hooks              Hooks
+	NoSession          bool
+}
+
+// SessionStats summarizes current session metrics for status bars and /stats.
+type SessionStats struct {
+	SessionID     string
+	SessionPath   string
+	CWD           string
+	Model         string
+	ThinkingLevel llm.ThinkingLevel
+	ContextTokens int
+	ContextWindow int
+	TotalUsage    llm.Usage
+	EntryCount    int
+}
+
+// Runtime orchestrates Gemini streaming turns, tool execution, JSONL persistence,
+// auto-compaction, and interactive shell escapes.
+type Runtime struct {
+	mu                 sync.RWMutex
+	stream             llm.StreamFunc
+	tools              *tool.Registry
+	store              *session.Store
+	cwd                string
+	sessionDir         string
+	shellPath          string
+	model              string
+	thinking           llm.ThinkingLevel
+	customPrompt       string
+	appendSystemPrompt string
+	compaction         session.CompactionConfig
+	maxTurns           int
+	hooks              Hooks
+	noSession          bool
+}
+
+// NewRuntime creates a ready-to-use agent Runtime.
+func NewRuntime(cfg Config) *Runtime {
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = llm.DefaultModel
+	}
+	thinking := cfg.ThinkingLevel
+	if thinking == "" {
+		thinking = llm.ThinkingMedium
+	}
+	maxTurns := cfg.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = DefaultMaxTurns
+	}
+	toolsReg := cfg.Tools
+	if toolsReg == nil {
+		toolsReg = tool.DefaultRegistry(cfg.CWD, cfg.ShellPath)
+	}
+	store := cfg.Store
+	if store == nil {
+		store = session.NewMemory(cfg.CWD)
+	}
+
+	view := store.BuildContext()
+	if cfg.Model == "" && view.Model != "" {
+		model = view.Model
+	}
+	if cfg.ThinkingLevel == "" && view.ThinkingLevel != "" {
+		thinking = view.ThinkingLevel
+	}
+
+	return &Runtime{
+		stream:             cfg.Stream,
+		tools:              toolsReg,
+		store:              store,
+		cwd:                cfg.CWD,
+		sessionDir:         cfg.SessionDir,
+		shellPath:          cfg.ShellPath,
+		model:              model,
+		thinking:           thinking,
+		customPrompt:       cfg.CustomPrompt,
+		appendSystemPrompt: cfg.AppendSystemPrompt,
+		compaction:         cfg.Compaction,
+		maxTurns:           maxTurns,
+		hooks:              cfg.Hooks,
+		noSession:          cfg.NoSession,
+	}
+}
+
+func (r *Runtime) Store() *session.Store {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.store
+}
+
+func (r *Runtime) CWD() string        { return r.cwd }
+func (r *Runtime) SessionDir() string { return r.sessionDir }
+
+func (r *Runtime) Model() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.model
+}
+
+func (r *Runtime) ThinkingLevel() llm.ThinkingLevel {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.thinking
+}
+
+// SetModel switches the active Gemini model and records it in the session.
+func (r *Runtime) SetModel(modelID string) error {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return errors.New("model id cannot be empty")
+	}
+	r.mu.Lock()
+	r.model = modelID
+	store := r.store
+	thinking := r.thinking
+	r.mu.Unlock()
+
+	_, err := store.AppendConfig(modelID, thinking)
+	return err
+}
+
+// SetThinking switches the active thinking level and records it in the session.
+func (r *Runtime) SetThinking(level llm.ThinkingLevel) error {
+	r.mu.Lock()
+	r.thinking = level
+	store := r.store
+	model := r.model
+	r.mu.Unlock()
+
+	_, err := store.AppendConfig(model, level)
+	return err
+}
+
+// NewSession resets to a fresh empty session store.
+func (r *Runtime) NewSession() error {
+	var (
+		store *session.Store
+		err   error
+	)
+	if r.noSession {
+		store = session.NewMemory(r.cwd)
+	} else {
+		store, err = session.New(r.cwd, r.sessionDir)
+		if err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+	return nil
+}
+
+// SwitchSession loads an existing session file and restores its saved model/thinking config.
+func (r *Runtime) SwitchSession(path string) error {
+	store, err := session.Open(path)
+	if err != nil {
+		return err
+	}
+	view := store.BuildContext()
+	r.mu.Lock()
+	r.store = store
+	if view.Model != "" {
+		r.model = view.Model
+	}
+	if view.ThinkingLevel != "" {
+		r.thinking = view.ThinkingLevel
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// Stats returns live token/session metadata for status indicators.
+func (r *Runtime) Stats() SessionStats {
+	r.mu.RLock()
+	store := r.store
+	model := r.model
+	thinking := r.thinking
+	r.mu.RUnlock()
+
+	entries := store.Entries()
+	view := session.BuildContextFromEntries(entries)
+	modelInfo := llm.LookupModel(model)
+
+	return SessionStats{
+		SessionID:     store.ID(),
+		SessionPath:   store.FilePath(),
+		CWD:           r.cwd,
+		Model:         model,
+		ThinkingLevel: thinking,
+		ContextTokens: session.EstimateContextTokens(entries),
+		ContextWindow: modelInfo.ContextWindow,
+		TotalUsage:    view.TotalUsage,
+		EntryCount:    len(entries),
+	}
+}
+
+// SystemPrompt renders the current system prompt.
+func (r *Runtime) SystemPrompt() string {
+	return BuildSystemPrompt(PromptOptions{
+		CustomPrompt:       r.customPrompt,
+		AppendSystemPrompt: r.appendSystemPrompt,
+		CWD:                r.cwd,
+		Tools:              r.tools.All(),
+	})
+}
+
+// Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
+// or ctx is cancelled.
+func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
+		return fmt.Errorf("persist user message: %w", err)
+	}
+
+	send(Event{Kind: EventTurnStart})
+	defer send(Event{Kind: EventTurnEnd})
+
+	overflowRetried := false
+	callSeq := 0
+
+	for turn := 0; turn < r.maxTurns; turn++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if err := r.maybeAutoCompact(ctx, "auto", send); err != nil && !errors.Is(err, context.Canceled) {
+			send(Event{Kind: EventError, Err: err})
+		}
+
+		r.mu.RLock()
+		model := r.model
+		thinking := r.thinking
+		store := r.store
+		r.mu.RUnlock()
+
+		view := store.BuildContext()
+		contents := llm.PrepareContentsForAPI(view.Contents)
+		genCfg := &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText(r.SystemPrompt(), genai.RoleUser),
+			Tools:             r.tools.GenAITools(),
+			ThinkingConfig:    llm.BuildThinkingConfig(model, thinking),
+		}
+
+		if r.hooks.BeforeTurn != nil {
+			if err := r.hooks.BeforeTurn(ctx, &contents, genCfg); err != nil {
+				send(Event{Kind: EventError, Err: err})
+				return err
+			}
+		}
+
+		turnRes, err := llm.Collect(ctx, r.stream, model, contents, genCfg, llm.StreamCallbacks{
+			OnText: func(delta string) {
+				send(Event{Kind: EventTextDelta, Delta: delta})
+			},
+			OnThought: func(delta string) {
+				send(Event{Kind: EventThoughtDelta, Delta: delta})
+			},
+			OnUsage: func(u llm.Usage) {
+				uCopy := u
+				send(Event{Kind: EventUsage, Usage: &uCopy})
+			},
+		})
+
+		if err != nil {
+			if llm.IsContextOverflow(err) && !overflowRetried && r.compaction.Enabled {
+				overflowRetried = true
+				if _, cerr := r.compactWithReason(ctx, "overflow", "", send); cerr == nil {
+					continue
+				}
+			}
+			if turnRes.Content != nil && llm.ContentText(turnRes.Content) != "" {
+				_, _ = store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			}
+			if !errors.Is(err, context.Canceled) {
+				send(Event{Kind: EventError, Err: err})
+			}
+			return err
+		}
+
+		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
+			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
+				return fmt.Errorf("persist model turn: %w", perr)
+			}
+			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+		}
+
+		calls := llm.ContentFunctionCalls(turnRes.Content)
+		if len(calls) == 0 {
+			return nil
+		}
+
+		// Execute requested function calls and send all FunctionResponses back as one user turn.
+		respParts := make([]*genai.Part, 0, len(calls))
+		for _, call := range calls {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			callSeq++
+			callKey := call.ID
+			if callKey == "" {
+				callKey = fmt.Sprintf("call_%d", callSeq)
+			}
+
+			send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
+
+			var (
+				res     tool.Result
+				toolErr error
+			)
+			if r.hooks.BeforeToolCall != nil {
+				toolErr = r.hooks.BeforeToolCall(ctx, call)
+			}
+			if toolErr == nil {
+				res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
+					send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
+				})
+			}
+			if r.hooks.AfterToolCall != nil {
+				r.hooks.AfterToolCall(ctx, call, &res, toolErr)
+			}
+
+			resCopy := res
+			send(Event{
+				Kind:         EventToolEnd,
+				CallKey:      callKey,
+				FunctionCall: call,
+				ToolResult:   &resCopy,
+				Err:          toolErr,
+			})
+
+			payload := map[string]any{"output": res.Output}
+			if toolErr != nil {
+				errMsg := res.Output
+				if errMsg == "" {
+					errMsg = toolErr.Error()
+				}
+				payload = map[string]any{"error": errMsg}
+			}
+			respParts = append(respParts, &genai.Part{
+				FunctionResponse: &genai.FunctionResponse{
+					ID:       call.ID,
+					Name:     call.Name,
+					Response: payload,
+				},
+			})
+		}
+
+		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
+		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
+			return fmt.Errorf("persist tool responses: %w", perr)
+		}
+	}
+
+	err := fmt.Errorf("agent reached max turns (%d)", r.maxTurns)
+	send(Event{Kind: EventError, Err: err})
+	return err
+}
+
+// ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
+func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromContext bool, emit func(Event)) (session.BashRecord, error) {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
+
+	out, err := tool.RunBash(ctx, r.cwd, r.shellPath, command, 0, func(chunk string) {
+		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
+	})
+	if err != nil {
+		send(Event{Kind: EventBashEnd, Command: command, Err: err})
+		return session.BashRecord{}, err
+	}
+
+	rec := session.BashRecord{
+		Command:            command,
+		Output:             out.Output,
+		ExitCode:           out.ExitCode,
+		Cancelled:          out.Cancelled,
+		Truncated:          out.Truncated,
+		FullOutputPath:     out.FullOutputPath,
+		ExcludeFromContext: excludeFromContext,
+	}
+	if _, perr := r.Store().AppendBash(rec); perr != nil {
+		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
+		return rec, perr
+	}
+	send(Event{Kind: EventBashEnd, Bash: &rec})
+	return rec, nil
+}
+
+// Compact manually summarizes older session turns with optional focus instructions.
+func (r *Runtime) Compact(ctx context.Context, customInstructions string, emit func(Event)) (session.CompactionRecord, error) {
+	return r.compactWithReason(ctx, "manual", customInstructions, emit)
+}
+
+func (r *Runtime) maybeAutoCompact(ctx context.Context, reason string, emit func(Event)) error {
+	if !r.compaction.Enabled {
+		return nil
+	}
+	stats := r.Stats()
+	if !session.ShouldCompact(stats.ContextTokens, stats.ContextWindow, r.compaction) {
+		return nil
+	}
+	_, err := r.compactWithReason(ctx, reason, "", emit)
+	return err
+}
+
+func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, emit func(Event)) (session.CompactionRecord, error) {
+	send := func(ev Event) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	send(Event{Kind: EventCompactionStart, Reason: reason})
+	rec, err := session.Compact(ctx, r.stream, r.Model(), r.Store().Entries(), r.compaction, custom)
+	if err != nil {
+		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
+		return session.CompactionRecord{}, err
+	}
+	if _, perr := r.Store().AppendCompaction(rec); perr != nil {
+		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
+		return session.CompactionRecord{}, perr
+	}
+	send(Event{Kind: EventCompactionEnd, Reason: reason, Compaction: &rec})
+	return rec, nil
+}
+
+================================================
+FILE: internal/agent/agent_test.go
+================================================
+package agent
+
+import (
+	"context"
+	"iter"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+)
+
+func TestAgentMultiTurnToolLoopAndBashEscape(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("hello from file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		captured [][]*genai.Content
+	)
+	sig := []byte("SIG_1")
+
+	steps := [][]*genai.GenerateContentResponse{
+		{
+			{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content: &genai.Content{
+						Role: genai.RoleModel,
+						Parts: []*genai.Part{
+							{Thought: true, Text: "I should read note.txt first."},
+							{
+								FunctionCall:     &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "note.txt"}},
+								ThoughtSignature: sig,
+							},
+						},
+					},
+				}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 50, CandidatesTokenCount: 20, TotalTokenCount: 70},
+			},
+		},
+		{
+			{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("The file says: hello from file.", genai.RoleModel),
+				}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 90, CandidatesTokenCount: 15, TotalTokenCount: 105},
+			},
+		},
+	}
+
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		mu.Lock()
+		idx := calls
+		calls++
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+		mu.Unlock()
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx < len(steps) {
+				for _, chunk := range steps[idx] {
+					if !yield(chunk, nil) {
+						return
+					}
+				}
+			}
+		}
+	}
+
+	rt := NewRuntime(Config{
+		Stream:     mockStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      session.NewMemory(dir),
+		CWD:        dir,
+		Model:      "gemini-2.5-pro",
+		Compaction: session.DefaultCompactionConfig(),
+		NoSession:  true,
+	})
+
+	if _, err := rt.ExecBash(context.Background(), "echo from_bang", false, nil); err != nil {
+		t.Fatalf("ExecBash: %v", err)
+	}
+	if _, err := rt.ExecBash(context.Background(), "echo hidden_bang", true, nil); err != nil {
+		t.Fatalf("ExecBash excluded: %v", err)
+	}
+
+	if err := rt.Prompt(context.Background(), "Read note.txt", nil); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+
+	if calls != 2 {
+		t.Fatalf("expected 2 Gemini calls, got %d", calls)
+	}
+
+	// First request should include !bash output but NOT !!bash output.
+	var firstText strings.Builder
+	for _, c := range captured[0] {
+		firstText.WriteString(llm.ContentText(c) + "\n")
+	}
+	if !strings.Contains(firstText.String(), "from_bang") {
+		t.Fatalf("expected !bash output in context, got:\n%s", firstText.String())
+	}
+	if strings.Contains(firstText.String(), "hidden_bang") {
+		t.Fatalf("did not expect !!bash output in context, got:\n%s", firstText.String())
+	}
+
+	// Second request should preserve ThoughtSignature on model FunctionCall and contain read tool response.
+	second := captured[1]
+	modelTurn := second[len(second)-2]
+	if len(modelTurn.Parts) != 1 || string(modelTurn.Parts[0].ThoughtSignature) != string(sig) {
+		t.Fatalf("expected ThoughtSignature preserved on model turn: %+v", modelTurn.Parts)
+	}
+	toolTurn := second[len(second)-1]
+	resps := llm.ContentFunctionResponses(toolTurn)
+	if len(resps) != 1 || resps[0].ID != "tc_1" || !strings.Contains(resps[0].Response["output"].(string), "hello from file") {
+		t.Fatalf("unexpected tool response turn: %+v", toolTurn.Parts)
+	}
+
+	if stats := rt.Stats(); stats.TotalUsage.TotalTokens != 175 {
+		t.Fatalf("expected cumulative 175 tokens, got %d", stats.TotalUsage.TotalTokens)
+	}
+}
+
+================================================
+FILE: internal/agent/prompt.go
+================================================
+package agent
+
+import (
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"pi-go/internal/tool"
+)
+
+// PromptOptions configures system prompt assembly.
+type PromptOptions struct {
+	CustomPrompt       string
+	AppendSystemPrompt string
+	CWD                string
+	Tools              []tool.Tool
+}
+
+// BuildSystemPrompt constructs a clean, structured system prompt tailored to the registered tools.
+func BuildSystemPrompt(opts PromptOptions) string {
+	var sections []string
+
+	if strings.TrimSpace(opts.CustomPrompt) != "" {
+		sections = append(sections, strings.TrimSpace(opts.CustomPrompt))
+	} else {
+		sections = append(sections,
+			"You are a focused, expert coding assistant. Help the user inspect files, run commands, debug issues, and modify code cleanly.")
+
+		if len(opts.Tools) > 0 {
+			var toolLines []string
+			for _, t := range opts.Tools {
+				if s := strings.TrimSpace(t.PromptSnippet()); s != "" {
+					toolLines = append(toolLines, fmt.Sprintf("- %s: %s", t.Name(), s))
+				}
+			}
+			if len(toolLines) > 0 {
+				sections = append(sections, "<tools>\n"+strings.Join(toolLines, "\n")+"\n</tools>")
+			}
+		}
+
+		var rules []string
+		seen := make(map[string]struct{})
+		addRule := func(r string) {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				return
+			}
+			if _, ok := seen[r]; ok {
+				return
+			}
+			seen[r] = struct{}{}
+			rules = append(rules, "- "+r)
+		}
+		for _, t := range opts.Tools {
+			for _, g := range t.PromptGuidelines() {
+				addRule(g)
+			}
+		}
+		addRule("Read relevant code before proposing or making edits.")
+		addRule("Keep responses concise and direct. Show exact file paths when referencing code.")
+		sections = append(sections, "<rules>\n"+strings.Join(rules, "\n")+"\n</rules>")
+	}
+
+	if strings.TrimSpace(opts.AppendSystemPrompt) != "" {
+		sections = append(sections, "<addendum>\n"+strings.TrimSpace(opts.AppendSystemPrompt)+"\n</addendum>")
+	}
+
+	envInfo := fmt.Sprintf("<environment>\ncwd: %s\nos: %s/%s\ndate: %s\n</environment>",
+		filepath.ToSlash(opts.CWD),
+		runtime.GOOS,
+		runtime.GOARCH,
+		time.Now().Format("2006-01-02"),
+	)
+	sections = append(sections, envInfo)
+
+	return strings.Join(sections, "\n\n")
+}
+
+================================================
+FILE: internal/llm/gemini.go
+================================================
+package llm
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"strings"
+
+	"google.golang.org/genai"
+)
+
+// StreamFunc matches (*genai.Models).GenerateContentStream directly.
+// In production it is client.Models.GenerateContentStream; in tests it is a plain closure.
+type StreamFunc func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+
+// NewStreamFunc creates an official google.golang.org/genai client and returns its streaming method.
+func NewStreamFunc(ctx context.Context, apiKey, baseURL string) (StreamFunc, error) {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil, errors.New("gemini api key is required (set GEMINI_API_KEY or GOOGLE_API_KEY)")
+	}
+	cfg := &genai.ClientConfig{
+		APIKey:  key,
+		Backend: genai.BackendGeminiAPI,
+	}
+	if b := strings.TrimRight(strings.TrimSpace(baseURL), "/"); b != "" {
+		// Split optional trailing /v1 or /v1beta into APIVersion so genai doesn't double it.
+		switch {
+		case strings.HasSuffix(b, "/v1beta"):
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimSuffix(b, "/v1beta") + "/", APIVersion: "v1beta"}
+		case strings.HasSuffix(b, "/v1"):
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimSuffix(b, "/v1") + "/", APIVersion: "v1"}
+		default:
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: b + "/"}
+		}
+	}
+	client, err := genai.NewClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return client.Models.GenerateContentStream, nil
+}
+
+// Usage summarizes token counts from Gemini's usageMetadata.
+type Usage struct {
+	InputTokens   int `json:"input_tokens"`
+	OutputTokens  int `json:"output_tokens"`
+	ThoughtTokens int `json:"thought_tokens,omitempty"`
+	CachedTokens  int `json:"cached_tokens,omitempty"`
+	TotalTokens   int `json:"total_tokens"`
+}
+
+func (u Usage) ContextTokens() int {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.InputTokens + u.OutputTokens + u.ThoughtTokens
+}
+
+func (u *Usage) Add(other Usage) {
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.ThoughtTokens += other.ThoughtTokens
+	u.CachedTokens += other.CachedTokens
+	u.TotalTokens += other.TotalTokens
+}
+
+// TurnResult holds the assembled native genai.Content and metadata from one streamed model turn.
+type TurnResult struct {
+	Content    *genai.Content
+	Usage      *Usage
+	StopReason string
+}
+
+// StreamCallbacks receives live incremental text, thought, and usage updates during Collect.
+type StreamCallbacks struct {
+	OnText    func(delta string)
+	OnThought func(delta string)
+	OnUsage   func(usage Usage)
+}
+
+// Collect consumes a Gemini GenerateContentStream, emits live deltas, and assembles a single
+// native *genai.Content with all parts and ThoughtSignatures preserved verbatim.
+func Collect(
+	ctx context.Context,
+	stream StreamFunc,
+	model string,
+	contents []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+	cb StreamCallbacks,
+) (TurnResult, error) {
+	res := TurnResult{
+		Content: &genai.Content{Role: genai.RoleModel},
+	}
+
+	appendTextLike := func(thought bool, text string, sig []byte) {
+		if text == "" && len(sig) == 0 {
+			return
+		}
+		if n := len(res.Content.Parts); n > 0 {
+			last := res.Content.Parts[n-1]
+			if last.FunctionCall == nil && last.FunctionResponse == nil && last.Thought == thought {
+				last.Text += text
+				if len(sig) > 0 {
+					last.ThoughtSignature = append([]byte(nil), sig...)
+				}
+				return
+			}
+		}
+		p := &genai.Part{Text: text, Thought: thought}
+		if len(sig) > 0 {
+			p.ThoughtSignature = append([]byte(nil), sig...)
+		}
+		res.Content.Parts = append(res.Content.Parts, p)
+	}
+
+	for chunk, err := range stream(ctx, model, contents, cfg) {
+		if err != nil {
+			if ctx.Err() != nil {
+				res.StopReason = "aborted"
+				return res, ctx.Err()
+			}
+			return res, err
+		}
+		if chunk == nil {
+			continue
+		}
+
+		if chunk.UsageMetadata != nil {
+			u := Usage{
+				InputTokens:   int(chunk.UsageMetadata.PromptTokenCount),
+				OutputTokens:  int(chunk.UsageMetadata.CandidatesTokenCount),
+				ThoughtTokens: int(chunk.UsageMetadata.ThoughtsTokenCount),
+				CachedTokens:  int(chunk.UsageMetadata.CachedContentTokenCount),
+				TotalTokens:   int(chunk.UsageMetadata.TotalTokenCount),
+			}
+			res.Usage = &u
+			if cb.OnUsage != nil {
+				cb.OnUsage(u)
+			}
+		}
+
+		if len(chunk.Candidates) == 0 {
+			continue
+		}
+		cand := chunk.Candidates[0]
+		if cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
+			res.StopReason = normalizeFinishReason(cand.FinishReason)
+		}
+		if cand.Content == nil {
+			continue
+		}
+
+		for _, p := range cand.Content.Parts {
+			if p == nil {
+				continue
+			}
+			if p.FunctionCall != nil {
+				fcCopy := *p.FunctionCall
+				partCopy := &genai.Part{FunctionCall: &fcCopy}
+				if len(p.ThoughtSignature) > 0 {
+					partCopy.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
+				}
+				res.Content.Parts = append(res.Content.Parts, partCopy)
+				continue
+			}
+			if p.Thought {
+				appendTextLike(true, p.Text, p.ThoughtSignature)
+				if p.Text != "" && cb.OnThought != nil {
+					cb.OnThought(p.Text)
+				}
+				continue
+			}
+			if p.Text != "" || len(p.ThoughtSignature) > 0 {
+				appendTextLike(false, p.Text, p.ThoughtSignature)
+				if p.Text != "" && cb.OnText != nil {
+					cb.OnText(p.Text)
+				}
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		res.StopReason = "aborted"
+		return res, ctx.Err()
+	}
+	return res, nil
+}
+
+func normalizeFinishReason(r genai.FinishReason) string {
+	switch r {
+	case genai.FinishReasonStop:
+		return "stop"
+	case genai.FinishReasonMaxTokens:
+		return "length"
+	default:
+		return strings.ToLower(string(r))
+	}
+}
+
+// --- Native *genai.Content helpers ---
+
+// UserContent builds a plain-text user turn.
+func UserContent(text string) *genai.Content {
+	return genai.NewContentFromText(text, genai.RoleUser)
+}
+
+// ContentText concatenates all visible (non-thought) text parts.
+func ContentText(c *genai.Content) string {
+	if c == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range c.Parts {
+		if p != nil && !p.Thought && p.Text != "" {
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+// ContentThoughts concatenates all thought parts.
+func ContentThoughts(c *genai.Content) string {
+	if c == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, p := range c.Parts {
+		if p != nil && p.Thought && p.Text != "" {
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+// ContentFunctionCalls returns all FunctionCall parts in c.
+func ContentFunctionCalls(c *genai.Content) []*genai.FunctionCall {
+	if c == nil {
+		return nil
+	}
+	var calls []*genai.FunctionCall
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionCall != nil {
+			calls = append(calls, p.FunctionCall)
+		}
+	}
+	return calls
+}
+
+// ContentFunctionResponses returns all FunctionResponse parts in c.
+func ContentFunctionResponses(c *genai.Content) []*genai.FunctionResponse {
+	if c == nil {
+		return nil
+	}
+	var out []*genai.FunctionResponse
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			out = append(out, p.FunctionResponse)
+		}
+	}
+	return out
+}
+
+// IsFunctionResponseContent reports whether c carries tool responses.
+func IsFunctionResponseContent(c *genai.Content) bool {
+	return len(ContentFunctionResponses(c)) > 0
+}
+
+// PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)
+// and drops unsigned display-only thought summaries while preserving every ThoughtSignature.
+func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
+	var out []*genai.Content
+	for _, c := range in {
+		if c == nil || len(c.Parts) == 0 {
+			continue
+		}
+		var kept []*genai.Part
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			// Drop display-only thought text unless it carries a ThoughtSignature.
+			if p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		role := c.Role
+		if role == "" {
+			role = genai.RoleUser
+		}
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Parts = append(out[n-1].Parts, kept...)
+			continue
+		}
+		partsCopy := make([]*genai.Part, len(kept))
+		copy(partsCopy, kept)
+		out = append(out, &genai.Content{Role: role, Parts: partsCopy})
+	}
+	return out
+}
+
+// IsContextOverflow reports whether err indicates the prompt exceeded Gemini's context window.
+func IsContextOverflow(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "exceeds the maximum number of tokens") ||
+		strings.Contains(lower, "token count exceeds") ||
+		strings.Contains(lower, "maximum context length") ||
+		strings.Contains(lower, "request payload size exceeds")
+}
+
+================================================
+FILE: internal/llm/gemini_test.go
+================================================
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"iter"
+	"strings"
+	"testing"
+
+	"google.golang.org/genai"
+)
+
+func TestCollectAndThoughtSignaturePreservation(t *testing.T) {
+	sig := []byte("encrypted-thought-signature")
+	mockStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			chunks := []*genai.GenerateContentResponse{
+				{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Thought: true, Text: "Step 1. "}},
+						},
+					}},
+				},
+				{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "Hello "}},
+						},
+					}},
+				},
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{Text: "world!"},
+								{
+									FunctionCall:     &genai.FunctionCall{ID: "fc_1", Name: "read", Args: map[string]any{"path": "main.go"}},
+									ThoughtSignature: sig,
+								},
+							},
+						},
+					}},
+					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+						PromptTokenCount:     100,
+						CandidatesTokenCount: 25,
+						ThoughtsTokenCount:   10,
+						TotalTokenCount:      135,
+					},
+				},
+			}
+			for _, c := range chunks {
+				if !yield(c, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	var gotText, gotThought strings.Builder
+	res, err := Collect(context.Background(), mockStream, "gemini-3-pro-preview", nil, nil, StreamCallbacks{
+		OnText:    func(d string) { gotText.WriteString(d) },
+		OnThought: func(d string) { gotThought.WriteString(d) },
+	})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+
+	if gotText.String() != "Hello world!" || ContentText(res.Content) != "Hello world!" {
+		t.Fatalf("unexpected text: streamed=%q content=%q", gotText.String(), ContentText(res.Content))
+	}
+	if gotThought.String() != "Step 1. " || ContentThoughts(res.Content) != "Step 1. " {
+		t.Fatalf("unexpected thought: streamed=%q content=%q", gotThought.String(), ContentThoughts(res.Content))
+	}
+	if res.Usage == nil || res.Usage.TotalTokens != 135 || res.Usage.ThoughtTokens != 10 {
+		t.Fatalf("unexpected usage: %+v", res.Usage)
+	}
+
+	// Verify JSON round-trip and PrepareContentsForAPI preserve ThoughtSignature while stripping unsigned thought text.
+	raw, err := json.Marshal(res.Content)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded genai.Content
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+
+	prepared := PrepareContentsForAPI([]*genai.Content{
+		UserContent("hi"),
+		UserContent("check main.go"), // adjacent user turns should merge
+		&decoded,
+	})
+	if len(prepared) != 2 {
+		t.Fatalf("expected 2 merged contents, got %d", len(prepared))
+	}
+	modelParts := prepared[1].Parts
+	foundSig := false
+	for _, p := range modelParts {
+		if p.Thought && len(p.ThoughtSignature) == 0 {
+			t.Fatalf("expected unsigned thought part to be stripped")
+		}
+		if p.FunctionCall != nil && string(p.ThoughtSignature) == string(sig) && p.FunctionCall.ID == "fc_1" {
+			foundSig = true
+		}
+	}
+	if !foundSig {
+		t.Fatalf("ThoughtSignature was not preserved on FunctionCall part: %+v", modelParts)
+	}
+}
+
+func TestBuildThinkingConfig(t *testing.T) {
+	tc25 := BuildThinkingConfig("gemini-2.5-pro", ThinkingMedium)
+	if tc25 == nil || tc25.ThinkingBudget == nil || *tc25.ThinkingBudget != 8192 || !tc25.IncludeThoughts {
+		t.Fatalf("unexpected 2.5-pro thinking config: %+v", tc25)
+	}
+	tc3 := BuildThinkingConfig("gemini-3-pro-preview", ThinkingHigh)
+	if tc3 == nil || tc3.ThinkingLevel != genai.ThinkingLevelHigh || !tc3.IncludeThoughts {
+		t.Fatalf("unexpected 3-pro thinking config: %+v", tc3)
+	}
+}
+
+================================================
+FILE: internal/llm/models.go
+================================================
+package llm
+
+import (
+	"strings"
+
+	"google.golang.org/genai"
+)
+
+// ThinkingLevel controls Gemini's internal reasoning effort.
+type ThinkingLevel string
+
+const (
+	ThinkingOff     ThinkingLevel = "off"
+	ThinkingMinimal ThinkingLevel = "minimal"
+	ThinkingLow     ThinkingLevel = "low"
+	ThinkingMedium  ThinkingLevel = "medium"
+	ThinkingHigh    ThinkingLevel = "high"
+)
+
+// ValidThinkingLevels lists all supported thinking levels in order.
+var ValidThinkingLevels = []ThinkingLevel{
+	ThinkingOff,
+	ThinkingMinimal,
+	ThinkingLow,
+	ThinkingMedium,
+	ThinkingHigh,
+}
+
+// ParseThinkingLevel parses a case-insensitive thinking level string.
+func ParseThinkingLevel(s string) (ThinkingLevel, bool) {
+	lvl := ThinkingLevel(strings.ToLower(strings.TrimSpace(s)))
+	for _, valid := range ValidThinkingLevels {
+		if lvl == valid {
+			return lvl, true
+		}
+	}
+	return "", false
+}
+
+// ThinkingStyle indicates whether a model uses thinkingBudget (2.5) or thinkingLevel (3.x).
+type ThinkingStyle int
+
+const (
+	ThinkingStyleNone ThinkingStyle = iota
+	ThinkingStyleBudget
+	ThinkingStyleLevel
+)
+
+// ModelInfo describes a Gemini model's context window and thinking style.
+type ModelInfo struct {
+	ID            string
+	Description   string
+	ContextWindow int
+	ThinkingStyle ThinkingStyle
+	AllowDisable  bool
+}
+
+const DefaultModel = "gemini-2.5-pro"
+
+// DefaultGeminiModels lists the curated Gemini models shown in /model.
+var DefaultGeminiModels = []ModelInfo{
+	{ID: "gemini-2.5-pro", Description: "Gemini 2.5 Pro — strong reasoning & coding", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: false},
+	{ID: "gemini-2.5-flash", Description: "Gemini 2.5 Flash — fast & balanced", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
+	{ID: "gemini-2.5-flash-lite", Description: "Gemini 2.5 Flash-Lite — ultra fast & low cost", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
+	{ID: "gemini-3-pro-preview", Description: "Gemini 3 Pro Preview — next-gen reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
+	{ID: "gemini-3-flash-preview", Description: "Gemini 3 Flash Preview — next-gen fast reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
+	{ID: "gemini-3.1-pro-preview", Description: "Gemini 3.1 Pro Preview — latest flagship reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
+	{ID: "gemini-3.1-flash-lite-preview", Description: "Gemini 3.1 Flash-Lite Preview — latest fast lightweight", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
+}
+
+// LookupModel returns metadata for modelID, inferring defaults for custom/newer Gemini IDs.
+func LookupModel(modelID string) ModelInfo {
+	id := strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	for _, m := range DefaultGeminiModels {
+		if strings.EqualFold(m.ID, id) {
+			return m
+		}
+	}
+	lower := strings.ToLower(id)
+	info := ModelInfo{
+		ID:            id,
+		Description:   "Custom Gemini model",
+		ContextWindow: 1_048_576,
+		ThinkingStyle: ThinkingStyleBudget,
+		AllowDisable:  !strings.Contains(lower, "pro"),
+	}
+	switch {
+	case strings.Contains(lower, "gemini-3") || strings.Contains(lower, "gemini-4"):
+		info.ThinkingStyle = ThinkingStyleLevel
+	case strings.Contains(lower, "gemini-2.0") || strings.Contains(lower, "gemini-1.5"):
+		info.ThinkingStyle = ThinkingStyleNone
+	}
+	return info
+}
+
+// BuildThinkingConfig constructs a native genai.ThinkingConfig for modelID and level.
+func BuildThinkingConfig(modelID string, level ThinkingLevel) *genai.ThinkingConfig {
+	model := LookupModel(modelID)
+	if level == "" || model.ThinkingStyle == ThinkingStyleNone {
+		return nil
+	}
+
+	switch model.ThinkingStyle {
+	case ThinkingStyleBudget:
+		var budget int32
+		switch level {
+		case ThinkingOff:
+			if !model.AllowDisable {
+				return &genai.ThinkingConfig{IncludeThoughts: false}
+			}
+			budget = 0
+			return &genai.ThinkingConfig{IncludeThoughts: false, ThinkingBudget: &budget}
+		case ThinkingMinimal:
+			budget = 1024
+		case ThinkingLow:
+			budget = 2048
+		case ThinkingMedium:
+			budget = 8192
+		case ThinkingHigh:
+			budget = 24576
+		default:
+			return nil
+		}
+		return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &budget}
+
+	case ThinkingStyleLevel:
+		switch level {
+		case ThinkingOff:
+			if model.AllowDisable {
+				return &genai.ThinkingConfig{IncludeThoughts: false, ThinkingLevel: genai.ThinkingLevelMinimal}
+			}
+			return &genai.ThinkingConfig{IncludeThoughts: false}
+		case ThinkingMinimal:
+			if model.AllowDisable {
+				return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevelMinimal}
+			}
+			return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevelLow}
+		case ThinkingLow:
+			return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevelLow}
+		case ThinkingMedium:
+			return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevelMedium}
+		case ThinkingHigh:
+			return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingLevel: genai.ThinkingLevelHigh}
+		}
+	}
+	return nil
+}
+
+================================================
+FILE: internal/session/compaction.go
+================================================
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+)
+
+const (
+	DefaultReserveTokens    = 16_384
+	DefaultKeepRecentTokens = 20_000
+	summaryToolMaxChars     = 2_000
+)
+
+// CompactionConfig controls automatic and manual context compaction.
+type CompactionConfig struct {
+	Enabled          bool
+	ReserveTokens    int
+	KeepRecentTokens int
+}
+
+// DefaultCompactionConfig returns standard compaction thresholds.
+func DefaultCompactionConfig() CompactionConfig {
+	return CompactionConfig{
+		Enabled:          true,
+		ReserveTokens:    DefaultReserveTokens,
+		KeepRecentTokens: DefaultKeepRecentTokens,
+	}
+}
+
+// FormatCompactionContextMessage wraps a CompactionRecord into the user prompt injected into Gemini context.
+func FormatCompactionContextMessage(c CompactionRecord) string {
+	var sb strings.Builder
+	sb.WriteString("The conversation history before this point was compacted into the following summary:\n\n<summary>\n")
+	sb.WriteString(strings.TrimSpace(c.Summary))
+	sb.WriteString("\n</summary>")
+	if len(c.ReadFiles) > 0 {
+		sb.WriteString("\n\n<read-files>\n")
+		sb.WriteString(strings.Join(c.ReadFiles, "\n"))
+		sb.WriteString("\n</read-files>")
+	}
+	if len(c.ModifiedFiles) > 0 {
+		sb.WriteString("\n\n<modified-files>\n")
+		sb.WriteString(strings.Join(c.ModifiedFiles, "\n"))
+		sb.WriteString("\n</modified-files>")
+	}
+	return sb.String()
+}
+
+// EstimateContentTokens conservatively estimates tokens for a native *genai.Content (chars / 4).
+func EstimateContentTokens(c *genai.Content) int {
+	if c == nil {
+		return 0
+	}
+	chars := 0
+	for _, p := range c.Parts {
+		if p == nil {
+			continue
+		}
+		if !p.Thought && p.Text != "" {
+			chars += len(p.Text)
+		}
+		if p.FunctionCall != nil {
+			chars += len(p.FunctionCall.Name)
+			if b, err := json.Marshal(p.FunctionCall.Args); err == nil {
+				chars += len(b)
+			}
+		}
+		if p.FunctionResponse != nil {
+			chars += len(p.FunctionResponse.Name)
+			if b, err := json.Marshal(p.FunctionResponse.Response); err == nil {
+				chars += len(b)
+			}
+		}
+	}
+	if chars == 0 {
+		return 0
+	}
+	return (chars + 3) / 4
+}
+
+// EstimateContextTokens estimates the current prompt size using the latest valid model usage
+// (recorded after any compaction) plus estimated tokens of any subsequent entries.
+func EstimateContextTokens(entries []Entry) int {
+	view := BuildContextFromEntries(entries)
+	if len(view.Contents) == 0 {
+		return 0
+	}
+
+	// Look for the latest valid model usage recorded after the most recent compaction.
+	startIdx := 0
+	if view.LastCompactionIndex >= 0 {
+		startIdx = view.LastCompactionIndex + 1
+	}
+
+	lastUsageEntry := -1
+	var usageTokens int
+	for i := len(entries) - 1; i >= startIdx; i-- {
+		e := entries[i]
+		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
+			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
+			if ct := e.Usage.ContextTokens(); ct > 0 {
+				lastUsageEntry = i
+				usageTokens = ct
+				break
+			}
+		}
+	}
+
+	if lastUsageEntry == -1 {
+		total := 0
+		for _, c := range view.Contents {
+			total += EstimateContentTokens(c)
+		}
+		return total
+	}
+
+	trailing := 0
+	for i := lastUsageEntry + 1; i < len(entries); i++ {
+		trailing += estimateEntryTokens(entries[i])
+	}
+	return usageTokens + trailing
+}
+
+// ShouldCompact checks whether the current context size crossed the compaction threshold.
+func ShouldCompact(contextTokens, contextWindow int, cfg CompactionConfig) bool {
+	if !cfg.Enabled || contextWindow <= 0 {
+		return false
+	}
+	reserve := cfg.ReserveTokens
+	if reserve <= 0 {
+		reserve = DefaultReserveTokens
+	}
+	return contextTokens > contextWindow-reserve
+}
+
+// CompactionPlan holds the split selected before calling Gemini to summarize.
+type CompactionPlan struct {
+	ToSummarize    []Entry
+	FirstKeptID    string
+	Previous       *CompactionRecord
+	TokensBefore   int
+	ReadFiles      []string
+	ModifiedFiles  []string
+	NothingCompact bool
+}
+
+// PrepareCompaction chooses a clean turn-aligned cut point keeping recent tokens verbatim.
+func PrepareCompaction(entries []Entry, cfg CompactionConfig) CompactionPlan {
+	keepTokens := cfg.KeepRecentTokens
+	if keepTokens <= 0 {
+		keepTokens = DefaultKeepRecentTokens
+	}
+
+	tokensBefore := EstimateContextTokens(entries)
+
+	lastCompIdx := -1
+	var prevComp *CompactionRecord
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
+			lastCompIdx = i
+			cp := *entries[i].Compaction
+			prevComp = &cp
+			break
+		}
+	}
+
+	var active []Entry
+	if lastCompIdx >= 0 && prevComp.FirstKeptID != "" {
+		found := false
+		for i := 0; i < lastCompIdx; i++ {
+			if entries[i].ID == prevComp.FirstKeptID {
+				found = true
+			}
+			if found && isConversationEntry(entries[i]) {
+				active = append(active, entries[i])
+			}
+		}
+	}
+	for i := lastCompIdx + 1; i < len(entries); i++ {
+		if isConversationEntry(entries[i]) {
+			active = append(active, entries[i])
+		}
+	}
+
+	if len(active) < 2 {
+		return CompactionPlan{TokensBefore: tokensBefore, NothingCompact: true}
+	}
+
+	cutIdx := len(active)
+	accum := 0
+	for i := len(active) - 1; i >= 0; i-- {
+		accum += estimateEntryTokens(active[i])
+		if accum >= keepTokens && isValidCutBoundary(active[i]) {
+			cutIdx = i
+			break
+		}
+	}
+
+	// For manual /compact on shorter sessions, summarize up to the latest valid user turn.
+	if cutIdx == len(active) {
+		for i := len(active) - 1; i >= 1; i-- {
+			if isValidCutBoundary(active[i]) {
+				cutIdx = i
+				break
+			}
+		}
+	}
+
+	if cutIdx <= 0 || cutIdx >= len(active) {
+		if len(active) >= 2 && isValidCutBoundary(active[len(active)-1]) {
+			cutIdx = len(active) - 1
+		} else {
+			return CompactionPlan{TokensBefore: tokensBefore, NothingCompact: true}
+		}
+	}
+
+	toSummarize := active[:cutIdx]
+	firstKeptID := active[cutIdx].ID
+	readFiles, modifiedFiles := collectFileOps(toSummarize, prevComp)
+
+	return CompactionPlan{
+		ToSummarize:   toSummarize,
+		FirstKeptID:   firstKeptID,
+		Previous:      prevComp,
+		TokensBefore:  tokensBefore,
+		ReadFiles:     readFiles,
+		ModifiedFiles: modifiedFiles,
+	}
+}
+
+func isConversationEntry(e Entry) bool {
+	if e.Type == EntryContent && e.Content != nil {
+		return true
+	}
+	if e.Type == EntryBash && e.Bash != nil && !e.Bash.ExcludeFromContext {
+		return true
+	}
+	return false
+}
+
+// isValidCutBoundary ensures we never start kept history on a FunctionResponse turn
+// (which would orphan it from its preceding model FunctionCall).
+func isValidCutBoundary(e Entry) bool {
+	if e.Type == EntryBash {
+		return true
+	}
+	if e.Type == EntryContent && e.Content != nil {
+		return e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content)
+	}
+	return false
+}
+
+func estimateEntryTokens(e Entry) int {
+	switch e.Type {
+	case EntryContent:
+		return EstimateContentTokens(e.Content)
+	case EntryBash:
+		if e.Bash != nil && !e.Bash.ExcludeFromContext {
+			return (len(e.Bash.Command) + len(e.Bash.Output) + 3) / 4
+		}
+	}
+	return 0
+}
+
+func collectFileOps(entries []Entry, prev *CompactionRecord) (readFiles []string, modifiedFiles []string) {
+	readSet := make(map[string]struct{})
+	modSet := make(map[string]struct{})
+
+	if prev != nil {
+		for _, f := range prev.ReadFiles {
+			readSet[f] = struct{}{}
+		}
+		for _, f := range prev.ModifiedFiles {
+			modSet[f] = struct{}{}
+		}
+	}
+
+	for _, e := range entries {
+		if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel {
+			continue
+		}
+		for _, call := range llm.ContentFunctionCalls(e.Content) {
+			path, _ := call.Args["path"].(string)
+			if path == "" {
+				continue
+			}
+			switch call.Name {
+			case "read":
+				readSet[path] = struct{}{}
+			case "write", "edit":
+				modSet[path] = struct{}{}
+			}
+		}
+	}
+
+	for f := range modSet {
+		modifiedFiles = append(modifiedFiles, f)
+	}
+	for f := range readSet {
+		if _, modified := modSet[f]; !modified {
+			readFiles = append(readFiles, f)
+		}
+	}
+	sort.Strings(readFiles)
+	sort.Strings(modifiedFiles)
+	return readFiles, modifiedFiles
+}
+
+// Compact summarizes older entries via Gemini and returns a CompactionRecord ready to persist.
+func Compact(
+	ctx context.Context,
+	stream llm.StreamFunc,
+	model string,
+	entries []Entry,
+	cfg CompactionConfig,
+	customInstructions string,
+) (CompactionRecord, error) {
+	plan := PrepareCompaction(entries, cfg)
+	if plan.NothingCompact {
+		return CompactionRecord{}, errors.New("nothing to compact yet (conversation is too short)")
+	}
+
+	transcript := serializeEntriesForSummary(plan.ToSummarize)
+	prompt := buildSummarizationPrompt(transcript, plan.Previous, customInstructions)
+
+	genCfg := &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(summarizationSystemPrompt, genai.RoleUser),
+		ThinkingConfig:    llm.BuildThinkingConfig(model, llm.ThinkingLow),
+	}
+
+	res, err := llm.Collect(ctx, stream, model, []*genai.Content{llm.UserContent(prompt)}, genCfg, llm.StreamCallbacks{})
+	if err != nil {
+		return CompactionRecord{}, fmt.Errorf("compaction summarization failed: %w", err)
+	}
+	if res.StopReason == "length" {
+		return CompactionRecord{}, errors.New("compaction summary hit token limit and was incomplete")
+	}
+	summary := strings.TrimSpace(llm.ContentText(res.Content))
+	if summary == "" {
+		return CompactionRecord{}, errors.New("compaction returned an empty summary")
+	}
+
+	return CompactionRecord{
+		Summary:       summary,
+		FirstKeptID:   plan.FirstKeptID,
+		TokensBefore:  plan.TokensBefore,
+		ReadFiles:     plan.ReadFiles,
+		ModifiedFiles: plan.ModifiedFiles,
+	}, nil
+}
+
+func serializeEntriesForSummary(entries []Entry) string {
+	var parts []string
+	for _, e := range entries {
+		switch e.Type {
+		case EntryBash:
+			if e.Bash != nil && !e.Bash.ExcludeFromContext {
+				parts = append(parts, "[User shell]: "+truncateSummaryText(e.Bash.ToLLMText(), summaryToolMaxChars))
+			}
+		case EntryContent:
+			if e.Content == nil {
+				continue
+			}
+			switch e.Content.Role {
+			case genai.RoleUser:
+				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+					for _, fr := range responses {
+						val := ""
+						if s, ok := fr.Response["output"].(string); ok {
+							val = s
+						} else if s, ok := fr.Response["error"].(string); ok {
+							val = "ERROR: " + s
+						} else if b, err := json.Marshal(fr.Response); err == nil {
+							val = string(b)
+						}
+						parts = append(parts, fmt.Sprintf("[Tool result %s]: %s", fr.Name, truncateSummaryText(val, summaryToolMaxChars)))
+					}
+				}
+				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
+					parts = append(parts, "[User]: "+txt)
+				}
+			case genai.RoleModel:
+				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
+					parts = append(parts, "[Assistant]: "+txt)
+				}
+				if calls := llm.ContentFunctionCalls(e.Content); len(calls) > 0 {
+					var desc []string
+					for _, c := range calls {
+						b, _ := json.Marshal(c.Args)
+						desc = append(desc, fmt.Sprintf("%s(%s)", c.Name, truncateSummaryText(string(b), 300)))
+					}
+					parts = append(parts, "[Assistant tool calls]: "+strings.Join(desc, "; "))
+				}
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func truncateSummaryText(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	return fmt.Sprintf("%s\n[... %d more bytes truncated]", s[:maxChars], len(s)-maxChars)
+}
+
+func buildSummarizationPrompt(transcript string, prev *CompactionRecord, custom string) string {
+	var sb strings.Builder
+	sb.WriteString("<conversation>\n")
+	sb.WriteString(transcript)
+	sb.WriteString("\n</conversation>\n\n")
+
+	if prev != nil && strings.TrimSpace(prev.Summary) != "" {
+		sb.WriteString("<previous-summary>\n")
+		sb.WriteString(strings.TrimSpace(prev.Summary))
+		sb.WriteString("\n</previous-summary>\n\n")
+		sb.WriteString(updateSummarizationPrompt)
+	} else {
+		sb.WriteString(initialSummarizationPrompt)
+	}
+
+	if strings.TrimSpace(custom) != "" {
+		sb.WriteString("\n\nAdditional focus instructions from the user:\n")
+		sb.WriteString(strings.TrimSpace(custom))
+	}
+	return sb.String()
+}
+
+const summarizationSystemPrompt = `You are a context summarization assistant. Your task is to read a conversation between a user and a coding assistant and produce a concise, structured checkpoint summary so the assistant can seamlessly continue work.
+
+Do NOT continue the conversation. Do NOT answer pending questions. ONLY output the structured summary.`
+
+const initialSummarizationPrompt = `Summarize the conversation above into a structured context checkpoint using this exact format:
+
+## Goal
+[What the user is trying to accomplish.]
+
+## Constraints & Preferences
+- [Constraints, preferences, or requirements mentioned by the user, or "(none)"]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, or "(none)"]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Exact file paths, symbols, commands, or error messages needed to continue]
+
+Keep each section concise while preserving exact file paths, symbol names, and error messages.`
+
+const updateSummarizationPrompt = `Update <previous-summary> with the new conversation messages above.
+Rules:
+- Preserve still-relevant details from the previous summary.
+- Add new progress, decisions, and context from the new messages.
+- Move completed items from "In Progress" to "Done" and update "Next Steps".
+- Preserve exact file paths, symbol names, and error messages.
+
+Use the exact same structured sections (## Goal, ## Constraints & Preferences, ## Progress [Done/In Progress/Blocked], ## Key Decisions, ## Next Steps, ## Critical Context).`
+
+================================================
+FILE: internal/session/session_test.go
+================================================
+package session
+
+import (
+	"context"
+	"iter"
+	"strings"
+	"testing"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+)
+
+func fakeStream(reply string) llm.StreamFunc {
+	return func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText(reply, genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+}
+
+func TestStoreRoundTripAndResume(t *testing.T) {
+	dir := t.TempDir()
+	cwd := "/tmp/project"
+
+	store, err := New(cwd, dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := store.AppendConfig("gemini-2.5-pro", llm.ThinkingHigh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendContent(llm.UserContent("hello"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendBash(BashRecord{Command: "pwd", Output: "/tmp/project"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendBash(BashRecord{Command: "secret", Output: "ignored", ExcludeFromContext: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := ContinueLatest(cwd, dir)
+	if err != nil {
+		t.Fatalf("ContinueLatest: %v", err)
+	}
+	if resumed.ID() != store.ID() {
+		t.Fatalf("expected resumed ID %s, got %s", store.ID(), resumed.ID())
+	}
+
+	view := resumed.BuildContext()
+	if view.Model != "gemini-2.5-pro" || view.ThinkingLevel != llm.ThinkingHigh {
+		t.Fatalf("unexpected restored config: model=%s thinking=%s", view.Model, view.ThinkingLevel)
+	}
+	if len(view.Contents) != 2 {
+		t.Fatalf("expected 2 LLM contents, got %d", len(view.Contents))
+	}
+	if !strings.Contains(llm.ContentText(view.Contents[1]), "Ran `pwd`") {
+		t.Fatalf("expected bash context text, got %q", llm.ContentText(view.Contents[1]))
+	}
+}
+
+func TestCompactionProjectionAndFileTracking(t *testing.T) {
+	store := NewMemory("/tmp/project")
+
+	_, _ = store.AppendContent(llm.UserContent("Read main.go and edit config.go"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "1", Name: "read", Args: map[string]any{"path": "main.go"}}},
+			{FunctionCall: &genai.FunctionCall{ID: "2", Name: "edit", Args: map[string]any{"path": "config.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{ID: "1", Name: "read", Response: map[string]any{"output": "package main"}}},
+			{FunctionResponse: &genai.FunctionResponse{ID: "2", Name: "edit", Response: map[string]any{"output": "edited"}}},
+		},
+	}, "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("Done with first task.", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContent(llm.UserContent("Now work on step 2"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("Working on step 2.", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	rec, err := Compact(
+		context.Background(),
+		fakeStream("## Goal\nRefactor project."),
+		"gemini-2.5-flash",
+		store.Entries(),
+		CompactionConfig{Enabled: true, ReserveTokens: 1000, KeepRecentTokens: 10},
+		"",
+	)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if len(rec.ReadFiles) != 1 || rec.ReadFiles[0] != "main.go" {
+		t.Fatalf("expected readFiles [main.go], got %v", rec.ReadFiles)
+	}
+	if len(rec.ModifiedFiles) != 1 || rec.ModifiedFiles[0] != "config.go" {
+		t.Fatalf("expected modifiedFiles [config.go], got %v", rec.ModifiedFiles)
+	}
+
+	if _, err := store.AppendCompaction(rec); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.AppendContent(llm.UserContent("Step 3"), "", "", nil)
+
+	view := store.BuildContext()
+	if !view.HasCompaction {
+		t.Fatalf("expected HasCompaction=true")
+	}
+	first := llm.ContentText(view.Contents[0])
+	if !strings.Contains(first, "<summary>") || !strings.Contains(first, "<modified-files>\nconfig.go") {
+		t.Fatalf("unexpected compaction summary message: %q", first)
+	}
+	if got := llm.ContentText(view.Contents[len(view.Contents)-1]); got != "Step 3" {
+		t.Fatalf("expected final message Step 3, got %q", got)
+	}
+}
+
+================================================
+FILE: internal/session/store.go
+================================================
+package session
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+)
+
+const (
+	SessionVersion    = 2
+	maxJSONLLineBytes = 32 * 1024 * 1024 // 32MB max per session line
+)
+
+// EntryType distinguishes records stored in a session JSONL file.
+type EntryType string
+
+const (
+	EntryHeader     EntryType = "session"
+	EntryContent    EntryType = "content"
+	EntryBash       EntryType = "bash"
+	EntryCompaction EntryType = "compaction"
+	EntryConfig     EntryType = "config"
+)
+
+// BashRecord captures an interactive !cmd or !!cmd shell execution.
+type BashRecord struct {
+	Command            string `json:"command"`
+	Output             string `json:"output"`
+	ExitCode           int    `json:"exit_code"`
+	Cancelled          bool   `json:"cancelled,omitempty"`
+	Truncated          bool   `json:"truncated,omitempty"`
+	FullOutputPath     string `json:"full_output_path,omitempty"`
+	ExcludeFromContext bool   `json:"exclude_from_context,omitempty"`
+}
+
+// ToLLMText formats a BashRecord as a user turn for Gemini context.
+func (b BashRecord) ToLLMText() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Ran `%s`\n", b.Command)
+	if b.Output != "" {
+		fmt.Fprintf(&sb, "```\n%s\n```", b.Output)
+	} else {
+		sb.WriteString("(no output)")
+	}
+	if b.Cancelled {
+		sb.WriteString("\n\n(command cancelled)")
+	} else if b.ExitCode != 0 {
+		fmt.Fprintf(&sb, "\n\nCommand exited with code %d", b.ExitCode)
+	}
+	if b.Truncated {
+		if b.FullOutputPath != "" {
+			fmt.Fprintf(&sb, "\n\n[Output truncated. Full output: %s]", b.FullOutputPath)
+		} else {
+			sb.WriteString("\n\n[Output truncated]")
+		}
+	}
+	return sb.String()
+}
+
+// CompactionRecord stores a compacted summary checkpoint and the boundary entry kept verbatim.
+type CompactionRecord struct {
+	Summary       string   `json:"summary"`
+	FirstKeptID   string   `json:"first_kept_id,omitempty"`
+	TokensBefore  int      `json:"tokens_before"`
+	ReadFiles     []string `json:"read_files,omitempty"`
+	ModifiedFiles []string `json:"modified_files,omitempty"`
+}
+
+// ConfigRecord records a model or thinking-level change within a session.
+type ConfigRecord struct {
+	Model         string            `json:"model,omitempty"`
+	ThinkingLevel llm.ThinkingLevel `json:"thinking_level,omitempty"`
+}
+
+// Entry is one line in a session JSONL file, storing native *genai.Content directly.
+type Entry struct {
+	Type       EntryType         `json:"type"`
+	Version    int               `json:"version,omitempty"`
+	ID         string            `json:"id"`
+	CWD        string            `json:"cwd,omitempty"`
+	Timestamp  time.Time         `json:"timestamp"`
+	Content    *genai.Content    `json:"content,omitempty"`
+	Model      string            `json:"model,omitempty"`
+	StopReason string            `json:"stop_reason,omitempty"`
+	Usage      *llm.Usage        `json:"usage,omitempty"`
+	Bash       *BashRecord       `json:"bash,omitempty"`
+	Compaction *CompactionRecord `json:"compaction,omitempty"`
+	Config     *ConfigRecord     `json:"config,omitempty"`
+}
+
+// SessionSummary provides metadata for listing and resuming saved sessions.
+type SessionSummary struct {
+	ID           string
+	Path         string
+	CWD          string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	Model        string
+	MessageCount int
+	Preview      string
+}
+
+// ContextView is the reconstructed native Gemini conversation state built from session entries.
+type ContextView struct {
+	Contents            []*genai.Content
+	Model               string
+	ThinkingLevel       llm.ThinkingLevel
+	TotalUsage          llm.Usage
+	HasCompaction       bool
+	LastCompactionIndex int // -1 if none
+}
+
+// Store manages one append-only JSONL session (or an in-memory ephemeral session).
+type Store struct {
+	mu          sync.RWMutex
+	id          string
+	cwd         string
+	filePath    string // empty when in-memory (--no-session)
+	headerSaved bool
+	createdAt   time.Time
+	entries     []Entry
+}
+
+// DefaultSessionsRoot returns ~/.pi-go/sessions.
+func DefaultSessionsRoot() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".pi-go", "sessions"), nil
+}
+
+// EncodeCWD turns a working directory path into a filesystem-safe directory name.
+func EncodeCWD(cwd string) string {
+	clean := filepath.Clean(cwd)
+	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-", " ", "_")
+	encoded := strings.Trim(replacer.Replace(clean), "-")
+	if encoded == "" {
+		encoded = "root"
+	}
+	return "--" + encoded + "--"
+}
+
+// ResolveSessionDir resolves the directory storing sessions for cwd.
+func ResolveSessionDir(cwd, customDir string) (string, error) {
+	if strings.TrimSpace(customDir) != "" {
+		return filepath.Clean(customDir), nil
+	}
+	root, err := DefaultSessionsRoot()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, EncodeCWD(cwd)), nil
+}
+
+// New creates a fresh persistent session store (file is created lazily on first entry).
+func New(cwd, sessionDir string) (*Store, error) {
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	id := newID()
+	now := time.Now().UTC()
+	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
+	return &Store{
+		id:        id,
+		cwd:       cwd,
+		filePath:  filepath.Join(dir, filename),
+		createdAt: now,
+	}, nil
+}
+
+// NewMemory creates an ephemeral session store that never writes to disk.
+func NewMemory(cwd string) *Store {
+	return &Store{
+		id:        newID(),
+		cwd:       cwd,
+		createdAt: time.Now().UTC(),
+	}
+}
+
+// Open loads an existing JSONL session file.
+func Open(path string) (*Store, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	s := &Store{
+		filePath:    path,
+		headerSaved: true,
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var e Entry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue // tolerate truncated trailing line after an abrupt crash
+		}
+		if e.Type == EntryHeader {
+			s.id = e.ID
+			s.cwd = e.CWD
+			s.createdAt = e.Timestamp
+			continue
+		}
+		s.entries = append(s.entries, e)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read session %s: %w", path, err)
+	}
+	if s.id == "" {
+		s.id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	return s, nil
+}
+
+// ContinueLatest opens the most recently updated session for cwd, or creates a new one if none exists.
+func ContinueLatest(cwd, sessionDir string) (*Store, error) {
+	list, err := ListSessions(cwd, sessionDir)
+	if err != nil || len(list) == 0 {
+		return New(cwd, sessionDir)
+	}
+	return Open(list[0].Path)
+}
+
+// FindSession locates a session file by path, exact ID, or unique ID prefix.
+func FindSession(cwd, sessionDir, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("empty session reference")
+	}
+	if info, err := os.Stat(ref); err == nil && !info.IsDir() {
+		return ref, nil
+	}
+
+	list, err := ListSessions(cwd, sessionDir)
+	if err != nil {
+		return "", err
+	}
+	var matches []SessionSummary
+	for _, s := range list {
+		if s.ID == ref {
+			return s.Path, nil
+		}
+		if strings.HasPrefix(s.ID, ref) {
+			matches = append(matches, s)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0].Path, nil
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("ambiguous session prefix %q (%d matches)", ref, len(matches))
+	}
+	return "", fmt.Errorf("session %q not found", ref)
+}
+
+// ListSessions lists saved sessions for cwd sorted newest-first.
+func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var out []SessionSummary
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
+			continue
+		}
+		fullPath := filepath.Join(dir, de.Name())
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, summarizeSessionFile(fullPath, info.ModTime()))
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+func summarizeSessionFile(path string, modTime time.Time) SessionSummary {
+	sum := SessionSummary{
+		ID:        strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+		Path:      path,
+		UpdatedAt: modTime,
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return sum
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+	for scanner.Scan() {
+		var e Entry
+		if json.Unmarshal(scanner.Bytes(), &e) != nil {
+			continue
+		}
+		switch e.Type {
+		case EntryHeader:
+			if e.ID != "" {
+				sum.ID = e.ID
+			}
+			sum.CWD = e.CWD
+			sum.CreatedAt = e.Timestamp
+		case EntryConfig:
+			if e.Config != nil && e.Config.Model != "" {
+				sum.Model = e.Config.Model
+			}
+		case EntryContent:
+			if e.Content != nil {
+				sum.MessageCount++
+				if e.Model != "" {
+					sum.Model = e.Model
+				}
+				if sum.Preview == "" && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
+					txt := strings.Join(strings.Fields(llm.ContentText(e.Content)), " ")
+					if len(txt) > 80 {
+						txt = txt[:77] + "..."
+					}
+					sum.Preview = txt
+				}
+			}
+		}
+	}
+	return sum
+}
+
+func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
+func (s *Store) CWD() string      { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
+func (s *Store) FilePath() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+
+func (s *Store) Entries() []Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := make([]Entry, len(s.entries))
+	copy(cp, s.entries)
+	return cp
+}
+
+// AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata.
+func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (Entry, error) {
+	var uCopy *llm.Usage
+	if usage != nil {
+		u := *usage
+		uCopy = &u
+	}
+	return s.appendEntry(Entry{
+		Type:       EntryContent,
+		ID:         newID(),
+		Timestamp:  time.Now().UTC(),
+		Content:    content,
+		Model:      model,
+		StopReason: stopReason,
+		Usage:      uCopy,
+	})
+}
+
+func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
+	r := rec
+	return s.appendEntry(Entry{
+		Type:      EntryBash,
+		ID:        newID(),
+		Timestamp: time.Now().UTC(),
+		Bash:      &r,
+	})
+}
+
+func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
+	r := rec
+	return s.appendEntry(Entry{
+		Type:       EntryCompaction,
+		ID:         newID(),
+		Timestamp:  time.Now().UTC(),
+		Compaction: &r,
+	})
+}
+
+func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, error) {
+	return s.appendEntry(Entry{
+		Type:      EntryConfig,
+		ID:        newID(),
+		Timestamp: time.Now().UTC(),
+		Config: &ConfigRecord{
+			Model:         model,
+			ThinkingLevel: thinking,
+		},
+	})
+}
+
+func (s *Store) appendEntry(e Entry) (Entry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.filePath != "" {
+		if err := s.persistLocked(e); err != nil {
+			return Entry{}, err
+		}
+	}
+	s.entries = append(s.entries, e)
+	return e, nil
+}
+
+func (s *Store) persistLocked(e Entry) error {
+	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if !s.headerSaved {
+		hdr := Entry{
+			Type:      EntryHeader,
+			Version:   SessionVersion,
+			ID:        s.id,
+			CWD:       s.cwd,
+			Timestamp: s.createdAt,
+		}
+		b, err := json.Marshal(hdr)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			return err
+		}
+		s.headerSaved = true
+	}
+
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// BuildContext reconstructs active native []*genai.Content, config, and cumulative usage.
+func (s *Store) BuildContext() ContextView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return BuildContextFromEntries(s.entries)
+}
+
+// BuildContextFromEntries projects session entries into native Gemini []*genai.Content.
+func BuildContextFromEntries(entries []Entry) ContextView {
+	view := ContextView{LastCompactionIndex: -1}
+
+	for i, e := range entries {
+		switch e.Type {
+		case EntryCompaction:
+			if e.Compaction != nil {
+				view.LastCompactionIndex = i
+				view.HasCompaction = true
+			}
+		case EntryConfig:
+			if e.Config != nil {
+				if e.Config.Model != "" {
+					view.Model = e.Config.Model
+				}
+				if e.Config.ThinkingLevel != "" {
+					view.ThinkingLevel = e.Config.ThinkingLevel
+				}
+			}
+		case EntryContent:
+			if e.Model != "" {
+				view.Model = e.Model
+			}
+			if e.Usage != nil {
+				view.TotalUsage.Add(*e.Usage)
+			}
+		}
+	}
+
+	appendEntry := func(e Entry) {
+		switch e.Type {
+		case EntryContent:
+			if e.Content != nil {
+				view.Contents = append(view.Contents, e.Content)
+			}
+		case EntryBash:
+			if e.Bash != nil && !e.Bash.ExcludeFromContext {
+				view.Contents = append(view.Contents, llm.UserContent(e.Bash.ToLLMText()))
+			}
+		}
+	}
+
+	if view.LastCompactionIndex == -1 {
+		for _, e := range entries {
+			appendEntry(e)
+		}
+		return view
+	}
+
+	comp := entries[view.LastCompactionIndex].Compaction
+
+	// 1. Compaction checkpoint summary.
+	view.Contents = append(view.Contents, llm.UserContent(FormatCompactionContextMessage(*comp)))
+
+	// 2. Kept entries from first_kept_id up to compaction boundary.
+	if comp.FirstKeptID != "" {
+		found := false
+		for i := 0; i < view.LastCompactionIndex; i++ {
+			if entries[i].ID == comp.FirstKeptID {
+				found = true
+			}
+			if found {
+				appendEntry(entries[i])
+			}
+		}
+	}
+
+	// 3. Entries appended after the compaction boundary.
+	for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
+		appendEntry(entries[i])
+	}
+
+	return view
+}
+
+func newID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+================================================
+FILE: internal/tool/bash.go
+================================================
+package tool
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	bashCommandEnvVar        = "PI_BASH_COMMAND"
+	windowsEnvCommandRunner  = `: "${PI_BASH_COMMAND?pi: missing PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
+	maxBufferedBashBytes     = 10 * 1024 * 1024 // 10MB safety cap
+	bashStreamUpdateInterval = 100 * time.Millisecond
+)
+
+// BashOutput holds the structured result of a bash command execution.
+type BashOutput struct {
+	Output         string
+	ExitCode       int
+	TimedOut       bool
+	Cancelled      bool
+	Truncated      bool
+	FullOutputPath string
+	Duration       time.Duration
+}
+
+// BashTool executes shell commands via bash.
+type BashTool struct {
+	cwd       string
+	shellPath string
+}
+
+// NewBashTool creates a BashTool anchored at cwd.
+func NewBashTool(cwd string, shellPath string) *BashTool {
+	return &BashTool{cwd: cwd, shellPath: shellPath}
+}
+
+func (t *BashTool) Name() string          { return "bash" }
+func (t *BashTool) PromptSnippet() string { return "Execute bash commands (ls, rg, find, git, tests, etc.)" }
+func (t *BashTool) PromptGuidelines() []string {
+	return []string{"Use bash for listing, searching, git operations, builds, and running tests."}
+}
+
+func (t *BashTool) Description() string {
+	return fmt.Sprintf(
+		"Execute a bash command in the working directory. Returns combined stdout and stderr, truncated to the last %d lines or %s (whichever is hit first). Full output is saved to a temp file when truncated.",
+		DefaultMaxLines,
+		FormatSize(DefaultMaxBytes),
+	)
+}
+
+func (t *BashTool) Parameters() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"command": map[string]any{
+				"type":        "string",
+				"description": "Bash command to execute",
+			},
+			"timeout": map[string]any{
+				"type":        "integer",
+				"description": "Optional timeout in seconds",
+			},
+		},
+		"required": []string{"command"},
+	}
+}
+
+type bashArgs struct {
+	Command string `json:"command"`
+	Timeout *int   `json:"timeout,omitempty"`
+}
+
+func (t *BashTool) Execute(ctx context.Context, rawArgs json.RawMessage, onUpdate func(string)) (Result, error) {
+	var args bashArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return Result{}, fmt.Errorf("invalid bash arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Command) == "" {
+		return Result{}, errors.New("command is required")
+	}
+
+	var timeout time.Duration
+	if args.Timeout != nil {
+		if *args.Timeout <= 0 {
+			return Result{}, errors.New("timeout must be a positive number of seconds")
+		}
+		timeout = time.Duration(*args.Timeout) * time.Second
+	}
+
+	out, err := RunBash(ctx, t.cwd, t.shellPath, args.Command, timeout, onUpdate)
+	if err != nil {
+		return Result{}, err
+	}
+
+	text := out.Output
+	if text == "" {
+		text = "(no output)"
+	}
+
+	if out.Truncated {
+		if out.FullOutputPath != "" {
+			text += fmt.Sprintf("\n\n[Output truncated. Full output saved to: %s]", out.FullOutputPath)
+		} else {
+			text += "\n\n[Output truncated]"
+		}
+	}
+
+	meta := map[string]any{
+		"exit_code": out.ExitCode,
+		"truncated": out.Truncated,
+		"duration":  out.Duration.Round(time.Millisecond).String(),
+	}
+	if out.FullOutputPath != "" {
+		meta["full_output_path"] = out.FullOutputPath
+	}
+
+	if out.Cancelled {
+		return Result{Output: text + "\n\nCommand cancelled.", Meta: meta}, errors.New(text + "\n\nCommand cancelled.")
+	}
+	if out.TimedOut {
+		msg := fmt.Sprintf("%s\n\nCommand timed out after %s.", text, timeout)
+		return Result{Output: msg, Meta: meta}, errors.New(msg)
+	}
+	if out.ExitCode != 0 {
+		msg := fmt.Sprintf("%s\n\nCommand exited with code %d.", text, out.ExitCode)
+		return Result{Output: msg, Meta: meta}, errors.New(msg)
+	}
+	return Result{Output: text, Meta: meta}, nil
+}
+
+// RunBash executes a shell command and streams combined stdout/stderr updates.
+// Shared between the bash tool and interactive !cmd / !!cmd shell escapes.
+func RunBash(
+	ctx context.Context,
+	cwd string,
+	customShell string,
+	command string,
+	timeout time.Duration,
+	onUpdate func(string),
+) (BashOutput, error) {
+	shell, args, transport, err := resolveBashShell(customShell)
+	if err != nil {
+		return BashOutput{}, err
+	}
+
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	cmdArgs := append([]string{}, args...)
+	if transport == "argv" {
+		cmdArgs = append(cmdArgs, command)
+	}
+
+	cmd := exec.Command(shell, cmdArgs...)
+	cmd.Dir = cwd
+	configureShellProcess(cmd)
+
+	env := os.Environ()
+	if transport == "env" {
+		env = append(env, bashCommandEnvVar+"="+command)
+	}
+	cmd.Env = env
+
+	if transport == "stdin" {
+		cmd.Stdin = strings.NewReader(command + "\n")
+	}
+
+	writer := newStreamingBuffer(onUpdate)
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return BashOutput{}, fmt.Errorf("start bash (%s): %w", shell, err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	var waitErr error
+	timedOut := false
+	cancelled := false
+
+	select {
+	case waitErr = <-done:
+	case <-runCtx.Done():
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			timedOut = true
+		} else {
+			cancelled = true
+		}
+		killProcessTree(cmd)
+		select {
+		case waitErr = <-done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	writer.FlushFinal()
+	fullRaw := writer.String()
+	trunc := TruncateTail(fullRaw, DefaultMaxLines, DefaultMaxBytes)
+
+	res := BashOutput{
+		Output:    trunc.Content,
+		TimedOut:  timedOut,
+		Cancelled: cancelled,
+		Truncated: trunc.Truncated,
+		Duration:  time.Since(start),
+	}
+
+	if trunc.Truncated {
+		if spillPath, err := SpillToTempFile("pi-go-bash", fullRaw); err == nil {
+			res.FullOutputPath = spillPath
+		}
+	}
+
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+		} else if !timedOut && !cancelled {
+			res.ExitCode = 1
+		}
+	}
+
+	return res, nil
+}
+
+// resolveBashShell finds a working bash binary across Windows (preferring Git Bash) and Unix.
+func resolveBashShell(custom string) (shell string, args []string, transport string, err error) {
+	if custom == "" {
+		custom = strings.TrimSpace(os.Getenv("PI_SHELL"))
+	}
+	if custom != "" {
+		if _, statErr := os.Stat(custom); statErr != nil {
+			return "", nil, "", fmt.Errorf("custom shell not found: %s", custom)
+		}
+		return shellConfigForPath(custom)
+	}
+
+	if runtime.GOOS == "windows" {
+		// 1. Check standard Git for Windows paths before PATH (avoids System32/WindowsApps WSL shim).
+		candidates := []string{}
+		if pf := os.Getenv("ProgramFiles"); pf != "" {
+			candidates = append(candidates, filepath.Join(pf, "Git", "bin", "bash.exe"))
+		}
+		if pf86 := os.Getenv("ProgramFiles(x86)"); pf86 != "" {
+			candidates = append(candidates, filepath.Join(pf86, "Git", "bin", "bash.exe"))
+		}
+		for _, c := range candidates {
+			if _, statErr := os.Stat(c); statErr == nil {
+				return shellConfigForPath(c)
+			}
+		}
+
+		// 2. Find Git Bash relative to git.exe on PATH.
+		if gitPath, lookErr := exec.LookPath("git.exe"); lookErr == nil {
+			// Typical layout: <GitRoot>\cmd\git.exe -> <GitRoot>\bin\bash.exe
+			gitRoot := filepath.Dir(filepath.Dir(gitPath))
+			gitBash := filepath.Join(gitRoot, "bin", "bash.exe")
+			if _, statErr := os.Stat(gitBash); statErr == nil {
+				return shellConfigForPath(gitBash)
+			}
+		}
+
+		// 3. Fallback to bash.exe on PATH (MSYS2, Cygwin, WSL).
+		if bashPath, lookErr := exec.LookPath("bash.exe"); lookErr == nil {
+			return shellConfigForPath(bashPath)
+		}
+
+		return "", nil, "", errors.New("no bash shell found; install Git for Windows or set PI_SHELL")
+	}
+
+	// Unix: prefer /bin/bash, then bash on PATH, then /bin/sh.
+	if _, statErr := os.Stat("/bin/bash"); statErr == nil {
+		return "/bin/bash", []string{"-c"}, "argv", nil
+	}
+	if bashPath, lookErr := exec.LookPath("bash"); lookErr == nil {
+		return bashPath, []string{"-c"}, "argv", nil
+	}
+	return "/bin/sh", []string{"-c"}, "argv", nil
+}
+
+func shellConfigForPath(path string) (string, []string, string, error) {
+	if runtime.GOOS != "windows" {
+		return path, []string{"-c"}, "argv", nil
+	}
+	lower := strings.ToLower(filepath.Clean(path))
+	// Legacy WSL launcher in System32 reads command from stdin cleanly.
+	if strings.HasSuffix(lower, `\system32\bash.exe`) || strings.HasSuffix(lower, `\sysnative\bash.exe`) {
+		return path, []string{"-s"}, "stdin", nil
+	}
+	// WindowsApps WSL alias does not pass Windows env vars; use argv.
+	if strings.Contains(lower, `\windowsapps\`) {
+		return path, []string{"-c"}, "argv", nil
+	}
+	// Git Bash / MSYS2 / Cygwin: pass command via env var to avoid Cygwin's ~8KB argv/newline bug.
+	base := strings.ToLower(filepath.Base(lower))
+	if base == "bash.exe" || base == "bash" {
+		return path, []string{"-c", windowsEnvCommandRunner}, "env", nil
+	}
+	return path, []string{"-c"}, "argv", nil
+}
+
+// streamingBuffer safely accumulates command output and emits throttled tail updates.
+type streamingBuffer struct {
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	onUpdate   func(string)
+	lastUpdate time.Time
+	dirty      bool
+}
+
+func newStreamingBuffer(onUpdate func(string)) *streamingBuffer {
+	return &streamingBuffer{onUpdate: onUpdate}
+}
+
+func (s *streamingBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.buf.Len() < maxBufferedBashBytes {
+		remain := maxBufferedBashBytes - s.buf.Len()
+		if len(p) > remain {
+			s.buf.Write(p[:remain])
+		} else {
+			s.buf.Write(p)
+		}
+	}
+	s.dirty = true
+
+	if s.onUpdate != nil && time.Since(s.lastUpdate) >= bashStreamUpdateInterval {
+		s.lastUpdate = time.Now()
+		s.dirty = false
+		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		s.onUpdate(snap)
+	}
+	return len(p), nil
+}
+
+func (s *streamingBuffer) FlushFinal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onUpdate != nil && s.dirty {
+		s.dirty = false
+		snap := TruncateTail(s.buf.String(), 40, 8*1024).Content
+		s.onUpdate(snap)
+	}
+}
+
+func (s *streamingBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+================================================
+FILE: internal/tool/bash_unix.go
+================================================
+//go:build !windows
+
+package tool
+
+import (
+	"os/exec"
+	"syscall"
+)
+
+func configureShellProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+================================================
+FILE: internal/tool/bash_windows.go
+================================================
+//go:build windows
+
+package tool
+
+import (
+	"os/exec"
+	"strconv"
+	"syscall"
+)
+
+func configureShellProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	}
+}
+
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+	_ = cmd.Process.Kill()
+}
+
+================================================
+FILE: internal/tool/edit.go
+================================================
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const utf8BOM = "\xef\xbb\xbf"
+
+// EditTool applies one or more exact (with fuzzy fallback) text replacements to a file.
+type EditTool struct {
+	cwd    string
+	locker *fileLocker
+}
+
+// NewEditTool creates an EditTool anchored at cwd.
+func NewEditTool(cwd string, locker *fileLocker) *EditTool {
+	if locker == nil {
+		locker = newFileLocker()
+	}
+	return &EditTool{cwd: cwd, locker: locker}
+}
+
+func (t *EditTool) Name() string { return "edit" }
+func (t *EditTool) PromptSnippet() string {
+	return "Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
+}
+func (t *EditTool) PromptGuidelines() []string {
+	return []string{
+		"Use edit for targeted changes. Batch multiple disjoint changes to one file in a single call.",
+		"Each edits[].oldText must uniquely match the original file. Keep matches concise and non-overlapping.",
+	}
+}
+
+func (t *EditTool) Description() string {
+	return "Edit a file by replacing exact text. Supports one or more targeted, non-overlapping replacements matched against the original file. Each oldText must uniquely match the file."
+}
+
+func (t *EditTool) Parameters() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Path to the file to edit (relative or absolute)",
+			},
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "One or more targeted replacements matched against the original file (non-overlapping).",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"oldText": map[string]any{
+							"type":        "string",
+							"description": "Exact text to find and replace (must uniquely match the file).",
+						},
+						"newText": map[string]any{
+							"type":        "string",
+							"description": "Replacement text.",
+						},
+					},
+					"required": []string{"oldText", "newText"},
+				},
+			},
+		},
+		"required": []string{"path", "edits"},
+	}
+}
+
+type textEdit struct {
+	OldText string `json:"oldText"`
+	NewText string `json:"newText"`
+}
+
+func parseEditArgs(raw json.RawMessage) (string, []textEdit, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", nil, fmt.Errorf("invalid edit arguments: %w", err)
+	}
+
+	var path string
+	if rawPath, ok := obj["path"]; ok {
+		if err := json.Unmarshal(rawPath, &path); err != nil {
+			return "", nil, fmt.Errorf("invalid path: %w", err)
+		}
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", nil, errors.New("path is required")
+	}
+
+	var edits []textEdit
+	if rawEdits, ok := obj["edits"]; ok && len(rawEdits) > 0 && string(rawEdits) != "null" {
+		if err := json.Unmarshal(rawEdits, &edits); err != nil {
+			// Fallback 1: model sent a single edit object instead of array.
+			var single textEdit
+			if err2 := json.Unmarshal(rawEdits, &single); err2 == nil && single.OldText != "" {
+				edits = []textEdit{single}
+			} else {
+				// Fallback 2: model sent edits as a JSON-encoded string.
+				var asStr string
+				if err3 := json.Unmarshal(rawEdits, &asStr); err3 == nil {
+					if err4 := json.Unmarshal([]byte(asStr), &edits); err4 != nil {
+						if err5 := json.Unmarshal([]byte(asStr), &single); err5 == nil {
+							edits = []textEdit{single}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback 3: legacy top-level oldText/newText.
+	if len(edits) == 0 {
+		if rawOld, ok := obj["oldText"]; ok {
+			var oldText, newText string
+			if err := json.Unmarshal(rawOld, &oldText); err == nil {
+				if rawNew, ok2 := obj["newText"]; ok2 {
+					_ = json.Unmarshal(rawNew, &newText)
+				}
+				edits = []textEdit{{OldText: oldText, NewText: newText}}
+			}
+		}
+	}
+
+	if len(edits) == 0 {
+		return "", nil, errors.New("edits must contain at least one {oldText, newText} replacement")
+	}
+	return path, edits, nil
+}
+
+func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
+	path, edits, err := parseEditArgs(rawArgs)
+	if err != nil {
+		return Result{}, err
+	}
+
+	absPath := ResolvePath(t.cwd, path)
+	unlock := t.locker.Lock(absPath)
+	defer unlock()
+
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+
+	rawBytes, err := os.ReadFile(absPath)
+	if err != nil {
+		return Result{}, err
+	}
+
+	rawStr := string(rawBytes)
+	hasBOM := strings.HasPrefix(rawStr, utf8BOM)
+	body := strings.TrimPrefix(rawStr, utf8BOM)
+
+	normalized := normalizeToLF(body)
+	newNormalized, replacements, err := applyEditsToNormalized(normalized, edits, path)
+	if err != nil {
+		return Result{}, err
+	}
+
+	finalBody := applyReplacementsToOriginal(body, replacements)
+	if hasBOM {
+		finalBody = utf8BOM + finalBody
+	}
+
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	if err := os.WriteFile(absPath, []byte(finalBody), 0o644); err != nil {
+		return Result{}, err
+	}
+
+	diffText := generateDisplayDiff(normalized, newNormalized, 3)
+	return Result{
+		Output: fmt.Sprintf("Successfully edited %s (%d edit(s) applied).", path, len(edits)),
+		Diff:   diffText,
+		Meta:   map[string]any{"path": path, "edits": len(edits)},
+	}, nil
+}
+
+type textReplacement struct {
+	editIndex   int
+	matchIndex  int
+	matchLength int
+	newText     string
+}
+
+func normalizeToLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func normalizeForFuzzy(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	out := strings.Join(lines, "\n")
+	replacer := strings.NewReplacer(
+		"\u2018", "'", "\u2019", "'", "\u201A", "'", "\u201B", "'",
+		"\u201C", "\"", "\u201D", "\"", "\u201E", "\"", "\u201F", "\"",
+		"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2015", "-", "\u2212", "-",
+		"\u00A0", " ", "\u2002", " ", "\u2003", " ", "\u2004", " ", "\u2005", " ", "\u2006", " ", "\u2007", " ",
+		"\u2008", " ", "\u2009", " ", "\u200A", " ", "\u202F", " ", "\u205F", " ", "\u3000", " ",
+	)
+	return replacer.Replace(out)
+}
+
+func applyEditsToNormalized(content string, edits []textEdit, path string) (string, []textReplacement, error) {
+	normEdits := make([]textEdit, len(edits))
+	for i, e := range edits {
+		normEdits[i] = textEdit{
+			OldText: normalizeToLF(e.OldText),
+			NewText: normalizeToLF(e.NewText),
+		}
+		if normEdits[i].OldText == "" {
+			return "", nil, fmt.Errorf("edits[%d].oldText must not be empty in %s", i, path)
+		}
+	}
+
+	// Determine whether any edit requires fuzzy fallback.
+	useFuzzy := false
+	for _, e := range normEdits {
+		if !strings.Contains(content, e.OldText) {
+			useFuzzy = true
+			break
+		}
+	}
+
+	base := content
+	if useFuzzy {
+		base = normalizeForFuzzy(content)
+	}
+
+	matched := make([]textReplacement, 0, len(normEdits))
+	for i, e := range normEdits {
+		needle := e.OldText
+		if useFuzzy {
+			needle = normalizeForFuzzy(needle)
+		}
+		idx := strings.Index(base, needle)
+		if idx == -1 {
+			if len(normEdits) == 1 {
+				return "", nil, fmt.Errorf("could not find oldText in %s; verify exact content and whitespace", path)
+			}
+			return "", nil, fmt.Errorf("could not find edits[%d].oldText in %s", i, path)
+		}
+		if count := strings.Count(base, needle); count > 1 {
+			if len(normEdits) == 1 {
+				return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
+			}
+			return "", nil, fmt.Errorf("found %d occurrences of edits[%d].oldText in %s; each oldText must be unique", count, i, path)
+		}
+		matched = append(matched, textReplacement{
+			editIndex:   i,
+			matchIndex:  idx,
+			matchLength: len(needle),
+			newText:     e.NewText,
+		})
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].matchIndex < matched[j].matchIndex
+	})
+
+	for i := 1; i < len(matched); i++ {
+		prev, cur := matched[i-1], matched[i]
+		if prev.matchIndex+prev.matchLength > cur.matchIndex {
+			return "", nil, fmt.Errorf("edits[%d] and edits[%d] overlap in %s; merge them into one edit", prev.editIndex, cur.editIndex, path)
+		}
+	}
+
+	replacements := matched
+	if useFuzzy {
+		var err error
+		replacements, err = widenToOriginalLines(content, base, matched)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
+	updated := applyReplacements(content, replacements, 0)
+	if updated == content {
+		return "", nil, fmt.Errorf("no changes made to %s: replacement produced identical content", path)
+	}
+	return updated, replacements, nil
+}
+
+type lineSpan struct {
+	start int
+	end   int
+}
+
+func getLineSpans(s string) []lineSpan {
+	if s == "" {
+		return nil
+	}
+	var spans []lineSpan
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			spans = append(spans, lineSpan{start: start, end: i + 1})
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		spans = append(spans, lineSpan{start: start, end: len(s)})
+	}
+	return spans
+}
+
+// widenToOriginalLines maps fuzzy-space replacements back to whole-line slices of the original
+// LF content so untouched lines preserve their exact bytes.
+func widenToOriginalLines(original, fuzzy string, reps []textReplacement) ([]textReplacement, error) {
+	origSpans := getLineSpans(original)
+	fuzzySpans := getLineSpans(fuzzy)
+	if len(origSpans) != len(fuzzySpans) {
+		return nil, errors.New("fuzzy normalization altered line count")
+	}
+
+	type group struct {
+		startLine int
+		endLine   int // exclusive
+		reps      []textReplacement
+	}
+	var groups []group
+
+	for _, r := range reps {
+		rStart := r.matchIndex
+		rEnd := r.matchIndex + r.matchLength
+		sLine := -1
+		for i, sp := range fuzzySpans {
+			if rStart >= sp.start && rStart < sp.end {
+				sLine = i
+				break
+			}
+		}
+		if sLine == -1 {
+			return nil, errors.New("replacement outside file bounds")
+		}
+		eLine := sLine
+		for eLine < len(fuzzySpans) && fuzzySpans[eLine].end < rEnd {
+			eLine++
+		}
+		if eLine >= len(fuzzySpans) {
+			return nil, errors.New("replacement end outside file bounds")
+		}
+		eLine++ // exclusive
+
+		if n := len(groups); n > 0 && sLine < groups[n-1].endLine {
+			if eLine > groups[n-1].endLine {
+				groups[n-1].endLine = eLine
+			}
+			groups[n-1].reps = append(groups[n-1].reps, r)
+		} else {
+			groups = append(groups, group{startLine: sLine, endLine: eLine, reps: []textReplacement{r}})
+		}
+	}
+
+	out := make([]textReplacement, 0, len(groups))
+	for _, g := range groups {
+		fStart := fuzzySpans[g.startLine].start
+		fEnd := fuzzySpans[g.endLine-1].end
+		oStart := origSpans[g.startLine].start
+		oEnd := origSpans[g.endLine-1].end
+		out = append(out, textReplacement{
+			matchIndex:  oStart,
+			matchLength: oEnd - oStart,
+			newText:     applyReplacements(fuzzy[fStart:fEnd], g.reps, fStart),
+		})
+	}
+	return out, nil
+}
+
+func applyReplacements(s string, reps []textReplacement, baseOffset int) string {
+	var b strings.Builder
+	pos := 0
+	for _, r := range reps {
+		start := r.matchIndex - baseOffset
+		b.WriteString(s[pos:start])
+		b.WriteString(r.newText)
+		pos = start + r.matchLength
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+// applyReplacementsToOriginal applies LF-space replacements directly onto the original content,
+// preserving untouched CRLF/LF bytes and matching the line ending at each replacement site.
+func applyReplacementsToOriginal(original string, reps []textReplacement) string {
+	crlfBefore := 0
+	nextCRLF := strings.Index(original, "\r\n")
+	toOriginal := func(offset int) int {
+		for nextCRLF != -1 && nextCRLF-crlfBefore < offset {
+			crlfBefore++
+			rest := original[nextCRLF+2:]
+			if idx := strings.Index(rest, "\r\n"); idx != -1 {
+				nextCRLF = nextCRLF + 2 + idx
+			} else {
+				nextCRLF = -1
+			}
+		}
+		return offset + crlfBefore
+	}
+
+	var b strings.Builder
+	pos := 0
+	for _, r := range reps {
+		start := toOriginal(r.matchIndex)
+		end := toOriginal(r.matchIndex + r.matchLength)
+		b.WriteString(original[pos:start])
+		ending := detectLineEndingAt(original, start)
+		if ending == "\n" {
+			b.WriteString(r.newText)
+		} else {
+			b.WriteString(strings.ReplaceAll(r.newText, "\n", ending))
+		}
+		pos = end
+	}
+	b.WriteString(original[pos:])
+	return b.String()
+}
+
+func detectLineEndingAt(content string, offset int) string {
+	idx := -1
+	if offset < len(content) {
+		if rel := strings.IndexByte(content[offset:], '\n'); rel != -1 {
+			idx = offset + rel
+		}
+	}
+	if idx == -1 {
+		idx = strings.LastIndexByte(content[:min(offset, len(content))], '\n')
+	}
+	if idx > 0 && content[idx-1] == '\r' {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+// --- Clean line-level diff formatter (zero external dependencies) ---
+
+type diffOpKind int
+
+const (
+	diffEqual diffOpKind = iota
+	diffDelete
+	diffInsert
+)
+
+type diffLine struct {
+	kind   diffOpKind
+	oldNum int
+	newNum int
+	text   string
+}
+
+func generateDisplayDiff(oldContent, newContent string, contextLines int) string {
+	oldLines := splitLinesForCounting(oldContent)
+	newLines := splitLinesForCounting(newContent)
+
+	// Trim identical prefix & suffix to keep DP matrix tiny even on large files.
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+
+	var ops []diffLine
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffLine{kind: diffEqual, oldNum: i + 1, newNum: i + 1, text: oldLines[i]})
+	}
+
+	midOld := oldLines[prefix:oldEnd]
+	midNew := newLines[prefix:newEnd]
+	// Fall back to direct delete+insert if middle section is huge (>2000x2000) to stay O(1) memory.
+	if len(midOld)*len(midNew) > 4_000_000 {
+		for i, l := range midOld {
+			ops = append(ops, diffLine{kind: diffDelete, oldNum: prefix + i + 1, text: l})
+		}
+		for i, l := range midNew {
+			ops = append(ops, diffLine{kind: diffInsert, newNum: prefix + i + 1, text: l})
+		}
+	} else {
+		ops = append(ops, lcsDiff(midOld, midNew, prefix+1, prefix+1)...)
+	}
+
+	for i := 0; i < len(oldLines)-oldEnd; i++ {
+		ops = append(ops, diffLine{
+			kind:   diffEqual,
+			oldNum: oldEnd + i + 1,
+			newNum: newEnd + i + 1,
+			text:   oldLines[oldEnd+i],
+		})
+	}
+
+	return formatDiffWithContext(ops, max(len(oldLines), len(newLines)), contextLines)
+}
+
+func lcsDiff(a, b []string, oldStart, newStart int) []diffLine {
+	m, n := len(a), len(b)
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	var out []diffLine
+	i, j := 0, 0
+	for i < m || j < n {
+		switch {
+		case i < m && j < n && a[i] == b[j]:
+			out = append(out, diffLine{kind: diffEqual, oldNum: oldStart + i, newNum: newStart + j, text: a[i]})
+			i++
+			j++
+		case i < m && (j == n || dp[i+1][j] >= dp[i][j+1]):
+			out = append(out, diffLine{kind: diffDelete, oldNum: oldStart + i, text: a[i]})
+			i++
+		default:
+			out = append(out, diffLine{kind: diffInsert, newNum: newStart + j, text: b[j]})
+			j++
+		}
+	}
+	return out
+}
+
+func formatDiffWithContext(ops []diffLine, maxLineNum, ctxLines int) string {
+	keep := make([]bool, len(ops))
+	for i, op := range ops {
+		if op.kind != diffEqual {
+			lo := max(0, i-ctxLines)
+			hi := min(len(ops)-1, i+ctxLines)
+			for k := lo; k <= hi; k++ {
+				keep[k] = true
+			}
+		}
+	}
+
+	width := len(strconv.Itoa(max(1, maxLineNum)))
+	var lines []string
+	skipping := false
+	seenAny := false
+
+	for i, op := range ops {
+		if !keep[i] {
+			if seenAny && !skipping {
+				skipping = true
+			}
+			continue
+		}
+		if skipping {
+			lines = append(lines, fmt.Sprintf(" %*s ...", width, ""))
+			skipping = false
+		}
+		seenAny = true
+		switch op.kind {
+		case diffEqual:
+			lines = append(lines, fmt.Sprintf(" %*d %s", width, op.oldNum, op.text))
+		case diffDelete:
+			lines = append(lines, fmt.Sprintf("-%*d %s", width, op.oldNum, op.text))
+		case diffInsert:
+			lines = append(lines, fmt.Sprintf("+%*d %s", width, op.newNum, op.text))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+================================================
+FILE: internal/tool/read.go
+================================================
+package tool
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// ReadTool reads text files with optional 1-indexed line offset and limit.
+type ReadTool struct {
+	cwd string
+}
+
+// NewReadTool creates a ReadTool anchored at cwd.
+func NewReadTool(cwd string) *ReadTool {
+	return &ReadTool{cwd: cwd}
+}
+
+func (t *ReadTool) Name() string          { return "read" }
+func (t *ReadTool) PromptSnippet() string { return "Read file contents" }
+func (t *ReadTool) PromptGuidelines() []string {
+	return []string{"Use read to examine files instead of cat or sed."}
+}
+
+func (t *ReadTool) Description() string {
+	return fmt.Sprintf(
+		"Read the contents of a file. Output is truncated to %d lines or %s (whichever is hit first). Use offset and limit for large files, continuing with offset until complete.",
+		DefaultMaxLines,
+		FormatSize(DefaultMaxBytes),
+	)
+}
+
+func (t *ReadTool) Parameters() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Path to the file to read (relative or absolute)",
+			},
+			"offset": map[string]any{
+				"type":        "integer",
+				"description": "Line number to start reading from (1-indexed)",
+			},
+			"limit": map[string]any{
+				"type":        "integer",
+				"description": "Maximum number of lines to read",
+			},
+		},
+		"required": []string{"path"},
+	}
+}
+
+type readArgs struct {
+	Path   string `json:"path"`
+	Offset *int   `json:"offset,omitempty"`
+	Limit  *int   `json:"limit,omitempty"`
+}
+
+func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
+	var args readArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return Result{}, fmt.Errorf("invalid read arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return Result{}, errors.New("path is required")
+	}
+
+	absPath := ResolvePath(t.cwd, args.Path)
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if info.IsDir() {
+		return Result{}, fmt.Errorf("%s is a directory, not a file", args.Path)
+	}
+
+	f, err := os.Open(absPath)
+	if err != nil {
+		return Result{}, err
+	}
+	defer f.Close()
+
+	// Detect binary files by scanning the first 8KB for NUL bytes.
+	probe := make([]byte, 8192)
+	n, err := f.Read(probe)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return Result{}, err
+	}
+	if bytes.IndexByte(probe[:n], 0) != -1 {
+		return Result{
+			Output: fmt.Sprintf("[Binary file: %s (%s). Cannot display as text.]", args.Path, FormatSize(int(info.Size()))),
+		}, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return Result{}, err
+	}
+
+	startLine := 0
+	if args.Offset != nil && *args.Offset > 1 {
+		startLine = *args.Offset - 1
+	}
+	maxUserLines := -1
+	if args.Limit != nil {
+		if *args.Limit < 0 {
+			return Result{}, errors.New("limit must be non-negative")
+		}
+		maxUserLines = *args.Limit
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var (
+		selected       []string
+		selectedBytes  int
+		totalLines     int
+		storedPastCap  bool
+		firstLineBytes int
+		truncatedBy    string
+	)
+
+	for {
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
+		line, rerr := reader.ReadString('\n')
+		if len(line) == 0 && errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return Result{}, rerr
+		}
+
+		// Strip trailing '\n' (and '\r' if CRLF).
+		cleanLine := strings.TrimSuffix(line, "\n")
+		cleanLine = strings.TrimSuffix(cleanLine, "\r")
+
+		lineIdx := totalLines
+		totalLines++
+
+		inRange := lineIdx >= startLine && (maxUserLines < 0 || lineIdx < startLine+maxUserLines)
+		if inRange && !storedPastCap {
+			if len(selected) == 0 {
+				firstLineBytes = len(cleanLine)
+				if firstLineBytes > DefaultMaxBytes {
+					truncatedBy = "bytes"
+					storedPastCap = true
+				}
+			}
+			if !storedPastCap {
+				addBytes := len(cleanLine)
+				if len(selected) > 0 {
+					addBytes++ // '\n'
+				}
+				switch {
+				case len(selected) >= DefaultMaxLines:
+					truncatedBy = "lines"
+					storedPastCap = true
+				case selectedBytes+addBytes > DefaultMaxBytes:
+					truncatedBy = "bytes"
+					storedPastCap = true
+				default:
+					selected = append(selected, cleanLine)
+					selectedBytes += addBytes
+				}
+			}
+		}
+
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+	}
+
+	if totalLines == 0 {
+		if startLine > 0 {
+			return Result{}, fmt.Errorf("offset %d is beyond end of file (0 lines total)", startLine+1)
+		}
+		return Result{Output: ""}, nil
+	}
+	if startLine >= totalLines {
+		return Result{}, fmt.Errorf("offset %d is beyond end of file (%d lines total)", startLine+1, totalLines)
+	}
+
+	startDisplay := startLine + 1
+	content := strings.Join(selected, "\n")
+
+	if truncatedBy == "bytes" && len(selected) == 0 {
+		msg := fmt.Sprintf(
+			"[Line %d is %s, exceeds %s limit. Use bash: sed -n '%dp' %s | head -c %d]",
+			startDisplay, FormatSize(firstLineBytes), FormatSize(DefaultMaxBytes), startDisplay, args.Path, DefaultMaxBytes,
+		)
+		return Result{Output: msg, Meta: map[string]any{"truncated": true}}, nil
+	}
+
+	if storedPastCap {
+		endDisplay := startDisplay + len(selected) - 1
+		nextOffset := endDisplay + 1
+		var note string
+		if truncatedBy == "lines" {
+			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, nextOffset)
+		} else {
+			note = fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%s limit). Use offset=%d to continue.]", startDisplay, endDisplay, totalLines, FormatSize(DefaultMaxBytes), nextOffset)
+		}
+		return Result{
+			Output: content + note,
+			Meta:   map[string]any{"truncated": true, "total_lines": totalLines},
+		}, nil
+	}
+
+	if maxUserLines >= 0 && startLine+len(selected) < totalLines {
+		remaining := totalLines - (startLine + len(selected))
+		nextOffset := startLine + len(selected) + 1
+		note := fmt.Sprintf("\n\n[%d more lines in file. Use offset=%d to continue.]", remaining, nextOffset)
+		return Result{
+			Output: content + note,
+			Meta:   map[string]any{"total_lines": totalLines},
+		}, nil
+	}
+
+	return Result{
+		Output: content,
+		Meta:   map[string]any{"total_lines": totalLines},
+	}, nil
+}
+
+================================================
+FILE: internal/tool/tool.go
+================================================
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"google.golang.org/genai"
+)
+
+// Result is the outcome of executing a Tool.
+type Result struct {
+	Output string         // Model-facing text result.
+	Diff   string         // Optional human-readable diff (e.g. from edit).
+	Meta   map[string]any // Optional structured metadata for UI/logging.
+}
+
+// Tool is the single abstraction every agent tool implements.
+type Tool interface {
+	Name() string
+	Description() string
+	PromptSnippet() string
+	PromptGuidelines() []string
+	Parameters() map[string]any
+	Execute(ctx context.Context, args json.RawMessage, onUpdate func(string)) (Result, error)
+}
+
+// Registry stores tools in deterministic registration order.
+type Registry struct {
+	order []string
+	tools map[string]Tool
+}
+
+// NewRegistry creates an empty tool registry.
+func NewRegistry() *Registry {
+	return &Registry{tools: make(map[string]Tool)}
+}
+
+// DefaultRegistry registers the four core coding tools: read, write, edit, bash.
+func DefaultRegistry(cwd string, shellPath string) *Registry {
+	locker := newFileLocker()
+	reg := NewRegistry()
+	reg.Register(NewReadTool(cwd))
+	reg.Register(NewWriteTool(cwd, locker))
+	reg.Register(NewEditTool(cwd, locker))
+	reg.Register(NewBashTool(cwd, shellPath))
+	return reg
+}
+
+// Register adds or replaces a tool by name.
+func (r *Registry) Register(t Tool) {
+	name := t.Name()
+	if _, exists := r.tools[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.tools[name] = t
+}
+
+// Get retrieves a tool by name.
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// All returns all registered tools in registration order.
+func (r *Registry) All() []Tool {
+	out := make([]Tool, 0, len(r.order))
+	for _, name := range r.order {
+		out = append(out, r.tools[name])
+	}
+	return out
+}
+
+// GenAITools returns native Gemini tool declarations in registration order.
+func (r *Registry) GenAITools() []*genai.Tool {
+	if len(r.order) == 0 {
+		return nil
+	}
+	decls := make([]*genai.FunctionDeclaration, 0, len(r.order))
+	for _, name := range r.order {
+		t := r.tools[name]
+		decls = append(decls, &genai.FunctionDeclaration{
+			Name:                 t.Name(),
+			Description:          t.Description(),
+			ParametersJsonSchema: t.Parameters(),
+		})
+	}
+	return []*genai.Tool{{FunctionDeclarations: decls}}
+}
+
+// Execute dispatches a tool invocation by name with raw JSON arguments.
+func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage, onUpdate func(string)) (Result, error) {
+	t, ok := r.tools[name]
+	if !ok {
+		return Result{}, fmt.Errorf("unknown tool %q", name)
+	}
+	return t.Execute(ctx, args, onUpdate)
+}
+
+// ExecuteMap dispatches a tool invocation directly from genai.FunctionCall.Args.
+func (r *Registry) ExecuteMap(ctx context.Context, name string, args map[string]any, onUpdate func(string)) (Result, error) {
+	raw := json.RawMessage(`{}`)
+	if args != nil {
+		b, err := json.Marshal(args)
+		if err != nil {
+			return Result{}, fmt.Errorf("marshal tool %q args: %w", name, err)
+		}
+		raw = b
+	}
+	return r.Execute(ctx, name, raw, onUpdate)
+}
+
+// ResolvePath resolves a model-supplied path relative to cwd, expanding ~ and stripping leading @.
+func ResolvePath(cwd, raw string) string {
+	p := strings.TrimSpace(raw)
+	p = strings.TrimPrefix(p, "@")
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				p = home
+			} else {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	return filepath.Clean(p)
+}
+
+// fileLocker serializes mutations targeting the same file path.
+type fileLocker struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func newFileLocker() *fileLocker {
+	return &fileLocker{locks: make(map[string]*sync.Mutex)}
+}
+
+func (fl *fileLocker) Lock(path string) func() {
+	key := filepath.Clean(path)
+	fl.mu.Lock()
+	m, ok := fl.locks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		fl.locks[key] = m
+	}
+	fl.mu.Unlock()
+
+	m.Lock()
+	return m.Unlock
+}
+
+================================================
+FILE: internal/tool/tools_test.go
+================================================
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReadWriteEditTools(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	// 1. Write file in nested directory.
+	res, err := reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"sub/hello.txt","content":"line 1\r\nline 2\r\nline 3\r\n"}`), nil)
+	if err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if !strings.Contains(res.Output, "sub/hello.txt") {
+		t.Fatalf("unexpected write output: %q", res.Output)
+	}
+
+	// 2. Read with offset & limit.
+	res, err = reg.Execute(context.Background(), "read", json.RawMessage(`{"path":"sub/hello.txt","offset":2,"limit":1}`), nil)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if !strings.HasPrefix(res.Output, "line 2") || !strings.Contains(res.Output, "offset=3") {
+		t.Fatalf("unexpected read output: %q", res.Output)
+	}
+
+	// 3. Edit with multiple disjoint replacements preserving CRLF.
+	res, err = reg.Execute(context.Background(), "edit", json.RawMessage(`{
+		"path": "sub/hello.txt",
+		"edits": [
+			{"oldText": "line 1", "newText": "LINE ONE"},
+			{"oldText": "line 3", "newText": "LINE THREE"}
+		]
+	}`), nil)
+	if err != nil {
+		t.Fatalf("edit failed: %v", err)
+	}
+	if res.Diff == "" || !strings.Contains(res.Diff, "-1 line 1") || !strings.Contains(res.Diff, "+1 LINE ONE") {
+		t.Fatalf("unexpected diff:\n%s", res.Diff)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "sub", "hello.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	expected := "LINE ONE\r\nline 2\r\nLINE THREE\r\n"
+	if string(raw) != expected {
+		t.Fatalf("expected %q, got %q", expected, string(raw))
+	}
+
+	// 4. Edit fuzzy fallback (trailing whitespace mismatch on multiline match + smart quotes)
+	// while keeping untouched lines byte-identical.
+	if err := os.WriteFile(filepath.Join(dir, "fuzzy.txt"), []byte("alpha   \nbeta\ngamma   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = reg.Execute(context.Background(), "edit", json.RawMessage(`{"path":"fuzzy.txt","edits":[{"oldText":"alpha\nbeta","newText":"ALPHA\nbeta"}]}`), nil)
+	if err != nil {
+		t.Fatalf("fuzzy edit failed: %v", err)
+	}
+	raw, _ = os.ReadFile(filepath.Join(dir, "fuzzy.txt"))
+	if string(raw) != "ALPHA\nbeta\ngamma   \n" {
+		t.Fatalf("unexpected fuzzy result: %q", string(raw))
+	}
+}
+
+func TestBashTool(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	res, err := reg.Execute(context.Background(), "bash", json.RawMessage(`{"command":"printf 'hello\\nworld\\n'"}`), nil)
+	if err != nil {
+		t.Fatalf("bash failed: %v", err)
+	}
+	if strings.TrimSpace(res.Output) != "hello\nworld" {
+		t.Fatalf("unexpected bash output: %q", res.Output)
+	}
+}
+
+func TestTruncateTail(t *testing.T) {
+	lines := make([]string, 50)
+	for i := range lines {
+		lines[i] = "line"
+	}
+	res := TruncateTail(strings.Join(lines, "\n"), 10, DefaultMaxBytes)
+	if !res.Truncated || res.OutputLines != 10 || res.TruncatedBy != "lines" {
+		t.Fatalf("unexpected truncation: %+v", res)
+	}
+}
+
+================================================
+FILE: internal/tool/truncate.go
+================================================
+package tool
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	DefaultMaxLines = 2000
+	DefaultMaxBytes = 50 * 1024 // 50KB
+)
+
+// TruncationResult describes how text was truncated by line or byte limits.
+type TruncationResult struct {
+	Content               string
+	Truncated             bool
+	TruncatedBy           string // "lines", "bytes", or ""
+	TotalLines            int
+	TotalBytes            int
+	OutputLines           int
+	OutputBytes           int
+	FirstLineExceedsLimit bool
+	LastLinePartial       bool
+	MaxLines              int
+	MaxBytes              int
+}
+
+// FormatSize formats a byte count as B, KB, or MB.
+func FormatSize(n int) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%dB", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1fKB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1fMB", float64(n)/(1024*1024))
+	}
+}
+
+func splitLinesForCounting(content string) []string {
+	if content == "" {
+		return nil
+	}
+	lines := strings.Split(content, "\n")
+	if strings.HasSuffix(content, "\n") {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+// TruncateHead keeps the leading lines up to maxLines or maxBytes (whichever hits first).
+func TruncateHead(content string, maxLines, maxBytes int) TruncationResult {
+	if maxLines <= 0 {
+		maxLines = DefaultMaxLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+
+	totalBytes := len(content)
+	lines := splitLinesForCounting(content)
+	totalLines := len(lines)
+
+	if totalLines <= maxLines && totalBytes <= maxBytes {
+		return TruncationResult{
+			Content:     content,
+			TotalLines:  totalLines,
+			TotalBytes:  totalBytes,
+			OutputLines: totalLines,
+			OutputBytes: totalBytes,
+			MaxLines:    maxLines,
+			MaxBytes:    maxBytes,
+		}
+	}
+
+	if len(lines) > 0 && len(lines[0]) > maxBytes {
+		return TruncationResult{
+			Truncated:             true,
+			TruncatedBy:           "bytes",
+			TotalLines:            totalLines,
+			TotalBytes:            totalBytes,
+			FirstLineExceedsLimit: true,
+			MaxLines:              maxLines,
+			MaxBytes:              maxBytes,
+		}
+	}
+
+	out := make([]string, 0, min(len(lines), maxLines))
+	outBytes := 0
+	truncatedBy := "lines"
+
+	for i := 0; i < len(lines) && i < maxLines; i++ {
+		lineBytes := len(lines[i])
+		if i > 0 {
+			lineBytes++ // '\n'
+		}
+		if outBytes+lineBytes > maxBytes {
+			truncatedBy = "bytes"
+			break
+		}
+		out = append(out, lines[i])
+		outBytes += lineBytes
+	}
+
+	joined := strings.Join(out, "\n")
+	return TruncationResult{
+		Content:     joined,
+		Truncated:   true,
+		TruncatedBy: truncatedBy,
+		TotalLines:  totalLines,
+		TotalBytes:  totalBytes,
+		OutputLines: len(out),
+		OutputBytes: len(joined),
+		MaxLines:    maxLines,
+		MaxBytes:    maxBytes,
+	}
+}
+
+// TruncateTail keeps the trailing lines up to maxLines or maxBytes (whichever hits first).
+func TruncateTail(content string, maxLines, maxBytes int) TruncationResult {
+	if maxLines <= 0 {
+		maxLines = DefaultMaxLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+
+	totalBytes := len(content)
+	lines := splitLinesForCounting(content)
+	totalLines := len(lines)
+
+	if totalLines <= maxLines && totalBytes <= maxBytes {
+		return TruncationResult{
+			Content:     content,
+			TotalLines:  totalLines,
+			TotalBytes:  totalBytes,
+			OutputLines: totalLines,
+			OutputBytes: totalBytes,
+			MaxLines:    maxLines,
+			MaxBytes:    maxBytes,
+		}
+	}
+
+	rev := make([]string, 0, min(len(lines), maxLines))
+	outBytes := 0
+	truncatedBy := "lines"
+	lastLinePartial := false
+
+	for i := len(lines) - 1; i >= 0 && len(rev) < maxLines; i-- {
+		line := lines[i]
+		lineBytes := len(line)
+		if len(rev) > 0 {
+			lineBytes++ // '\n'
+		}
+		if outBytes+lineBytes > maxBytes {
+			truncatedBy = "bytes"
+			if len(rev) == 0 {
+				rev = append(rev, tailBytesUTF8(line, maxBytes))
+				lastLinePartial = true
+			}
+			break
+		}
+		rev = append(rev, line)
+		outBytes += lineBytes
+	}
+
+	// Reverse into chronological order.
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+
+	joined := strings.Join(rev, "\n")
+	return TruncationResult{
+		Content:         joined,
+		Truncated:       true,
+		TruncatedBy:     truncatedBy,
+		TotalLines:      totalLines,
+		TotalBytes:      totalBytes,
+		OutputLines:     len(rev),
+		OutputBytes:     len(joined),
+		LastLinePartial: lastLinePartial,
+		MaxLines:        maxLines,
+		MaxBytes:        maxBytes,
+	}
+}
+
+func tailBytesUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// SpillToTempFile persists full output to a temp file when tool output is truncated.
+func SpillToTempFile(prefix, content string) (string, error) {
+	f, err := os.CreateTemp("", prefix+"-*.log")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	_, werr := f.WriteString(content)
+	cerr := f.Close()
+	if werr != nil {
+		return "", werr
+	}
+	if cerr != nil {
+		return "", cerr
+	}
+	return name, nil
+}
+
+================================================
+FILE: internal/tool/write.go
+================================================
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// WriteTool creates or overwrites files, creating parent directories automatically.
+type WriteTool struct {
+	cwd    string
+	locker *fileLocker
+}
+
+// NewWriteTool creates a WriteTool anchored at cwd.
+func NewWriteTool(cwd string, locker *fileLocker) *WriteTool {
+	if locker == nil {
+		locker = newFileLocker()
+	}
+	return &WriteTool{cwd: cwd, locker: locker}
+}
+
+func (t *WriteTool) Name() string          { return "write" }
+func (t *WriteTool) PromptSnippet() string { return "Create or overwrite files" }
+func (t *WriteTool) PromptGuidelines() []string {
+	return []string{"Use write only for new files or complete rewrites."}
+}
+
+func (t *WriteTool) Description() string {
+	return "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
+}
+
+func (t *WriteTool) Parameters() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path": map[string]any{
+				"type":        "string",
+				"description": "Path to the file to write (relative or absolute)",
+			},
+			"content": map[string]any{
+				"type":        "string",
+				"description": "Content to write to the file",
+			},
+		},
+		"required": []string{"path", "content"},
+	}
+}
+
+type writeArgs struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
+	var args writeArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return Result{}, fmt.Errorf("invalid write arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return Result{}, errors.New("path is required")
+	}
+
+	absPath := ResolvePath(t.cwd, args.Path)
+	unlock := t.locker.Lock(absPath)
+	defer unlock()
+
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return Result{}, fmt.Errorf("create parent directories: %w", err)
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+
+	if err := os.WriteFile(absPath, []byte(args.Content), 0o644); err != nil {
+		return Result{}, err
+	}
+
+	lines := len(splitLinesForCounting(args.Content))
+	return Result{
+		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(args.Content), lines),
+		Meta:   map[string]any{"bytes": len(args.Content), "lines": lines},
+	}, nil
+}
+
+================================================
+FILE: internal/ui/commands.go
+================================================
+package ui
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+)
+
+// InputKind classifies raw user input from the interactive prompt.
+type InputKind int
+
+const (
+	InputPrompt InputKind = iota
+	InputSlash
+	InputBashContext  // !cmd  (included in LLM context)
+	InputBashExcluded // !!cmd (local only, excluded from LLM context)
+)
+
+// ParsedInput represents parsed user input.
+type ParsedInput struct {
+	Kind    InputKind
+	Command string // Slash command name (lowercase) or bash command text
+	Args    string // Raw argument string for slash commands
+	Raw     string
+}
+
+// ParseInput inspects user input for !cmd, !!cmd, /slash commands, or ordinary prompts.
+func ParseInput(raw string) ParsedInput {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(trimmed, "!!"):
+		cmd := strings.TrimSpace(strings.TrimPrefix(trimmed, "!!"))
+		if cmd != "" {
+			return ParsedInput{Kind: InputBashExcluded, Command: cmd, Raw: raw}
+		}
+	case strings.HasPrefix(trimmed, "!"):
+		cmd := strings.TrimSpace(strings.TrimPrefix(trimmed, "!"))
+		if cmd != "" {
+			return ParsedInput{Kind: InputBashContext, Command: cmd, Raw: raw}
+		}
+	case strings.HasPrefix(trimmed, "/"):
+		body := strings.TrimPrefix(trimmed, "/")
+		fields := strings.SplitN(body, " ", 2)
+		name := strings.ToLower(strings.TrimSpace(fields[0]))
+		args := ""
+		if len(fields) > 1 {
+			args = strings.TrimSpace(fields[1])
+		}
+		return ParsedInput{Kind: InputSlash, Command: name, Args: args, Raw: raw}
+	}
+	return ParsedInput{Kind: InputPrompt, Raw: trimmed}
+}
+
+// SlashCommandInfo describes a built-in slash command for /help and autocomplete hints.
+type SlashCommandInfo struct {
+	Name        string
+	Usage       string
+	Description string
+}
+
+// BuiltinCommands lists all supported slash commands.
+var BuiltinCommands = []SlashCommandInfo{
+	{Name: "help", Usage: "/help", Description: "Show commands and keybindings"},
+	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model"},
+	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort"},
+	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context"},
+	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
+	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
+	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
+	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session"},
+	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
+	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
+}
+
+// CommandAction specifies what the TUI should do after handling a slash command.
+type CommandAction int
+
+const (
+	ActionNone CommandAction = iota
+	ActionCompact
+	ActionReloadHistory
+	ActionQuit
+)
+
+// CommandOutcome is the result of executing a synchronous slash command.
+type CommandOutcome struct {
+	Action  CommandAction
+	Notice  string
+	Err     error
+	ArgText string // e.g. custom instructions for ActionCompact
+}
+
+// HandleSlashCommand executes a built-in slash command against rt.
+func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
+	switch name {
+	case "help", "?":
+		return CommandOutcome{Notice: formatHelpText()}
+
+	case "quit", "exit", "q":
+		return CommandOutcome{Action: ActionQuit}
+
+	case "clear", "new":
+		if err := rt.NewSession(); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Started fresh session %s.", rt.Store().ID()),
+		}
+
+	case "model":
+		if args == "" {
+			return CommandOutcome{Notice: formatModelList(rt.Model())}
+		}
+		target := args
+		if idx, err := strconv.Atoi(args); err == nil && idx >= 1 && idx <= len(llm.DefaultGeminiModels) {
+			target = llm.DefaultGeminiModels[idx-1].ID
+		}
+		if err := rt.SetModel(target); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		info := llm.LookupModel(target)
+		return CommandOutcome{
+			Notice: fmt.Sprintf("Switched model to %s (context window: %s tokens).", info.ID, formatTokens(info.ContextWindow)),
+		}
+
+	case "thinking":
+		if args == "" {
+			var opts []string
+			for _, lvl := range llm.ValidThinkingLevels {
+				opts = append(opts, string(lvl))
+			}
+			return CommandOutcome{
+				Notice: fmt.Sprintf("Current thinking level: %s\nAvailable: %s\nUsage: /thinking <level>",
+					rt.ThinkingLevel(), strings.Join(opts, ", ")),
+			}
+		}
+		lvl, ok := llm.ParseThinkingLevel(args)
+		if !ok {
+			return CommandOutcome{Err: fmt.Errorf("invalid thinking level %q (use: off, minimal, low, medium, high)", args)}
+		}
+		if err := rt.SetThinking(lvl); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{Notice: fmt.Sprintf("Thinking level set to %s.", lvl)}
+
+	case "compact":
+		return CommandOutcome{
+			Action:  ActionCompact,
+			ArgText: args,
+		}
+
+	case "sessions":
+		list, err := session.ListSessions(rt.CWD(), rt.SessionDir())
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if len(list) == 0 {
+			return CommandOutcome{Notice: "No saved sessions found for this directory yet."}
+		}
+		return CommandOutcome{Notice: formatSessionsList(list, rt.Store().ID())}
+
+	case "resume":
+		if args == "" {
+			list, err := session.ListSessions(rt.CWD(), rt.SessionDir())
+			if err != nil {
+				return CommandOutcome{Err: err}
+			}
+			if len(list) == 0 {
+				return CommandOutcome{Notice: "No saved sessions found for this directory."}
+			}
+			return CommandOutcome{Notice: formatSessionsList(list, rt.Store().ID()) + "\n\nRun /resume <index|id> to switch."}
+		}
+		path, err := resolveResumeTarget(rt.CWD(), rt.SessionDir(), args)
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if err := rt.SwitchSession(path); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Resumed session %s (model: %s, thinking: %s).", rt.Store().ID(), rt.Model(), rt.ThinkingLevel()),
+		}
+
+	case "stats":
+		st := rt.Stats()
+		pct := 0.0
+		if st.ContextWindow > 0 {
+			pct = float64(st.ContextTokens) * 100 / float64(st.ContextWindow)
+		}
+		pathStr := st.SessionPath
+		if pathStr == "" {
+			pathStr = "(in-memory / --no-session)"
+		}
+		return CommandOutcome{
+			Notice: fmt.Sprintf(
+				"Session:  %s\nFile:     %s\nModel:    %s (thinking: %s)\nContext:  %s / %s (%.1f%%)\nUsage:    in=%s  out=%s  thought=%s  cached=%s  total=%s",
+				st.SessionID,
+				pathStr,
+				st.Model,
+				st.ThinkingLevel,
+				formatTokens(st.ContextTokens),
+				formatTokens(st.ContextWindow),
+				pct,
+				formatTokens(st.TotalUsage.InputTokens),
+				formatTokens(st.TotalUsage.OutputTokens),
+				formatTokens(st.TotalUsage.ThoughtTokens),
+				formatTokens(st.TotalUsage.CachedTokens),
+				formatTokens(st.TotalUsage.TotalTokens),
+			),
+		}
+
+	default:
+		return CommandOutcome{Err: fmt.Errorf("unknown command /%s (type /help for available commands)", name)}
+	}
+}
+
+func resolveResumeTarget(cwd, sessionDir, ref string) (string, error) {
+	if idx, err := strconv.Atoi(ref); err == nil && idx >= 1 {
+		list, lerr := session.ListSessions(cwd, sessionDir)
+		if lerr != nil {
+			return "", lerr
+		}
+		if idx <= len(list) {
+			return list[idx-1].Path, nil
+		}
+	}
+	return session.FindSession(cwd, sessionDir, ref)
+}
+
+func formatHelpText() string {
+	var sb strings.Builder
+	sb.WriteString("Commands:\n")
+	for _, c := range BuiltinCommands {
+		fmt.Fprintf(&sb, "  %-38s %s\n", c.Usage, c.Description)
+	}
+	sb.WriteString("\nShell escape:\n")
+	sb.WriteString("  !<command>                             Run bash command and include output in LLM context\n")
+	sb.WriteString("  !!<command>                            Run bash command locally (excluded from LLM context)\n")
+	sb.WriteString("\nKeybindings:\n")
+	sb.WriteString("  Enter                                  Send message\n")
+	sb.WriteString("  Alt+Enter / Ctrl+J                     Insert newline\n")
+	sb.WriteString("  Up / Down (on empty input)             Browse prompt history\n")
+	sb.WriteString("  PgUp / PgDn / Mouse Wheel              Scroll transcript\n")
+	sb.WriteString("  Ctrl+T                                 Toggle thinking display\n")
+	sb.WriteString("  Ctrl+O                                 Toggle full tool output / diffs\n")
+	sb.WriteString("  Esc / Ctrl+C                           Abort active generation or command (double Ctrl+C quits)\n")
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func formatModelList(current string) string {
+	var sb strings.Builder
+	sb.WriteString("Gemini models (use /model <index|id> — any Gemini model ID works):\n")
+	for i, m := range llm.DefaultGeminiModels {
+		marker := "  "
+		if strings.EqualFold(m.ID, current) {
+			marker = "* "
+		}
+		fmt.Fprintf(&sb, "%s%d. %-28s %s\n", marker, i+1, m.ID, m.Description)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func formatSessionsList(list []session.SessionSummary, currentID string) string {
+	var sb strings.Builder
+	sb.WriteString("Saved sessions for this directory (newest first):\n")
+	limit := min(len(list), 15)
+	for i := 0; i < limit; i++ {
+		s := list[i]
+		marker := "  "
+		if s.ID == currentID {
+			marker = "* "
+		}
+		preview := s.Preview
+		if preview == "" {
+			preview = "(empty)"
+		}
+		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%d msgs)  %s\n",
+			marker,
+			i+1,
+			s.ID,
+			s.UpdatedAt.Local().Format("2006-01-02 15:04"),
+			s.MessageCount,
+			preview,
+		)
+	}
+	sb.WriteString("\nUse /resume <index|id> to switch.")
+	return sb.String()
+}
+
+// SlashHints returns matching slash command hints for the current input prefix.
+func SlashHints(input string) string {
+	trimmed := strings.TrimSpace(input)
+	if !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, " ") {
+		return ""
+	}
+	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+	var matches []string
+	for _, c := range BuiltinCommands {
+		if prefix == "" || strings.HasPrefix(c.Name, prefix) {
+			matches = append(matches, "/"+c.Name)
+		}
+	}
+	if len(matches) == 0 {
+		return ""
+	}
+	return "Commands: " + strings.Join(matches, "  ")
+}
+
+================================================
+FILE: internal/ui/commands_test.go
+================================================
+package ui
+
+import (
+	"context"
+	"iter"
+	"strings"
+	"testing"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+)
+
+func noopStream(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+	return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+}
+
+func TestParseInput(t *testing.T) {
+	cases := []struct {
+		in      string
+		kind    InputKind
+		command string
+		args    string
+	}{
+		{"hello world", InputPrompt, "", ""},
+		{"/model gemini-2.5-flash", InputSlash, "model", "gemini-2.5-flash"},
+		{"/COMPACT focus on tests", InputSlash, "compact", "focus on tests"},
+		{"!git status", InputBashContext, "git status", ""},
+		{"!!ls -la", InputBashExcluded, "ls -la", ""},
+	}
+	for _, tc := range cases {
+		got := ParseInput(tc.in)
+		if got.Kind != tc.kind || got.Command != tc.command || got.Args != tc.args {
+			t.Fatalf("ParseInput(%q) = %+v, want kind=%v cmd=%q args=%q", tc.in, got, tc.kind, tc.command, tc.args)
+		}
+	}
+}
+
+func TestSlashCommands(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	// /model switch by index.
+	out := HandleSlashCommand(rt, "model", "2")
+	if out.Err != nil || rt.Model() != "gemini-2.5-flash" {
+		t.Fatalf("expected gemini-2.5-flash, got model=%q err=%v", rt.Model(), out.Err)
+	}
+
+	// /thinking switch.
+	out = HandleSlashCommand(rt, "thinking", "high")
+	if out.Err != nil || rt.ThinkingLevel() != llm.ThinkingHigh {
+		t.Fatalf("expected thinking high, got %q err=%v", rt.ThinkingLevel(), out.Err)
+	}
+
+	// /stats output.
+	out = HandleSlashCommand(rt, "stats", "")
+	if out.Err != nil || !strings.Contains(out.Notice, "gemini-2.5-flash") {
+		t.Fatalf("unexpected /stats output: %+v", out)
+	}
+
+	// /clear starts a new session.
+	prevID := rt.Store().ID()
+	out = HandleSlashCommand(rt, "clear", "")
+	if out.Err != nil || out.Action != ActionReloadHistory || rt.Store().ID() == prevID {
+		t.Fatalf("expected new session on /clear, got %+v", out)
+	}
+}
+
+================================================
+FILE: internal/ui/styles.go
+================================================
+package ui
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"google.golang.org/genai"
+)
+
+type themeStyles struct {
+	headerBar     lipgloss.Style
+	headerBrand   lipgloss.Style
+	headerMeta    lipgloss.Style
+	footerBar     lipgloss.Style
+	footerAccent  lipgloss.Style
+	footerDim     lipgloss.Style
+	userLabel     lipgloss.Style
+	userBlock     lipgloss.Style
+	assistLabel   lipgloss.Style
+	thoughtHeader lipgloss.Style
+	thoughtBody   lipgloss.Style
+	codeBlock     lipgloss.Style
+	heading       lipgloss.Style
+	toolBorder    lipgloss.Style
+	toolName      lipgloss.Style
+	toolArg       lipgloss.Style
+	toolOK        lipgloss.Style
+	toolErr       lipgloss.Style
+	toolRun       lipgloss.Style
+	toolOutput    lipgloss.Style
+	bashBorder    lipgloss.Style
+	bashLabel     lipgloss.Style
+	diffAdd       lipgloss.Style
+	diffDel       lipgloss.Style
+	diffCtx       lipgloss.Style
+	systemNotice  lipgloss.Style
+	errorNotice   lipgloss.Style
+	compactNotice lipgloss.Style
+	composerIdle  lipgloss.Style
+	composerBusy  lipgloss.Style
+	statusLine    lipgloss.Style
+	dim           lipgloss.Style
+}
+
+func defaultStyles() themeStyles {
+	accent := lipgloss.Color("39")    // bright cyan-blue
+	subtle := lipgloss.Color("242")   // muted gray
+	border := lipgloss.Color("238")   // dark gray border
+	green := lipgloss.Color("78")     // soft green
+	red := lipgloss.Color("203")      // soft red
+	amber := lipgloss.Color("214")    // amber/yellow
+	purple := lipgloss.Color("141")   // soft lavender for thoughts
+	surface := lipgloss.Color("235")  // subtle dark background
+	textBright := lipgloss.Color("255")
+
+	return themeStyles{
+		headerBar: lipgloss.NewStyle().
+			Background(surface).
+			Foreground(textBright).
+			Padding(0, 1),
+		headerBrand: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(accent),
+		headerMeta: lipgloss.NewStyle().
+			Foreground(subtle),
+		footerBar: lipgloss.NewStyle().
+			Background(surface).
+			Foreground(subtle).
+			Padding(0, 1),
+		footerAccent: lipgloss.NewStyle().
+			Foreground(accent).
+			Bold(true),
+		footerDim: lipgloss.NewStyle().
+			Foreground(subtle),
+		userLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(accent),
+		userBlock: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(accent).
+			PaddingLeft(1),
+		assistLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(green),
+		thoughtHeader: lipgloss.NewStyle().
+			Foreground(purple).
+			Italic(true),
+		thoughtBody: lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, false, false, true).
+			BorderForeground(purple).
+			Foreground(subtle).
+			Italic(true).
+			PaddingLeft(1),
+		codeBlock: lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, false, false, true).
+			BorderForeground(border).
+			Foreground(lipgloss.Color("252")).
+			PaddingLeft(1),
+		heading: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(textBright),
+		toolBorder: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(border).
+			Padding(0, 1),
+		toolName: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(accent),
+		toolArg: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("250")),
+		toolOK: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(green),
+		toolErr: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(red),
+		toolRun: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(amber),
+		toolOutput: lipgloss.NewStyle().
+			Foreground(lipgloss.Color("248")),
+		bashBorder: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(amber).
+			Padding(0, 1),
+		bashLabel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(amber),
+		diffAdd: lipgloss.NewStyle().
+			Foreground(green),
+		diffDel: lipgloss.NewStyle().
+			Foreground(red),
+		diffCtx: lipgloss.NewStyle().
+			Foreground(subtle),
+		systemNotice: lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, false, false, true).
+			BorderForeground(subtle).
+			Foreground(lipgloss.Color("250")).
+			PaddingLeft(1),
+		errorNotice: lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder(), false, false, false, true).
+			BorderForeground(red).
+			Foreground(red).
+			PaddingLeft(1),
+		compactNotice: lipgloss.NewStyle().
+			Border(lipgloss.NormalBorder(), false, false, false, true).
+			BorderForeground(amber).
+			Foreground(amber).
+			PaddingLeft(1),
+		composerIdle: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(accent).
+			Padding(0, 1),
+		composerBusy: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(border).
+			Padding(0, 1),
+		statusLine: lipgloss.NewStyle().
+			Foreground(amber).
+			Padding(0, 1),
+		dim: lipgloss.NewStyle().
+			Foreground(subtle),
+	}
+}
+
+func formatTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+// formatToolCallArg extracts a concise 1-line argument summary for a FunctionCall header.
+func formatToolCallArg(call *genai.FunctionCall) string {
+	if call == nil {
+		return ""
+	}
+	m := call.Args
+	switch call.Name {
+	case "read":
+		p, _ := m["path"].(string)
+		var extra []string
+		if v, ok := m["offset"]; ok {
+			extra = append(extra, fmt.Sprintf("offset=%v", v))
+		}
+		if v, ok := m["limit"]; ok {
+			extra = append(extra, fmt.Sprintf("limit=%v", v))
+		}
+		if len(extra) > 0 {
+			return fmt.Sprintf("%s (%s)", p, strings.Join(extra, ", "))
+		}
+		return p
+	case "write", "edit":
+		p, _ := m["path"].(string)
+		return p
+	case "bash":
+		cmd, _ := m["command"].(string)
+		return truncateOneLine(cmd, 90)
+	default:
+		b, _ := json.Marshal(m)
+		return truncateOneLine(string(b), 80)
+	}
+}
+
+func truncateOneLine(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
+func (st themeStyles) renderDiff(diff string, maxLines int, expanded bool) string {
+	lines := strings.Split(strings.TrimRight(diff, "\n"), "\n")
+	truncated := 0
+	if !expanded && maxLines > 0 && len(lines) > maxLines {
+		truncated = len(lines) - maxLines
+		lines = lines[:maxLines]
+	}
+	out := make([]string, 0, len(lines)+1)
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "+"):
+			out = append(out, st.diffAdd.Render(line))
+		case strings.HasPrefix(line, "-"):
+			out = append(out, st.diffDel.Render(line))
+		default:
+			out = append(out, st.diffCtx.Render(line))
+		}
+	}
+	if truncated > 0 {
+		out = append(out, st.dim.Render(fmt.Sprintf("... (%d more diff lines; Ctrl+O to expand)", truncated)))
+	}
+	return strings.Join(out, "\n")
+}
+
+func (st themeStyles) renderSnippet(text string, maxLines int, expanded bool) string {
+	text = strings.TrimRight(text, "\n")
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	if !expanded && maxLines > 0 && len(lines) > maxLines {
+		hidden := len(lines) - maxLines
+		lines = lines[len(lines)-maxLines:]
+		head := st.dim.Render(fmt.Sprintf("... (%d earlier lines hidden; Ctrl+O to expand)", hidden))
+		return head + "\n" + st.toolOutput.Render(strings.Join(lines, "\n"))
+	}
+	return st.toolOutput.Render(strings.Join(lines, "\n"))
+}
+
+// renderMarkdownLight applies lightweight terminal styling to assistant prose and fenced code blocks
+// without heavy external markdown renderer dependencies.
+func (st themeStyles) renderMarkdownLight(text string, width int) string {
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	var (
+		out      []string
+		inCode   bool
+		codeBuf  []string
+		codeLang string
+	)
+
+	flushCode := func() {
+		if len(codeBuf) == 0 && !inCode {
+			return
+		}
+		header := ""
+		if codeLang != "" {
+			header = st.dim.Render("```"+codeLang) + "\n"
+		}
+		block := st.codeBlock.Width(max(20, width-2)).Render(header + strings.Join(codeBuf, "\n"))
+		out = append(out, block)
+		codeBuf = nil
+		codeLang = ""
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if !inCode {
+				inCode = true
+				codeLang = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+			} else {
+				inCode = false
+				flushCode()
+			}
+			continue
+		}
+		if inCode {
+			codeBuf = append(codeBuf, line)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			out = append(out, st.heading.Render(wrapLine(line, width)))
+			continue
+		}
+		out = append(out, wrapLine(line, width))
+	}
+	if inCode && len(codeBuf) > 0 {
+		flushCode()
+	}
+	return strings.Join(out, "\n")
+}
+
+func wrapLine(s string, width int) string {
+	if width <= 10 || len(s) <= width {
+		return s
+	}
+	return lipgloss.NewStyle().Width(width).Render(s)
+}
+
+================================================
+FILE: internal/ui/tui.go
+================================================
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"google.golang.org/genai"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+)
+
+// RunTUI launches the full-screen Bubble Tea interactive terminal interface.
+func RunTUI(rt *agent.Runtime, initialPrompt string) error {
+	m := newTUIModel(rt, initialPrompt)
+	p := tea.NewProgram(
+		m,
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
+	_, err := p.Run()
+	return err
+}
+
+// --- Transcript view items ---
+
+type chatItemKind int
+
+const (
+	itemUser chatItemKind = iota
+	itemAssistant
+	itemTool
+	itemBash
+	itemCompaction
+	itemNotice
+)
+
+type chatItem struct {
+	kind chatItemKind
+
+	// itemUser / itemAssistant / itemNotice
+	text      string
+	thought   string
+	streaming bool
+	isError   bool
+
+	// itemTool
+	toolKey    string
+	toolCall   *genai.FunctionCall
+	toolOutput string
+	toolDiff   string
+	toolDone   bool
+
+	// itemBash
+	bashCmd      string
+	bashExcluded bool
+	bashOutput   string
+	bashExitCode int
+	bashDone     bool
+	bashCancel   bool
+	bashTrunc    bool
+	bashSpill    string
+
+	// itemCompaction
+	compactSummary string
+	compactBefore  int
+	compactRead    []string
+	compactMod     []string
+}
+
+// --- Bubble Tea messages ---
+
+type agentEventMsg struct{ ev agent.Event }
+type runFinishedMsg struct{ err error }
+type tickStatusMsg time.Time
+
+func waitStreamMsg(ch <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func tickStatus() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+		return tickStatusMsg(t)
+	})
+}
+
+// --- TUI Model ---
+
+type tuiModel struct {
+	rt     *agent.Runtime
+	styles themeStyles
+
+	viewport viewport.Model
+	composer textarea.Model
+	spinner  spinner.Model
+
+	width  int
+	height int
+	ready  bool
+
+	items        []chatItem
+	showThinking bool
+	expandTools  bool
+	followTail   bool
+
+	running      bool
+	runLabel     string
+	runStartedAt time.Time
+	cancelRun    context.CancelFunc
+	streamCh     chan tea.Msg
+
+	history    []string
+	historyIdx int
+	draft      string
+
+	lastCtrlC     time.Time
+	initialPrompt string
+}
+
+func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
+	ta := textarea.New()
+	ta.Placeholder = "Ask anything... (/help for commands, !cmd for bash, Alt+Enter for newline)"
+	ta.Prompt = "› "
+	ta.ShowLineNumbers = false
+	ta.SetHeight(3)
+	ta.CharLimit = 0
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
+	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("242"))
+	// Disable textarea's default Enter so we handle Enter=submit and Alt+Enter/Ctrl+J=newline.
+	ta.KeyMap.InsertNewline.SetKeys("alt+enter", "ctrl+j")
+	ta.Focus()
+
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+
+	m := &tuiModel{
+		rt:            rt,
+		styles:        defaultStyles(),
+		composer:      ta,
+		spinner:       sp,
+		followTail:    true,
+		historyIdx:    -1,
+		initialPrompt: strings.TrimSpace(initialPrompt),
+	}
+	m.loadItemsFromStore()
+	return m
+}
+
+func (m *tuiModel) Init() tea.Cmd {
+	cmds := []tea.Cmd{textarea.Blink}
+	if m.initialPrompt != "" {
+		prompt := m.initialPrompt
+		m.initialPrompt = ""
+		cmds = append(cmds, func() tea.Msg {
+			return submitInitialMsg(prompt)
+		})
+	}
+	return tea.Batch(cmds...)
+}
+
+type submitInitialMsg string
+
+func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.resizeLayout()
+		m.refreshViewport()
+		return m, nil
+
+	case submitInitialMsg:
+		return m, m.handleUserSubmit(string(msg))
+
+	case spinner.TickMsg:
+		if !m.running {
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+
+	case tickStatusMsg:
+		if !m.running {
+			return m, nil
+		}
+		return m, tickStatus()
+
+	case agentEventMsg:
+		m.applyAgentEvent(msg.ev)
+		m.refreshViewport()
+		if m.streamCh != nil {
+			return m, waitStreamMsg(m.streamCh)
+		}
+		return m, nil
+
+	case runFinishedMsg:
+		m.running = false
+		m.runLabel = ""
+		m.cancelRun = nil
+		m.streamCh = nil
+		// Mark any still-streaming assistant bubble finished.
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemAssistant && m.items[i].streaming {
+				m.items[i].streaming = false
+				break
+			}
+		}
+		if msg.err != nil && errors.Is(msg.err, context.Canceled) {
+			m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+		}
+		m.composer.Focus()
+		m.refreshViewport()
+		return m, nil
+
+	case tea.MouseMsg:
+		var cmd tea.Cmd
+		m.viewport, cmd = m.viewport.Update(msg)
+		m.followTail = m.viewport.AtBottom()
+		return m, cmd
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	var cmd tea.Cmd
+	if !m.running {
+		m.composer, cmd = m.composer.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		if m.running && m.cancelRun != nil {
+			m.cancelRun()
+			return m, nil
+		}
+		if strings.TrimSpace(m.composer.Value()) != "" {
+			m.composer.Reset()
+			m.historyIdx = -1
+			return m, nil
+		}
+		if time.Since(m.lastCtrlC) < 2*time.Second {
+			return m, tea.Quit
+		}
+		m.lastCtrlC = time.Now()
+		return m, nil
+
+	case "ctrl+d":
+		if !m.running && strings.TrimSpace(m.composer.Value()) == "" {
+			return m, tea.Quit
+		}
+		return m, nil
+
+	case "esc":
+		if m.running && m.cancelRun != nil {
+			m.cancelRun()
+			return m, nil
+		}
+		return m, nil
+
+	case "ctrl+t":
+		m.showThinking = !m.showThinking
+		m.refreshViewport()
+		return m, nil
+
+	case "ctrl+o":
+		m.expandTools = !m.expandTools
+		m.refreshViewport()
+		return m, nil
+
+	case "pgup", "ctrl+u":
+		m.viewport.HalfViewUp()
+		m.followTail = m.viewport.AtBottom()
+		return m, nil
+
+	case "pgdown":
+		m.viewport.HalfViewDown()
+		m.followTail = m.viewport.AtBottom()
+		return m, nil
+
+	case "enter":
+		if m.running {
+			return m, nil
+		}
+		raw := strings.TrimSpace(m.composer.Value())
+		if raw == "" {
+			return m, nil
+		}
+		m.composer.Reset()
+		m.historyIdx = -1
+		m.draft = ""
+		m.recordHistory(raw)
+		m.followTail = true
+		return m, m.handleUserSubmit(raw)
+
+	case "up":
+		if !m.running && m.composer.Line() == 0 && len(m.history) > 0 {
+			if m.historyIdx == -1 {
+				m.draft = m.composer.Value()
+				m.historyIdx = len(m.history) - 1
+			} else if m.historyIdx > 0 {
+				m.historyIdx--
+			}
+			m.composer.SetValue(m.history[m.historyIdx])
+			m.composer.CursorEnd()
+			return m, nil
+		}
+
+	case "down":
+		if !m.running && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
+			if m.historyIdx < len(m.history)-1 {
+				m.historyIdx++
+				m.composer.SetValue(m.history[m.historyIdx])
+			} else {
+				m.historyIdx = -1
+				m.composer.SetValue(m.draft)
+			}
+			m.composer.CursorEnd()
+			return m, nil
+		}
+	}
+
+	if m.running {
+		// Allow arrow scrolling while agent is working.
+		var cmd tea.Cmd
+		m.viewport, cmd = m.viewport.Update(msg)
+		m.followTail = m.viewport.AtBottom()
+		return m, cmd
+	}
+
+	var cmd tea.Cmd
+	m.composer, cmd = m.composer.Update(msg)
+	return m, cmd
+}
+
+func (m *tuiModel) recordHistory(entry string) {
+	if len(m.history) > 0 && m.history[len(m.history)-1] == entry {
+		return
+	}
+	m.history = append(m.history, entry)
+	if len(m.history) > 100 {
+		m.history = m.history[len(m.history)-100:]
+	}
+}
+
+func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
+	parsed := ParseInput(raw)
+
+	switch parsed.Kind {
+	case InputSlash:
+		outcome := HandleSlashCommand(m.rt, parsed.Command, parsed.Args)
+		switch outcome.Action {
+		case ActionQuit:
+			return tea.Quit
+		case ActionCompact:
+			return m.startCompaction(outcome.ArgText)
+		case ActionReloadHistory:
+			m.loadItemsFromStore()
+			if outcome.Notice != "" {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: outcome.Notice})
+			}
+			m.followTail = true
+			m.refreshViewport()
+			return nil
+		default:
+			if outcome.Err != nil {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: outcome.Err.Error(), isError: true})
+			} else if outcome.Notice != "" {
+				m.items = append(m.items, chatItem{kind: itemNotice, text: outcome.Notice})
+			}
+			m.refreshViewport()
+			return nil
+		}
+
+	case InputBashContext:
+		return m.startBash(parsed.Command, false)
+
+	case InputBashExcluded:
+		return m.startBash(parsed.Command, true)
+
+	default:
+		return m.startPrompt(parsed.Raw)
+	}
+}
+
+func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan tea.Msg, 128)
+
+	m.running = true
+	m.runLabel = label
+	m.runStartedAt = time.Now()
+	m.cancelRun = cancel
+	m.streamCh = ch
+	m.composer.Blur()
+
+	go func() {
+		defer close(ch)
+		err := fn(ctx, func(ev agent.Event) {
+			ch <- agentEventMsg{ev: ev}
+		})
+		ch <- runFinishedMsg{err: err}
+	}()
+
+	return tea.Batch(m.spinner.Tick, tickStatus(), waitStreamMsg(ch))
+}
+
+func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
+	m.items = append(m.items, chatItem{kind: itemUser, text: prompt})
+	m.refreshViewport()
+	return m.startAsyncRun("Thinking...", func(ctx context.Context, emit func(agent.Event)) error {
+		return m.rt.Prompt(ctx, prompt, emit)
+	})
+}
+
+func (m *tuiModel) startBash(command string, excluded bool) tea.Cmd {
+	return m.startAsyncRun("Running shell command...", func(ctx context.Context, emit func(agent.Event)) error {
+		_, err := m.rt.ExecBash(ctx, command, excluded, emit)
+		return err
+	})
+}
+
+func (m *tuiModel) startCompaction(instructions string) tea.Cmd {
+	return m.startAsyncRun("Compacting context...", func(ctx context.Context, emit func(agent.Event)) error {
+		_, err := m.rt.Compact(ctx, instructions, emit)
+		return err
+	})
+}
+
+func (m *tuiModel) ensureStreamingAssistant() *chatItem {
+	if n := len(m.items); n > 0 && m.items[n-1].kind == itemAssistant && m.items[n-1].streaming {
+		return &m.items[n-1]
+	}
+	m.items = append(m.items, chatItem{kind: itemAssistant, streaming: true})
+	return &m.items[len(m.items)-1]
+}
+
+func (m *tuiModel) applyAgentEvent(ev agent.Event) {
+	switch ev.Kind {
+	case agent.EventThoughtDelta:
+		m.runLabel = "Thinking..."
+		item := m.ensureStreamingAssistant()
+		item.thought += ev.Delta
+
+	case agent.EventTextDelta:
+		m.runLabel = "Responding..."
+		item := m.ensureStreamingAssistant()
+		item.text += ev.Delta
+
+	case agent.EventAssistantEnd:
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemAssistant && m.items[i].streaming {
+				m.items[i].streaming = false
+				break
+			}
+		}
+
+	case agent.EventToolStart:
+		if ev.FunctionCall != nil {
+			m.runLabel = fmt.Sprintf("Running %s...", ev.FunctionCall.Name)
+			m.items = append(m.items, chatItem{
+				kind:     itemTool,
+				toolKey:  ev.CallKey,
+				toolCall: ev.FunctionCall,
+			})
+		}
+
+	case agent.EventToolUpdate:
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
+				m.items[i].toolOutput = ev.Output
+				break
+			}
+		}
+
+	case agent.EventToolEnd:
+		m.runLabel = "Thinking..."
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
+				m.items[i].toolDone = true
+				if ev.ToolResult != nil {
+					m.items[i].toolOutput = ev.ToolResult.Output
+					m.items[i].toolDiff = ev.ToolResult.Diff
+				}
+				if ev.Err != nil {
+					m.items[i].isError = true
+					if m.items[i].toolOutput == "" {
+						m.items[i].toolOutput = ev.Err.Error()
+					}
+				}
+				break
+			}
+		}
+
+	case agent.EventBashStart:
+		m.items = append(m.items, chatItem{
+			kind:         itemBash,
+			bashCmd:      ev.Command,
+			bashExcluded: ev.ExcludeFromContext,
+		})
+
+	case agent.EventBashUpdate:
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemBash && !m.items[i].bashDone {
+				m.items[i].bashOutput = ev.Output
+				break
+			}
+		}
+
+	case agent.EventBashEnd:
+		for i := len(m.items) - 1; i >= 0; i-- {
+			if m.items[i].kind == itemBash && !m.items[i].bashDone {
+				m.items[i].bashDone = true
+				if ev.Bash != nil {
+					m.items[i].bashOutput = ev.Bash.Output
+					m.items[i].bashExitCode = ev.Bash.ExitCode
+					m.items[i].bashCancel = ev.Bash.Cancelled
+					m.items[i].bashTrunc = ev.Bash.Truncated
+					m.items[i].bashSpill = ev.Bash.FullOutputPath
+				}
+				if ev.Err != nil {
+					m.items[i].isError = true
+					m.items[i].bashOutput = ev.Err.Error()
+				}
+				break
+			}
+		}
+
+	case agent.EventCompactionStart:
+		m.runLabel = fmt.Sprintf("Compacting context (%s)...", ev.Reason)
+
+	case agent.EventCompactionEnd:
+		if ev.Err != nil {
+			m.items = append(m.items, chatItem{
+				kind:    itemNotice,
+				text:    "Compaction failed: " + ev.Err.Error(),
+				isError: true,
+			})
+		} else if ev.Compaction != nil {
+			m.items = append(m.items, chatItem{
+				kind:           itemCompaction,
+				compactSummary: ev.Compaction.Summary,
+				compactBefore:  ev.Compaction.TokensBefore,
+				compactRead:    ev.Compaction.ReadFiles,
+				compactMod:     ev.Compaction.ModifiedFiles,
+			})
+		}
+
+	case agent.EventError:
+		if ev.Err != nil {
+			m.items = append(m.items, chatItem{
+				kind:    itemNotice,
+				text:    ev.Err.Error(),
+				isError: true,
+			})
+		}
+	}
+}
+
+// loadItemsFromStore reconstructs visual transcript cards from a new or resumed session.
+func (m *tuiModel) loadItemsFromStore() {
+	m.items = nil
+	entries := m.rt.Store().Entries()
+	toolIndexByID := make(map[string]int)
+	pendingToolIndices := make([]int, 0)
+
+	for _, e := range entries {
+		switch e.Type {
+		case session.EntryContent:
+			if e.Content == nil {
+				continue
+			}
+			switch e.Content.Role {
+			case genai.RoleUser:
+				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+					for _, fr := range responses {
+						idx := -1
+						if fr.ID != "" {
+							if found, ok := toolIndexByID[fr.ID]; ok {
+								idx = found
+							}
+						}
+						if idx == -1 {
+							for pIdx, itemIdx := range pendingToolIndices {
+								if m.items[itemIdx].toolCall != nil && m.items[itemIdx].toolCall.Name == fr.Name {
+									idx = itemIdx
+									pendingToolIndices = append(pendingToolIndices[:pIdx], pendingToolIndices[pIdx+1:]...)
+									break
+								}
+							}
+						}
+						if idx >= 0 {
+							if out, ok := fr.Response["output"].(string); ok {
+								m.items[idx].toolOutput = out
+							} else if errMsg, ok := fr.Response["error"].(string); ok {
+								m.items[idx].toolOutput = errMsg
+								m.items[idx].isError = true
+							} else if b, err := json.Marshal(fr.Response); err == nil {
+								m.items[idx].toolOutput = string(b)
+							}
+						}
+					}
+				}
+				if text := llm.ContentText(e.Content); text != "" {
+					m.items = append(m.items, chatItem{kind: itemUser, text: text})
+				}
+
+			case genai.RoleModel:
+				thought := llm.ContentThoughts(e.Content)
+				text := llm.ContentText(e.Content)
+				if thought != "" || text != "" {
+					m.items = append(m.items, chatItem{
+						kind:    itemAssistant,
+						thought: thought,
+						text:    text,
+					})
+				}
+				for _, call := range llm.ContentFunctionCalls(e.Content) {
+					idx := len(m.items)
+					if call.ID != "" {
+						toolIndexByID[call.ID] = idx
+					}
+					pendingToolIndices = append(pendingToolIndices, idx)
+					m.items = append(m.items, chatItem{
+						kind:     itemTool,
+						toolKey:  call.ID,
+						toolCall: call,
+						toolDone: true,
+					})
+				}
+			}
+
+		case session.EntryBash:
+			if e.Bash != nil {
+				m.items = append(m.items, chatItem{
+					kind:         itemBash,
+					bashCmd:      e.Bash.Command,
+					bashExcluded: e.Bash.ExcludeFromContext,
+					bashOutput:   e.Bash.Output,
+					bashExitCode: e.Bash.ExitCode,
+					bashDone:     true,
+					bashCancel:   e.Bash.Cancelled,
+					bashTrunc:    e.Bash.Truncated,
+					bashSpill:    e.Bash.FullOutputPath,
+				})
+			}
+
+		case session.EntryCompaction:
+			if e.Compaction != nil {
+				m.items = append(m.items, chatItem{
+					kind:           itemCompaction,
+					compactSummary: e.Compaction.Summary,
+					compactBefore:  e.Compaction.TokensBefore,
+					compactRead:    e.Compaction.ReadFiles,
+					compactMod:     e.Compaction.ModifiedFiles,
+				})
+			}
+		}
+	}
+}
+
+func (m *tuiModel) resizeLayout() {
+	const (
+		headerHeight   = 1
+		footerHeight   = 1
+		statusHeight   = 1
+		composerHeight = 5 // 3 inner lines + 2 rounded border lines
+	)
+	vpHeight := max(4, m.height-headerHeight-footerHeight-statusHeight-composerHeight)
+	vpWidth := max(20, m.width)
+
+	if !m.ready {
+		m.viewport = viewport.New(vpWidth, vpHeight)
+		m.viewport.MouseWheelEnabled = true
+		m.ready = true
+	} else {
+		m.viewport.Width = vpWidth
+		m.viewport.Height = vpHeight
+	}
+	m.composer.SetWidth(max(16, m.width-4))
+}
+
+func (m *tuiModel) refreshViewport() {
+	if !m.ready {
+		return
+	}
+	content := m.renderTranscript()
+	m.viewport.SetContent(content)
+	if m.followTail {
+		m.viewport.GotoBottom()
+	}
+}
+
+func (m *tuiModel) renderTranscript() string {
+	contentWidth := max(24, m.width-2)
+	if len(m.items) == 0 {
+		welcome := strings.Join([]string{
+			m.styles.heading.Render("pi-go · minimal Gemini coding agent"),
+			m.styles.dim.Render("Tools: read, write, edit, bash"),
+			m.styles.dim.Render("Type a prompt, /help for commands, or !<cmd> to run bash."),
+		}, "\n")
+		return "\n" + lipgloss.NewStyle().Padding(0, 1).Render(welcome)
+	}
+
+	blocks := make([]string, 0, len(m.items))
+	for _, it := range m.items {
+		if rendered := m.renderItem(it, contentWidth); rendered != "" {
+			blocks = append(blocks, rendered)
+		}
+	}
+	return lipgloss.NewStyle().Padding(0, 1).Render(strings.Join(blocks, "\n\n"))
+}
+
+func (m *tuiModel) renderItem(it chatItem, width int) string {
+	switch it.kind {
+	case itemUser:
+		body := wrapLine(it.text, max(20, width-4))
+		return m.styles.userBlock.Render(m.styles.userLabel.Render("you") + "\n" + body)
+
+	case itemAssistant:
+		var sections []string
+		sections = append(sections, m.styles.assistLabel.Render("gemini"))
+		if it.thought != "" {
+			if m.showThinking {
+				sections = append(sections, m.styles.thoughtHeader.Render("thinking"))
+				sections = append(sections, m.styles.thoughtBody.Render(wrapLine(strings.TrimSpace(it.thought), max(20, width-4))))
+			} else {
+				sections = append(sections, m.styles.thoughtHeader.Render(
+					fmt.Sprintf("[thinking · %d chars · Ctrl+T to show]", len(it.thought)),
+				))
+			}
+		}
+		if it.text != "" {
+			sections = append(sections, m.styles.renderMarkdownLight(it.text, max(20, width-2)))
+		}
+		return strings.Join(sections, "\n")
+
+	case itemTool:
+		status := m.styles.toolRun.Render(m.spinner.View())
+		if it.toolDone {
+			if it.isError {
+				status = m.styles.toolErr.Render("✗")
+			} else {
+				status = m.styles.toolOK.Render("✓")
+			}
+		}
+		toolName := ""
+		if it.toolCall != nil {
+			toolName = it.toolCall.Name
+		}
+		header := fmt.Sprintf("%s %s %s",
+			status,
+			m.styles.toolName.Render(toolName),
+			m.styles.toolArg.Render(formatToolCallArg(it.toolCall)),
+		)
+		var body string
+		switch {
+		case it.toolDiff != "":
+			body = m.styles.renderDiff(it.toolDiff, 24, m.expandTools)
+		case it.toolOutput != "":
+			if it.isError {
+				body = m.styles.diffDel.Render(wrapLine(strings.TrimSpace(it.toolOutput), max(20, width-6)))
+			} else {
+				maxLines := 10
+				if toolName == "read" && !m.expandTools {
+					maxLines = 6
+				}
+				body = m.styles.renderSnippet(it.toolOutput, maxLines, m.expandTools)
+			}
+		}
+		inner := header
+		if body != "" {
+			inner += "\n" + body
+		}
+		return m.styles.toolBorder.Width(max(24, width-2)).Render(inner)
+
+	case itemBash:
+		prefix := "!"
+		scopeNote := "in context"
+		if it.bashExcluded {
+			prefix = "!!"
+			scopeNote = "local only"
+		}
+		status := m.styles.toolRun.Render(m.spinner.View())
+		if it.bashDone {
+			switch {
+			case it.isError || it.bashExitCode != 0:
+				status = m.styles.toolErr.Render(fmt.Sprintf("exit %d", it.bashExitCode))
+			case it.bashCancel:
+				status = m.styles.toolRun.Render("cancelled")
+			default:
+				status = m.styles.toolOK.Render("✓")
+			}
+		}
+		header := fmt.Sprintf("%s %s %s  %s",
+			status,
+			m.styles.bashLabel.Render(prefix),
+			m.styles.toolArg.Render(it.bashCmd),
+			m.styles.dim.Render("("+scopeNote+")"),
+		)
+		inner := header
+		if it.bashOutput != "" {
+			inner += "\n" + m.styles.renderSnippet(it.bashOutput, 14, m.expandTools)
+		}
+		if it.bashTrunc && it.bashSpill != "" {
+			inner += "\n" + m.styles.dim.Render("Full output: "+it.bashSpill)
+		}
+		return m.styles.bashBorder.Width(max(24, width-2)).Render(inner)
+
+	case itemCompaction:
+		title := fmt.Sprintf("Context compacted (~%s tokens summarized)", formatTokens(it.compactBefore))
+		var lines []string
+		lines = append(lines, title)
+		if len(it.compactMod) > 0 {
+			lines = append(lines, "Modified: "+strings.Join(it.compactMod, ", "))
+		}
+		if len(it.compactRead) > 0 {
+			lines = append(lines, "Read: "+strings.Join(it.compactRead, ", "))
+		}
+		if m.expandTools && it.compactSummary != "" {
+			lines = append(lines, "", it.compactSummary)
+		} else {
+			lines = append(lines, "Press Ctrl+O to view full checkpoint summary.")
+		}
+		return m.styles.compactNotice.Render(strings.Join(lines, "\n"))
+
+	case itemNotice:
+		body := wrapLine(it.text, max(20, width-4))
+		if it.isError {
+			return m.styles.errorNotice.Render("error: " + body)
+		}
+		return m.styles.systemNotice.Render(body)
+	}
+	return ""
+}
+
+func (m *tuiModel) View() string {
+	if !m.ready {
+		return "Initializing pi-go..."
+	}
+
+	stats := m.rt.Stats()
+
+	// 1. Header bar.
+	cwdShort := filepath.ToSlash(stats.CWD)
+	if maxCWD := max(16, m.width-34); len(cwdShort) > maxCWD {
+		cwdShort = "..." + cwdShort[len(cwdShort)-maxCWD+3:]
+	}
+	headerLeft := m.styles.headerBrand.Render("pi-go") + "  " + m.styles.headerMeta.Render(cwdShort)
+	headerRight := m.styles.headerMeta.Render("session:" + stats.SessionID)
+	headerGap := max(1, m.width-lipgloss.Width(headerLeft)-lipgloss.Width(headerRight)-2)
+	header := m.styles.headerBar.Width(m.width).Render(headerLeft + strings.Repeat(" ", headerGap) + headerRight)
+
+	// 2. Status / hint line.
+	var statusText string
+	switch {
+	case m.running:
+		elapsed := time.Since(m.runStartedAt).Round(time.Second)
+		statusText = m.styles.statusLine.Render(
+			fmt.Sprintf("%s %s (%s)  ·  Esc to cancel", m.spinner.View(), m.runLabel, elapsed),
+		)
+	case time.Since(m.lastCtrlC) < 2*time.Second:
+		statusText = m.styles.statusLine.Render("Press Ctrl+C again to quit.")
+	default:
+		if hints := SlashHints(m.composer.Value()); hints != "" {
+			statusText = m.styles.dim.Padding(0, 1).Render(hints)
+		} else if !m.followTail {
+			statusText = m.styles.dim.Padding(0, 1).Render("↑ scrolled up (PgDn or scroll down to follow live output)")
+		} else {
+			statusText = " "
+		}
+	}
+
+	// 3. Composer box.
+	boxStyle := m.styles.composerIdle
+	if m.running {
+		boxStyle = m.styles.composerBusy
+	}
+	composerBox := boxStyle.Width(max(20, m.width-2)).Render(m.composer.View())
+
+	// 4. Footer bar.
+	ctxPct := 0.0
+	if stats.ContextWindow > 0 {
+		ctxPct = float64(stats.ContextTokens) * 100 / float64(stats.ContextWindow)
+	}
+	footerLeft := m.styles.footerAccent.Render(stats.Model) +
+		m.styles.footerDim.Render(fmt.Sprintf(" · think:%s", stats.ThinkingLevel))
+	footerMid := m.styles.footerDim.Render(
+		fmt.Sprintf("ctx %s/%s (%.1f%%) · tok %s",
+			formatTokens(stats.ContextTokens),
+			formatTokens(stats.ContextWindow),
+			ctxPct,
+			formatTokens(stats.TotalUsage.TotalTokens),
+		),
+	)
+	footerRight := m.styles.footerDim.Render("Ctrl+T think · Ctrl+O expand · /help")
+
+	footerContent := footerLeft + "   " + footerMid
+	gap := m.width - lipgloss.Width(footerContent) - lipgloss.Width(footerRight) - 2
+	if gap >= 2 {
+		footerContent += strings.Repeat(" ", gap) + footerRight
+	}
+	footer := m.styles.footerBar.Width(m.width).Render(footerContent)
+
+	return lipgloss.JoinVertical(
+		lipgloss.Left,
+		header,
+		m.viewport.View(),
+		statusText,
+		composerBox,
+		footer,
+	)
+}
+
+================================================
+FILE: README.md
+================================================
+# pi-go
+
+An ultra-clean, all-in-one Go coding agent refactored from `pi-coding-agent` for Gemini models.
+
+Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.dev/google.golang.org/genai) SDK (storing native `*genai.Content` directly in JSONL sessions so `thoughtSignature` preservation comes for free) and Charm's Bubble Tea TUI.
+
+## Architecture
+
+```text
+cmd/pi/main.go               CLI flags, env config, TUI bootstrap
+internal/
+├── llm/                     Layer 1: Thin google.golang.org/genai streaming helper & model catalog
+│   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers
+│   └── models.go            Gemini 2.5 (thinkingBudget) & 3.x (thinkingLevel) configs
+├── tool/                    Layer 2: Tool interface, Registry, truncation, and 4 built-in tools
+│   ├── tool.go              Tool interface, GenAITools() declarations, per-file mutex
+│   ├── truncate.go          Head/tail line+byte truncation (2000 lines / 50KB) + temp spill
+│   ├── read.go              Streaming file reader with offset/limit and continuation hints
+│   ├── write.go             File creation/overwrite with automatic parent directory creation
+│   ├── edit.go              Batch disjoint exact+fuzzy replacements, BOM/CRLF preservation, diff
+│   └── bash.go              Cross-platform bash (Git Bash on Windows, /bin/bash on Unix), live streaming
+├── session/                 Layer 3: Append-only JSONL persistence (native genai.Content) & compaction
+│   ├── store.go             JSONL session store, -c continue latest, --session resume, listing
+│   └── compaction.go        Token estimation, turn-safe cut points, file tracking, LLM checkpointing
+├── agent/                   Layer 4: Core ReAct loop, Hooks middleware, and session runtime
+│   ├── prompt.go            Structured system prompt builder
+│   └── agent.go             Runtime: streaming turns, tool execution, auto-compaction, !bash escape
+└── ui/                      Layer 5: Bubble Tea interactive TUI
+    ├── tui.go               Full-screen TUI (streaming, diffs, collapsible thoughts, footer)
+    ├── commands.go          Slash commands (/model, /thinking, /compact, /clear, /sessions, /resume) + !cmd
+    └── styles.go            Lipgloss theme, diff highlighter, light markdown formatter
+```
+
+## Quick Start
+
+```bash
+export GEMINI_API_KEY="your-key"
+go build -o pi ./cmd/pi
+./pi
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:GEMINI_API_KEY = "your-key"
+go build -o pi.exe ./cmd/pi
+.\pi.exe
+```
+
+## Usage
+
+- `pi` — start a new session in the current directory
+- `pi -c` — continue the most recent session for this directory
+- `pi -s <id|prefix|path>` — resume a specific session
+- `pi -m gemini-3-pro-preview --thinking high` — choose model and thinking level
+- `pi "explain internal/agent/agent.go"` — open TUI with an initial prompt
+
+### Slash Commands & Shell Escapes
+
+- `/help` — show commands and keybindings
+- `/model [index|id]` — list or switch Gemini model (any valid Gemini model ID works)
+- `/thinking [off|minimal|low|medium|high]` — adjust reasoning effort
+- `/compact [instructions]` — manually compact older conversation turns into a structured summary
+- `/clear` or `/new` — start a fresh session
+- `/sessions` / `/resume <index|id>` — list and switch between saved sessions
+- `/stats` — show context window usage, cumulative tokens, and session file path
+- `/quit` — exit
+- `!<command>` — run a bash command and include its output in the LLM context
+- `!!<command>` — run a bash command locally without sending its output to the LLM
+
+### TUI Keybindings
+
+- `Enter` — submit prompt (`Alt+Enter` or `Ctrl+J` for newline)
+- `Up` / `Down` — browse prompt history
+- `PgUp` / `PgDn` / Mouse wheel — scroll transcript
+- `Ctrl+T` — toggle thinking blocks
+- `Ctrl+O` — toggle full tool outputs & diffs
+- `Esc` / `Ctrl+C` — cancel active generation or shell command (double `Ctrl+C` when idle quits)
+
+## Customizing
+
+- **Add a tool**: implement `tool.Tool` and register it on `tool.Registry`.
+- **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
+

@@ -1,0 +1,313 @@
+package ui
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+)
+
+// InputKind classifies raw user input from the interactive prompt.
+type InputKind int
+
+const (
+	InputPrompt InputKind = iota
+	InputSlash
+	InputBashContext  // !cmd  (included in LLM context)
+	InputBashExcluded // !!cmd (local only, excluded from LLM context)
+)
+
+// ParsedInput represents parsed user input.
+type ParsedInput struct {
+	Kind    InputKind
+	Command string // Slash command name (lowercase) or bash command text
+	Args    string // Raw argument string for slash commands
+	Raw     string
+}
+
+// ParseInput inspects user input for !cmd, !!cmd, /slash commands, or ordinary prompts.
+func ParseInput(raw string) ParsedInput {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(trimmed, "!!"):
+		cmd := strings.TrimSpace(strings.TrimPrefix(trimmed, "!!"))
+		if cmd != "" {
+			return ParsedInput{Kind: InputBashExcluded, Command: cmd, Raw: raw}
+		}
+	case strings.HasPrefix(trimmed, "!"):
+		cmd := strings.TrimSpace(strings.TrimPrefix(trimmed, "!"))
+		if cmd != "" {
+			return ParsedInput{Kind: InputBashContext, Command: cmd, Raw: raw}
+		}
+	case strings.HasPrefix(trimmed, "/"):
+		body := strings.TrimPrefix(trimmed, "/")
+		fields := strings.SplitN(body, " ", 2)
+		name := strings.ToLower(strings.TrimSpace(fields[0]))
+		args := ""
+		if len(fields) > 1 {
+			args = strings.TrimSpace(fields[1])
+		}
+		return ParsedInput{Kind: InputSlash, Command: name, Args: args, Raw: raw}
+	}
+	return ParsedInput{Kind: InputPrompt, Raw: trimmed}
+}
+
+// SlashCommandInfo describes a built-in slash command for /help and autocomplete hints.
+type SlashCommandInfo struct {
+	Name        string
+	Usage       string
+	Description string
+}
+
+// BuiltinCommands lists all supported slash commands.
+var BuiltinCommands = []SlashCommandInfo{
+	{Name: "help", Usage: "/help", Description: "Show commands and keybindings"},
+	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model"},
+	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort"},
+	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context"},
+	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
+	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
+	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
+	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session"},
+	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
+	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
+}
+
+// CommandAction specifies what the TUI should do after handling a slash command.
+type CommandAction int
+
+const (
+	ActionNone CommandAction = iota
+	ActionCompact
+	ActionReloadHistory
+	ActionQuit
+)
+
+// CommandOutcome is the result of executing a synchronous slash command.
+type CommandOutcome struct {
+	Action  CommandAction
+	Notice  string
+	Err     error
+	ArgText string // e.g. custom instructions for ActionCompact
+}
+
+// HandleSlashCommand executes a built-in slash command against rt.
+func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
+	switch name {
+	case "help", "?":
+		return CommandOutcome{Notice: formatHelpText()}
+
+	case "quit", "exit", "q":
+		return CommandOutcome{Action: ActionQuit}
+
+	case "clear", "new":
+		if err := rt.NewSession(); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Started fresh session %s.", rt.Store().ID()),
+		}
+
+	case "model":
+		if args == "" {
+			return CommandOutcome{Notice: formatModelList(rt.Model())}
+		}
+		target := args
+		if idx, err := strconv.Atoi(args); err == nil && idx >= 1 && idx <= len(llm.DefaultGeminiModels) {
+			target = llm.DefaultGeminiModels[idx-1].ID
+		}
+		if err := rt.SetModel(target); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		info := llm.LookupModel(target)
+		return CommandOutcome{
+			Notice: fmt.Sprintf("Switched model to %s (context window: %s tokens).", info.ID, formatTokens(info.ContextWindow)),
+		}
+
+	case "thinking":
+		if args == "" {
+			var opts []string
+			for _, lvl := range llm.ValidThinkingLevels {
+				opts = append(opts, string(lvl))
+			}
+			return CommandOutcome{
+				Notice: fmt.Sprintf("Current thinking level: %s\nAvailable: %s\nUsage: /thinking <level>",
+					rt.ThinkingLevel(), strings.Join(opts, ", ")),
+			}
+		}
+		lvl, ok := llm.ParseThinkingLevel(args)
+		if !ok {
+			return CommandOutcome{Err: fmt.Errorf("invalid thinking level %q (use: off, minimal, low, medium, high)", args)}
+		}
+		if err := rt.SetThinking(lvl); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{Notice: fmt.Sprintf("Thinking level set to %s.", lvl)}
+
+	case "compact":
+		return CommandOutcome{
+			Action:  ActionCompact,
+			ArgText: args,
+		}
+
+	case "sessions":
+		list, err := session.ListSessions(rt.CWD(), rt.SessionDir())
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if len(list) == 0 {
+			return CommandOutcome{Notice: "No saved sessions found for this directory yet."}
+		}
+		return CommandOutcome{Notice: formatSessionsList(list, rt.Store().ID())}
+
+	case "resume":
+		if args == "" {
+			list, err := session.ListSessions(rt.CWD(), rt.SessionDir())
+			if err != nil {
+				return CommandOutcome{Err: err}
+			}
+			if len(list) == 0 {
+				return CommandOutcome{Notice: "No saved sessions found for this directory."}
+			}
+			return CommandOutcome{Notice: formatSessionsList(list, rt.Store().ID()) + "\n\nRun /resume <index|id> to switch."}
+		}
+		path, err := resolveResumeTarget(rt.CWD(), rt.SessionDir(), args)
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if err := rt.SwitchSession(path); err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Resumed session %s (model: %s, thinking: %s).", rt.Store().ID(), rt.Model(), rt.ThinkingLevel()),
+		}
+
+	case "stats":
+		st := rt.Stats()
+		pct := 0.0
+		if st.ContextWindow > 0 {
+			pct = float64(st.ContextTokens) * 100 / float64(st.ContextWindow)
+		}
+		pathStr := st.SessionPath
+		if pathStr == "" {
+			pathStr = "(in-memory / --no-session)"
+		}
+		return CommandOutcome{
+			Notice: fmt.Sprintf(
+				"Session:  %s\nFile:     %s\nModel:    %s (thinking: %s)\nContext:  %s / %s (%.1f%%)\nUsage:    in=%s  out=%s  thought=%s  cached=%s  total=%s",
+				st.SessionID,
+				pathStr,
+				st.Model,
+				st.ThinkingLevel,
+				formatTokens(st.ContextTokens),
+				formatTokens(st.ContextWindow),
+				pct,
+				formatTokens(st.TotalUsage.InputTokens),
+				formatTokens(st.TotalUsage.OutputTokens),
+				formatTokens(st.TotalUsage.ThoughtTokens),
+				formatTokens(st.TotalUsage.CachedTokens),
+				formatTokens(st.TotalUsage.TotalTokens),
+			),
+		}
+
+	default:
+		return CommandOutcome{Err: fmt.Errorf("unknown command /%s (type /help for available commands)", name)}
+	}
+}
+
+func resolveResumeTarget(cwd, sessionDir, ref string) (string, error) {
+	if idx, err := strconv.Atoi(ref); err == nil && idx >= 1 {
+		list, lerr := session.ListSessions(cwd, sessionDir)
+		if lerr != nil {
+			return "", lerr
+		}
+		if idx <= len(list) {
+			return list[idx-1].Path, nil
+		}
+	}
+	return session.FindSession(cwd, sessionDir, ref)
+}
+
+func formatHelpText() string {
+	var sb strings.Builder
+	sb.WriteString("Commands:\n")
+	for _, c := range BuiltinCommands {
+		fmt.Fprintf(&sb, "  %-38s %s\n", c.Usage, c.Description)
+	}
+	sb.WriteString("\nShell escape:\n")
+	sb.WriteString("  !<command>                             Run bash command and include output in LLM context\n")
+	sb.WriteString("  !!<command>                            Run bash command locally (excluded from LLM context)\n")
+	sb.WriteString("\nKeybindings:\n")
+	sb.WriteString("  Enter                                  Send message\n")
+	sb.WriteString("  Alt+Enter / Ctrl+J                     Insert newline\n")
+	sb.WriteString("  Up / Down (on empty input)             Browse prompt history\n")
+	sb.WriteString("  PgUp / PgDn / Mouse Wheel              Scroll transcript\n")
+	sb.WriteString("  Ctrl+T                                 Toggle thinking display\n")
+	sb.WriteString("  Ctrl+O                                 Toggle full tool output / diffs\n")
+	sb.WriteString("  Esc / Ctrl+C                           Abort active generation or command (double Ctrl+C quits)\n")
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func formatModelList(current string) string {
+	var sb strings.Builder
+	sb.WriteString("Gemini models (use /model <index|id> — any Gemini model ID works):\n")
+	for i, m := range llm.DefaultGeminiModels {
+		marker := "  "
+		if strings.EqualFold(m.ID, current) {
+			marker = "* "
+		}
+		fmt.Fprintf(&sb, "%s%d. %-28s %s\n", marker, i+1, m.ID, m.Description)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func formatSessionsList(list []session.SessionSummary, currentID string) string {
+	var sb strings.Builder
+	sb.WriteString("Saved sessions for this directory (newest first):\n")
+	limit := min(len(list), 15)
+	for i := 0; i < limit; i++ {
+		s := list[i]
+		marker := "  "
+		if s.ID == currentID {
+			marker = "* "
+		}
+		preview := s.Preview
+		if preview == "" {
+			preview = "(empty)"
+		}
+		fmt.Fprintf(&sb, "%s%2d. %s  %s  (%d msgs)  %s\n",
+			marker,
+			i+1,
+			s.ID,
+			s.UpdatedAt.Local().Format("2006-01-02 15:04"),
+			s.MessageCount,
+			preview,
+		)
+	}
+	sb.WriteString("\nUse /resume <index|id> to switch.")
+	return sb.String()
+}
+
+// SlashHints returns matching slash command hints for the current input prefix.
+func SlashHints(input string) string {
+	trimmed := strings.TrimSpace(input)
+	if !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, " ") {
+		return ""
+	}
+	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+	var matches []string
+	for _, c := range BuiltinCommands {
+		if prefix == "" || strings.HasPrefix(c.Name, prefix) {
+			matches = append(matches, "/"+c.Name)
+		}
+	}
+	if len(matches) == 0 {
+		return ""
+	}
+	return "Commands: " + strings.Join(matches, "  ")
+}
