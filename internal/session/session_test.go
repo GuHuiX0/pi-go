@@ -257,3 +257,40 @@ func TestSummarizeLargeSessionFileHeadTail(t *testing.T) {
 		t.Fatalf("expected test file > %d bytes, got %d", sessionSummaryFullScanMaxBytes, list[0].FileSize)
 	}
 }
+
+func TestStoreIsolatesReturnedPointers(t *testing.T) {
+	store := NewMemory("/tmp/iso")
+	orig := &genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{Text: "hello", ThoughtSignature: []byte("SIG")},
+			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: map[string]any{"path": "orig.go"}}},
+		},
+	}
+	appended, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate caller's input, returned Entry, Entries(), and BuildContext() outputs.
+	orig.Parts[0].Text = "MUTATED_ORIG"
+	orig.Parts[1].FunctionCall.Args["path"] = "MUTATED_ORIG"
+	appended.Content.Parts[0].Text = "MUTATED_APPENDED"
+
+	entries := store.Entries()
+	entries[0].Content.Parts[0].Text = "MUTATED_ENTRIES"
+	entries[0].Content.Parts[1].FunctionCall.Args["path"] = "MUTATED_ENTRIES"
+
+	view := store.BuildContext()
+	view.Contents[0].Parts[0].Text = "MUTATED_VIEW"
+	view.Contents[0].Parts[0].ThoughtSignature[0] = 'X'
+	view.Contents[0].Parts[1].FunctionCall.Args["path"] = "MUTATED_VIEW"
+
+	// Store's internal copy must remain untouched.
+	fresh := store.BuildContext()
+	if fresh.Contents[0].Parts[0].Text != "hello" ||
+		string(fresh.Contents[0].Parts[0].ThoughtSignature) != "SIG" ||
+		fresh.Contents[0].Parts[1].FunctionCall.Args["path"] != "orig.go" {
+		t.Fatalf("Store internal state was mutated through aliased pointers: %+v", fresh.Contents[0].Parts)
+	}
+}

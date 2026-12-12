@@ -108,7 +108,8 @@ func Collect(
 		}
 		if n := len(res.Content.Parts); n > 0 {
 			last := res.Content.Parts[n-1]
-			if last.FunctionCall == nil && last.FunctionResponse == nil && last.Thought == thought {
+			if last.FunctionCall == nil && last.FunctionResponse == nil &&
+				last.Thought == thought && len(last.ThoughtSignature) == 0 {
 				last.Text += text
 				if len(sig) > 0 {
 					last.ThoughtSignature = append([]byte(nil), sig...)
@@ -165,8 +166,7 @@ func Collect(
 				continue
 			}
 			if p.FunctionCall != nil {
-				fcCopy := *p.FunctionCall
-				partCopy := &genai.Part{FunctionCall: &fcCopy}
+				partCopy := &genai.Part{FunctionCall: cloneFunctionCall(p.FunctionCall)}
 				if len(p.ThoughtSignature) > 0 {
 					partCopy.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
 				}
@@ -320,13 +320,157 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
 	kept := make([]*genai.Part, 0, len(c.Parts))
 	for _, p := range c.Parts {
 		if p != nil && p.FunctionCall == nil {
-			kept = append(kept, p)
+			kept = append(kept, ClonePart(p))
 		}
 	}
 	if len(kept) == 0 {
 		return nil
 	}
 	return &genai.Content{Role: c.Role, Parts: kept}
+}
+
+// CloneContent returns a deep copy of c safe to mutate independently.
+func CloneContent(c *genai.Content) *genai.Content {
+	if c == nil {
+		return nil
+	}
+	out := &genai.Content{Role: c.Role}
+	if len(c.Parts) > 0 {
+		out.Parts = make([]*genai.Part, len(c.Parts))
+		for i, p := range c.Parts {
+			out.Parts[i] = ClonePart(p)
+		}
+	}
+	return out
+}
+
+// ClonePart returns a deep copy of p safe to mutate independently.
+func ClonePart(p *genai.Part) *genai.Part {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if len(p.ThoughtSignature) > 0 {
+		cp.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
+	}
+	if p.FunctionCall != nil {
+		cp.FunctionCall = cloneFunctionCall(p.FunctionCall)
+	}
+	if p.FunctionResponse != nil {
+		cp.FunctionResponse = cloneFunctionResponse(p.FunctionResponse)
+	}
+	if p.InlineData != nil {
+		blob := *p.InlineData
+		if len(blob.Data) > 0 {
+			blob.Data = append([]byte(nil), blob.Data...)
+		}
+		cp.InlineData = &blob
+	}
+	if p.FileData != nil {
+		fd := *p.FileData
+		cp.FileData = &fd
+	}
+	if p.ExecutableCode != nil {
+		ec := *p.ExecutableCode
+		cp.ExecutableCode = &ec
+	}
+	if p.CodeExecutionResult != nil {
+		cer := *p.CodeExecutionResult
+		cp.CodeExecutionResult = &cer
+	}
+	if p.PartMetadata != nil {
+		cp.PartMetadata = cloneMap(p.PartMetadata)
+	}
+	return &cp
+}
+
+func cloneFunctionCall(fc *genai.FunctionCall) *genai.FunctionCall {
+	if fc == nil {
+		return nil
+	}
+	cp := *fc
+	if fc.Args != nil {
+		cp.Args = cloneMap(fc.Args)
+	}
+	if fc.WillContinue != nil {
+		b := *fc.WillContinue
+		cp.WillContinue = &b
+	}
+	if len(fc.PartialArgs) > 0 {
+		cp.PartialArgs = make([]*genai.PartialArg, len(fc.PartialArgs))
+		for i, pa := range fc.PartialArgs {
+			if pa != nil {
+				paCopy := *pa
+				cp.PartialArgs[i] = &paCopy
+			}
+		}
+	}
+	return &cp
+}
+
+func cloneFunctionResponse(fr *genai.FunctionResponse) *genai.FunctionResponse {
+	if fr == nil {
+		return nil
+	}
+	cp := *fr
+	if fr.Response != nil {
+		cp.Response = cloneMap(fr.Response)
+	}
+	if fr.WillContinue != nil {
+		b := *fr.WillContinue
+		cp.WillContinue = &b
+	}
+	if len(fr.Parts) > 0 {
+		cp.Parts = make([]*genai.FunctionResponsePart, len(fr.Parts))
+		for i, rp := range fr.Parts {
+			if rp != nil {
+				rpCopy := *rp
+				if rp.InlineData != nil {
+					blob := *rp.InlineData
+					if len(blob.Data) > 0 {
+						blob.Data = append([]byte(nil), blob.Data...)
+					}
+					rpCopy.InlineData = &blob
+				}
+				if rp.FileData != nil {
+					fd := *rp.FileData
+					rpCopy.FileData = &fd
+				}
+				cp.Parts[i] = &rpCopy
+			}
+		}
+	}
+	return &cp
+}
+
+func cloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneMap(x)
+	case []any:
+		cp := make([]any, len(x))
+		for i, elem := range x {
+			cp[i] = cloneAny(elem)
+		}
+		return cp
+	case []string:
+		return append([]string(nil), x...)
+	case []byte:
+		return append([]byte(nil), x...)
+	default:
+		return v
+	}
 }
 
 // PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt),
@@ -348,7 +492,7 @@ func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 			if p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil {
 				continue
 			}
-			kept = append(kept, p)
+			kept = append(kept, ClonePart(p))
 		}
 		if len(kept) == 0 {
 			continue

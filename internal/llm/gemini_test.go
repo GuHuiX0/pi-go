@@ -186,3 +186,79 @@ func TestUsageContextTokensExcludesThinking(t *testing.T) {
 		t.Fatalf("fallback ContextTokens() = %d, want 800", got)
 	}
 }
+
+func TestCollectSignedPartCoalescingAndDeepClone(t *testing.T) {
+	sigA := []byte("SIG_A")
+	sigB := []byte("SIG_B")
+	origArgs := map[string]any{"path": "a.go", "nested": map[string]any{"k": "v"}}
+
+	mockStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			chunks := []*genai.GenerateContentResponse{
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part1-a"}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part1-b", ThoughtSignature: sigA}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part2", ThoughtSignature: sigB}},
+				}}}},
+				{Candidates: []*genai.Candidate{{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{Text: "part3"}},
+				}}}},
+				{Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content: &genai.Content{
+						Role:  genai.RoleModel,
+						Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: origArgs}}},
+					},
+				}}},
+			}
+			for _, c := range chunks {
+				if !yield(c, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	res, err := Collect(context.Background(), mockStream, "gemini-3-pro-preview", nil, nil, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(res.Content.Parts) != 4 {
+		t.Fatalf("expected 4 distinct parts (part1+sigA, part2+sigB, part3, call), got %d: %+v", len(res.Content.Parts), res.Content.Parts)
+	}
+	if res.Content.Parts[0].Text != "part1-apart1-b" || string(res.Content.Parts[0].ThoughtSignature) != "SIG_A" {
+		t.Fatalf("part 0 corrupted: %+v", res.Content.Parts[0])
+	}
+	if res.Content.Parts[1].Text != "part2" || string(res.Content.Parts[1].ThoughtSignature) != "SIG_B" {
+		t.Fatalf("part 1 corrupted: %+v", res.Content.Parts[1])
+	}
+	if res.Content.Parts[2].Text != "part3" || len(res.Content.Parts[2].ThoughtSignature) != 0 {
+		t.Fatalf("part 2 corrupted: %+v", res.Content.Parts[2])
+	}
+
+	// Mutating original stream Args map must not affect collected FunctionCall.
+	origArgs["path"] = "MUTATED"
+	origArgs["nested"].(map[string]any)["k"] = "MUTATED"
+	gotFC := res.Content.Parts[3].FunctionCall
+	if gotFC.Args["path"] != "a.go" || gotFC.Args["nested"].(map[string]any)["k"] != "v" {
+		t.Fatalf("Collect aliased FunctionCall.Args: %+v", gotFC.Args)
+	}
+
+	// PrepareContentsForAPI must isolate parts so hook mutations don't affect input.
+	input := []*genai.Content{res.Content}
+	prepared := PrepareContentsForAPI(input)
+	prepared[0].Parts[0].Text = "HOOK_MUTATED"
+	prepared[0].Parts[0].ThoughtSignature[0] = 'X'
+	prepared[0].Parts[3].FunctionCall.Args["path"] = "HOOK_MUTATED"
+	if res.Content.Parts[0].Text != "part1-apart1-b" || string(res.Content.Parts[0].ThoughtSignature) != "SIG_A" || res.Content.Parts[3].FunctionCall.Args["path"] != "a.go" {
+		t.Fatalf("PrepareContentsForAPI aliased input parts")
+	}
+}

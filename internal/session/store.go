@@ -474,7 +474,39 @@ func (s *Store) Entries() []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := make([]Entry, len(s.entries))
-	copy(cp, s.entries)
+	for i, e := range s.entries {
+		cp[i] = cloneEntry(e)
+	}
+	return cp
+}
+
+func cloneEntry(e Entry) Entry {
+	cp := e
+	if e.Content != nil {
+		cp.Content = llm.CloneContent(e.Content)
+	}
+	if e.Usage != nil {
+		u := *e.Usage
+		cp.Usage = &u
+	}
+	if e.Bash != nil {
+		b := *e.Bash
+		cp.Bash = &b
+	}
+	if e.Compaction != nil {
+		c := *e.Compaction
+		if len(c.ReadFiles) > 0 {
+			c.ReadFiles = append([]string(nil), c.ReadFiles...)
+		}
+		if len(c.ModifiedFiles) > 0 {
+			c.ModifiedFiles = append([]string(nil), c.ModifiedFiles...)
+		}
+		cp.Compaction = &c
+	}
+	if e.Config != nil {
+		cfg := *e.Config
+		cp.Config = &cfg
+	}
 	return cp
 }
 
@@ -489,7 +521,7 @@ func (s *Store) AppendContent(content *genai.Content, model, stopReason string, 
 		Type:       EntryContent,
 		ID:         newID(),
 		Timestamp:  time.Now().UTC(),
-		Content:    content,
+		Content:    llm.CloneContent(content),
 		Model:      model,
 		StopReason: stopReason,
 		Usage:      uCopy,
@@ -508,6 +540,12 @@ func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
 
 func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
 	r := rec
+	if len(r.ReadFiles) > 0 {
+		r.ReadFiles = append([]string(nil), r.ReadFiles...)
+	}
+	if len(r.ModifiedFiles) > 0 {
+		r.ModifiedFiles = append([]string(nil), r.ModifiedFiles...)
+	}
 	return s.appendEntry(Entry{
 		Type:       EntryCompaction,
 		ID:         newID(),
@@ -539,7 +577,7 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 	}
 	s.entries = append(s.entries, e)
 	s.applyStatsEntryLocked(e)
-	return e, nil
+	return cloneEntry(e), nil
 }
 
 func (s *Store) applyStatsEntryLocked(e Entry) {
@@ -651,7 +689,7 @@ func BuildContextFromEntries(entries []Entry) ContextView {
 		switch e.Type {
 		case EntryContent:
 			if e.Content != nil {
-				view.Contents = append(view.Contents, e.Content)
+				view.Contents = append(view.Contents, llm.CloneContent(e.Content))
 			}
 		case EntryBash:
 			if e.Bash != nil && !e.Bash.ExcludeFromContext {
