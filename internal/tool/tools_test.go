@@ -71,6 +71,19 @@ func TestReadWriteEditTools(t *testing.T) {
 	if string(raw) != "ALPHA\nbeta\ngamma   \n" {
 		t.Fatalf("unexpected fuzzy result: %q", string(raw))
 	}
+
+	// 5. Atomic writes and edits must leave no leftover .pi-tmp-* files behind.
+	for _, checkDir := range []string{dir, filepath.Join(dir, "sub")} {
+		entries, err := os.ReadDir(checkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".pi-tmp-") {
+				t.Fatalf("leftover temp file in %s: %s", checkDir, e.Name())
+			}
+		}
+	}
 }
 
 func TestBashTool(t *testing.T) {

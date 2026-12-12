@@ -80,7 +80,11 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 		return Result{}, ctx.Err()
 	}
 
-	if err := os.WriteFile(absPath, []byte(args.Content), 0o644); err != nil {
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(absPath); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := atomicWriteFile(absPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
 	}
 

@@ -2,7 +2,6 @@ package tool
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"unicode/utf8"
 )
@@ -19,12 +18,11 @@ type TruncationResult struct {
 	TruncatedBy           string // "lines", "bytes", or ""
 	TotalLines            int
 	TotalBytes            int
-	OutputLines           int
-	OutputBytes           int
-	FirstLineExceedsLimit bool
-	LastLinePartial       bool
-	MaxLines              int
-	MaxBytes              int
+	OutputLines     int
+	OutputBytes     int
+	LastLinePartial bool
+	MaxLines        int
+	MaxBytes        int
 }
 
 // FormatSize formats a byte count as B, KB, or MB.
@@ -48,74 +46,6 @@ func splitLinesForCounting(content string) []string {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
-}
-
-// TruncateHead keeps the leading lines up to maxLines or maxBytes (whichever hits first).
-func TruncateHead(content string, maxLines, maxBytes int) TruncationResult {
-	if maxLines <= 0 {
-		maxLines = DefaultMaxLines
-	}
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
-	}
-
-	totalBytes := len(content)
-	lines := splitLinesForCounting(content)
-	totalLines := len(lines)
-
-	if totalLines <= maxLines && totalBytes <= maxBytes {
-		return TruncationResult{
-			Content:     content,
-			TotalLines:  totalLines,
-			TotalBytes:  totalBytes,
-			OutputLines: totalLines,
-			OutputBytes: totalBytes,
-			MaxLines:    maxLines,
-			MaxBytes:    maxBytes,
-		}
-	}
-
-	if len(lines) > 0 && len(lines[0]) > maxBytes {
-		return TruncationResult{
-			Truncated:             true,
-			TruncatedBy:           "bytes",
-			TotalLines:            totalLines,
-			TotalBytes:            totalBytes,
-			FirstLineExceedsLimit: true,
-			MaxLines:              maxLines,
-			MaxBytes:              maxBytes,
-		}
-	}
-
-	out := make([]string, 0, min(len(lines), maxLines))
-	outBytes := 0
-	truncatedBy := "lines"
-
-	for i := 0; i < len(lines) && i < maxLines; i++ {
-		lineBytes := len(lines[i])
-		if i > 0 {
-			lineBytes++ // '\n'
-		}
-		if outBytes+lineBytes > maxBytes {
-			truncatedBy = "bytes"
-			break
-		}
-		out = append(out, lines[i])
-		outBytes += lineBytes
-	}
-
-	joined := strings.Join(out, "\n")
-	return TruncationResult{
-		Content:     joined,
-		Truncated:   true,
-		TruncatedBy: truncatedBy,
-		TotalLines:  totalLines,
-		TotalBytes:  totalBytes,
-		OutputLines: len(out),
-		OutputBytes: len(joined),
-		MaxLines:    maxLines,
-		MaxBytes:    maxBytes,
-	}
 }
 
 // TruncateTail keeps the trailing lines up to maxLines or maxBytes (whichever hits first).
@@ -198,22 +128,4 @@ func tailBytesUTF8(s string, maxBytes int) string {
 		start++
 	}
 	return s[start:]
-}
-
-// SpillToTempFile persists full output to a temp file when tool output is truncated.
-func SpillToTempFile(prefix, content string) (string, error) {
-	f, err := os.CreateTemp("", prefix+"-*.log")
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	_, werr := f.WriteString(content)
-	cerr := f.Close()
-	if werr != nil {
-		return "", werr
-	}
-	if cerr != nil {
-		return "", cerr
-	}
-	return name, nil
 }
