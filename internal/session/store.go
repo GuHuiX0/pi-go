@@ -551,13 +551,10 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		if e.Usage != nil {
 			s.totalUsage.Add(*e.Usage)
 		}
-		if e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
-			if ct := e.Usage.ContextTokens(); ct > 0 {
-				s.contextTokens = ct
-				s.hasModelUsage = true
-				return
-			}
+		if ct := entryModelContextTokens(e); ct > 0 {
+			s.contextTokens = ct
+			s.hasModelUsage = true
+			return
 		}
 		s.contextTokens += estimateEntryTokens(e)
 	case EntryBash:
@@ -587,9 +584,7 @@ func (s *Store) recomputeStatsLocked() {
 	s.contextTokens = EstimateContextTokens(s.entries)
 	s.hasModelUsage = false
 	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
-		e := s.entries[i]
-		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" && e.Usage.ContextTokens() > 0 {
+		if entryModelContextTokens(s.entries[i]) > 0 {
 			s.hasModelUsage = true
 			break
 		}

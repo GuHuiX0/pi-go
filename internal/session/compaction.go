@@ -86,6 +86,16 @@ func EstimateContentTokens(c *genai.Content) int {
 	return (chars + 3) / 4
 }
 
+// entryModelContextTokens returns the reported context token count for a completed model turn,
+// or 0 if the entry has no usable usage metadata.
+func entryModelContextTokens(e Entry) int {
+	if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel ||
+		e.Usage == nil || e.StopReason == "aborted" || e.StopReason == "error" {
+		return 0
+	}
+	return e.Usage.ContextTokens()
+}
+
 // EstimateContextTokens estimates the current prompt size using the latest valid model usage
 // (recorded after any compaction) plus estimated tokens of any subsequent entries.
 func EstimateContextTokens(entries []Entry) int {
@@ -103,14 +113,10 @@ func EstimateContextTokens(entries []Entry) int {
 	lastUsageEntry := -1
 	var usageTokens int
 	for i := len(entries) - 1; i >= startIdx; i-- {
-		e := entries[i]
-		if e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel &&
-			e.Usage != nil && e.StopReason != "aborted" && e.StopReason != "error" {
-			if ct := e.Usage.ContextTokens(); ct > 0 {
-				lastUsageEntry = i
-				usageTokens = ct
-				break
-			}
+		if ct := entryModelContextTokens(entries[i]); ct > 0 {
+			lastUsageEntry = i
+			usageTokens = ct
+			break
 		}
 	}
 
