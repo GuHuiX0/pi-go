@@ -157,15 +157,18 @@ type tuiModel struct {
 	expandTools  bool
 	followTail   bool
 
-	running       bool
-	runLabel      string
-	runStartedAt  time.Time
-	runErrorShown bool
-	cancelRun     context.CancelFunc
-	runDone       chan struct{}
-	streamCh      chan tea.Msg
-	quitCh        chan struct{}
-	quitOnce      sync.Once
+	running         bool
+	runningPrompt   bool
+	runLabel        string
+	runStartedAt    time.Time
+	runErrorShown   bool
+	cancelRun       context.CancelFunc
+	runDone         chan struct{}
+	streamCh        chan tea.Msg
+	quitCh          chan struct{}
+	quitOnce        sync.Once
+	queuedSteering  []string
+	queuedFollowUps []string
 
 	history    []string
 	historyIdx int
@@ -273,15 +276,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickStatus()
 
 	case tea.PasteMsg:
-		if !m.running {
-			m.insertPastedText(msg.Content)
-		}
+		m.insertPastedText(msg.Content)
 		return m, nil
 
 	case tea.ClipboardMsg:
-		if !m.running {
-			m.insertPastedText(msg.Content)
-		}
+		m.insertPastedText(msg.Content)
 		return m, nil
 
 	case flushViewportMsg:
@@ -317,6 +316,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runFinishedMsg:
 		m.running = false
+		m.runningPrompt = false
 		m.runLabel = ""
 		m.cancelRun = nil
 		m.runDone = nil
@@ -333,13 +333,22 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			if errors.Is(msg.err, context.Canceled) {
 				m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+				m.restoreUnsentQueueOnCancel()
 			} else if !errShown {
 				m.items = append(m.items, chatItem{kind: itemNotice, text: msg.err.Error(), isError: true})
 			}
 		}
+		m.queuedSteering = nil
+		m.rt.ClearSteering()
 		m.stats = m.rt.Stats()
 		m.composer.Focus()
 		m.refreshViewport()
+		if msg.err == nil && len(m.queuedFollowUps) > 0 {
+			next := m.queuedFollowUps[0]
+			m.queuedFollowUps = m.queuedFollowUps[1:]
+			m.followTail = true
+			return m, m.handleUserSubmit(next)
+		}
 		return m, nil
 
 	case tea.MouseWheelMsg:
@@ -353,12 +362,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
-	if !m.running {
-		prev := m.composer.Value()
-		m.composer, cmd = m.composer.Update(msg)
-		if m.composer.Value() != prev {
-			m.syncComposerHeight()
-		}
+	prev := m.composer.Value()
+	m.composer, cmd = m.composer.Update(msg)
+	if m.composer.Value() != prev {
+		m.syncComposerHeight()
 	}
 	return m, cmd
 }
@@ -440,10 +447,7 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "alt+v":
-		if !m.running {
-			return m, tea.ReadClipboard
-		}
-		return m, nil
+		return m, tea.ReadClipboard
 
 	case "ctrl+t":
 		m.showThinking = !m.showThinking
@@ -466,9 +470,6 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "enter":
-		if m.running {
-			return m, nil
-		}
 		displayRaw := strings.TrimSpace(m.composer.Value())
 		if displayRaw == "" {
 			return m, nil
@@ -479,11 +480,15 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.recordHistory(fullPrompt)
+		if m.running {
+			m.enqueueRunningInput(fullPrompt)
+			return m, nil
+		}
 		m.followTail = true
 		return m, m.handleUserSubmit(fullPrompt)
 
 	case "up":
-		if !m.running && m.composer.Line() == 0 && len(m.history) > 0 {
+		if m.composer.Line() == 0 && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.draft = m.composer.Value()
 				m.historyIdx = len(m.history) - 1
@@ -499,7 +504,7 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "down":
-		if !m.running && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
+		if m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
 			if m.historyIdx < len(m.history)-1 {
 				m.historyIdx++
 				m.composer.SetValue(m.history[m.historyIdx])
@@ -511,13 +516,6 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.syncComposerHeight()
 			return m, nil
 		}
-	}
-
-	if m.running {
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
-		m.followTail = m.viewport.AtBottom()
-		return m, cmd
 	}
 
 	var cmd tea.Cmd
@@ -577,20 +575,52 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 	}
 }
 
-func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
+func (m *tuiModel) enqueueRunningInput(raw string) {
+	parsed := ParseInput(raw)
+	if parsed.Kind != InputPrompt {
+		m.items = append(m.items, chatItem{
+			kind: itemNotice,
+			text: "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
+		})
+		m.refreshViewport()
+		return
+	}
+	if m.runningPrompt {
+		m.rt.EnqueueSteeringText(parsed.Raw)
+		m.queuedSteering = append(m.queuedSteering, parsed.Raw)
+		return
+	}
+	m.queuedFollowUps = append(m.queuedFollowUps, parsed.Raw)
+}
+
+func (m *tuiModel) restoreUnsentQueueOnCancel() {
+	var leftover []string
+	leftover = append(leftover, m.queuedSteering...)
+	leftover = append(leftover, m.queuedFollowUps...)
+	m.queuedSteering = nil
+	m.queuedFollowUps = nil
+	m.rt.ClearSteering()
+	if len(leftover) > 0 && strings.TrimSpace(m.composer.Value()) == "" {
+		m.composer.SetValue(strings.Join(leftover, "\n"))
+		m.composer.CursorEnd()
+		m.syncComposerHeight()
+	}
+}
+
+func (m *tuiModel) startAsyncRun(label string, isPrompt bool, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan tea.Msg, 128)
 	done := make(chan struct{})
 	quitCh := m.quitCh
 
 	m.running = true
+	m.runningPrompt = isPrompt
 	m.runLabel = label
 	m.runStartedAt = time.Now()
 	m.runErrorShown = false
 	m.cancelRun = cancel
 	m.runDone = done
 	m.streamCh = ch
-	m.composer.Blur()
 
 	sendMsg := func(msg tea.Msg) {
 		if quitCh == nil {
@@ -635,20 +665,20 @@ func (m *tuiModel) stopActiveRun() {
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
 	m.items = append(m.items, chatItem{kind: itemUser, text: prompt})
 	m.refreshViewport()
-	return m.startAsyncRun("Thinking...", func(ctx context.Context, emit func(agent.Event)) error {
+	return m.startAsyncRun("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
 		return m.rt.Prompt(ctx, prompt, emit)
 	})
 }
 
 func (m *tuiModel) startBash(command string, excluded bool) tea.Cmd {
-	return m.startAsyncRun("Running shell command...", func(ctx context.Context, emit func(agent.Event)) error {
+	return m.startAsyncRun("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
 		_, err := m.rt.ExecBash(ctx, command, excluded, emit)
 		return err
 	})
 }
 
 func (m *tuiModel) startCompaction(instructions string) tea.Cmd {
-	return m.startAsyncRun("Compacting context...", func(ctx context.Context, emit func(agent.Event)) error {
+	return m.startAsyncRun("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
 		_, err := m.rt.Compact(ctx, instructions, emit)
 		return err
 	})
@@ -801,6 +831,14 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 				compactRead:    ev.Compaction.ReadFiles,
 				compactMod:     ev.Compaction.ModifiedFiles,
 			})
+		}
+
+	case agent.EventSteeringInjected:
+		if len(m.queuedSteering) > 0 {
+			m.queuedSteering = m.queuedSteering[1:]
+		}
+		if txt := llm.ContentText(ev.Content); txt != "" {
+			m.items = append(m.items, chatItem{kind: itemUser, text: txt})
 		}
 
 	case agent.EventError:
@@ -1201,8 +1239,19 @@ func (m *tuiModel) View() tea.View {
 		switch {
 		case m.running:
 			elapsed := time.Since(m.runStartedAt).Round(time.Second)
+			queuedCount := len(m.queuedSteering) + len(m.queuedFollowUps)
+			queueHint := ""
+			if queuedCount > 0 {
+				var first string
+				if len(m.queuedSteering) > 0 {
+					first = m.queuedSteering[0]
+				} else {
+					first = m.queuedFollowUps[0]
+				}
+				queueHint = fmt.Sprintf("  ·  queued(%d): %q", queuedCount, truncateOneLine(first, 32))
+			}
 			statusText = m.styles.statusLine.Render(
-				fmt.Sprintf("%s %s (%s)  ·  Esc to cancel", m.spinner.View(), m.runLabel, elapsed),
+				fmt.Sprintf("%s %s (%s)%s  ·  Enter to steer · Esc to cancel", m.spinner.View(), m.runLabel, elapsed, queueHint),
 			)
 		case time.Since(m.lastCtrlC) < 2*time.Second:
 			statusText = m.styles.statusLine.Render("Press Ctrl+C again to quit.")

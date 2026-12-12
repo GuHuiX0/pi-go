@@ -23,21 +23,22 @@ const (
 type EventKind string
 
 const (
-	EventTurnStart       EventKind = "turn_start"
-	EventTextDelta       EventKind = "text_delta"
-	EventThoughtDelta    EventKind = "thought_delta"
-	EventToolStart       EventKind = "tool_start"
-	EventToolUpdate      EventKind = "tool_update"
-	EventToolEnd         EventKind = "tool_end"
-	EventUsage           EventKind = "usage"
-	EventAssistantEnd    EventKind = "assistant_end"
-	EventCompactionStart EventKind = "compaction_start"
-	EventCompactionEnd   EventKind = "compaction_end"
-	EventBashStart       EventKind = "bash_start"
-	EventBashUpdate      EventKind = "bash_update"
-	EventBashEnd         EventKind = "bash_end"
-	EventError           EventKind = "error"
-	EventTurnEnd         EventKind = "turn_end"
+	EventTurnStart        EventKind = "turn_start"
+	EventTextDelta        EventKind = "text_delta"
+	EventThoughtDelta     EventKind = "thought_delta"
+	EventToolStart        EventKind = "tool_start"
+	EventToolUpdate       EventKind = "tool_update"
+	EventToolEnd          EventKind = "tool_end"
+	EventUsage            EventKind = "usage"
+	EventAssistantEnd     EventKind = "assistant_end"
+	EventCompactionStart  EventKind = "compaction_start"
+	EventCompactionEnd    EventKind = "compaction_end"
+	EventBashStart        EventKind = "bash_start"
+	EventBashUpdate       EventKind = "bash_update"
+	EventBashEnd          EventKind = "bash_end"
+	EventSteeringInjected EventKind = "steering_injected"
+	EventError            EventKind = "error"
+	EventTurnEnd          EventKind = "turn_end"
 )
 
 // Event carries incremental updates from the agent loop to the UI.
@@ -117,6 +118,9 @@ type Runtime struct {
 	maxTurns           int
 	hooks              Hooks
 	noSession          bool
+
+	steerMu    sync.Mutex
+	steerQueue []*genai.Content
 }
 
 // NewRuntime creates a ready-to-use agent Runtime.
@@ -239,6 +243,7 @@ func (r *Runtime) NewSession() error {
 	r.mu.Lock()
 	r.store = store
 	r.mu.Unlock()
+	r.ClearSteering()
 	return nil
 }
 
@@ -258,6 +263,7 @@ func (r *Runtime) SwitchSession(path string) error {
 		r.thinking = view.ThinkingLevel
 	}
 	r.mu.Unlock()
+	r.ClearSteering()
 	return nil
 }
 
@@ -317,12 +323,83 @@ func safeEmit(emit func(Event)) func(Event) {
 	}
 }
 
+// EnqueueSteering queues a user Content turn to be injected before the next Gemini call
+// while Prompt/PromptContent is actively executing.
+func (r *Runtime) EnqueueSteering(content *genai.Content) {
+	if content == nil || len(content.Parts) == 0 {
+		return
+	}
+	cp := llm.CloneContent(content)
+	if cp.Role == "" {
+		cp.Role = genai.RoleUser
+	}
+	r.steerMu.Lock()
+	r.steerQueue = append(r.steerQueue, cp)
+	r.steerMu.Unlock()
+}
+
+// EnqueueSteeringText queues plain text steering guidance for the next model turn.
+func (r *Runtime) EnqueueSteeringText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	r.EnqueueSteering(llm.UserContent(text))
+}
+
+// PendingSteering reports the number of queued steering messages waiting to inject.
+func (r *Runtime) PendingSteering() int {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	return len(r.steerQueue)
+}
+
+// ClearSteering drains and returns any unconsumed steering messages.
+func (r *Runtime) ClearSteering() []*genai.Content {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	if len(r.steerQueue) == 0 {
+		return nil
+	}
+	out := r.steerQueue
+	r.steerQueue = nil
+	return out
+}
+
+func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, error) {
+	queued := r.ClearSteering()
+	if len(queued) == 0 {
+		return false, nil
+	}
+	for _, sc := range queued {
+		if _, perr := store.AppendContent(sc, "", "", nil); perr != nil {
+			perr = fmt.Errorf("persist steering message: %w", perr)
+			send(Event{Kind: EventError, Err: perr})
+			return false, perr
+		}
+		send(Event{Kind: EventSteeringInjected, Content: llm.CloneContent(sc)})
+	}
+	return true, nil
+}
+
 // Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
 // or ctx is cancelled.
 func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
-	send := safeEmit(emit)
+	return r.PromptContent(ctx, llm.UserContent(userText), emit)
+}
 
-	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
+// PromptContent appends a native user *genai.Content (text and/or inline media) and runs
+// the linear ReAct loop until Gemini finishes or ctx is cancelled.
+func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content, emit func(Event)) error {
+	send := safeEmit(emit)
+	if userContent == nil || len(userContent.Parts) == 0 {
+		return errors.New("prompt content cannot be empty")
+	}
+	content := llm.CloneContent(userContent)
+	if content.Role == "" {
+		content.Role = genai.RoleUser
+	}
+
+	if _, err := r.Store().AppendContent(content, "", "", nil); err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
@@ -405,6 +482,13 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
 		if len(calls) == 0 {
+			injected, serr := r.injectSteering(store, send)
+			if serr != nil {
+				return serr
+			}
+			if injected {
+				continue
+			}
 			return nil
 		}
 
@@ -420,6 +504,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 		}
 		if cancelErr != nil {
 			return cancelErr
+		}
+		if _, serr := r.injectSteering(store, send); serr != nil {
+			return serr
 		}
 	}
 

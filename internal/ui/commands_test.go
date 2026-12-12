@@ -422,7 +422,7 @@ func TestTUIStopActiveRunUnblocksFullStreamChannel(t *testing.T) {
 
 	m := newTUIModel(rt, "")
 	cancelled := make(chan struct{})
-	m.startAsyncRun("Busy...", func(ctx context.Context, emit func(agent.Event)) error {
+	m.startAsyncRun("Busy...", true, func(ctx context.Context, emit func(agent.Event)) error {
 		// Overflow the 128-item channel with nobody reading; stopActiveRun must unblock and cancel cleanly.
 		for i := 0; i < 300; i++ {
 			emit(agent.Event{Kind: agent.EventTextDelta, Delta: "x"})
@@ -470,5 +470,58 @@ func TestWrapLineUsesCellWidthAndWrapsTabs(t *testing.T) {
 	cjk := "中文测试文本一共十二个字" // 12 runes, 36 bytes, 24 display cells
 	if got := wrapLine(cjk, 30); got != cjk {
 		t.Fatalf("expected CJK line within cell width 30 to stay unwrapped, got %q", got)
+	}
+}
+
+func TestTUISteeringQueueWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.runningPrompt = true
+
+	// User types and submits follow-up steering while a prompt run is active.
+	m.composer.SetValue("skip slow benchmarks")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.composer.Value() != "" {
+		t.Fatalf("expected composer cleared after queueing steering, got %q", m.composer.Value())
+	}
+	if rt.PendingSteering() != 1 || len(m.queuedSteering) != 1 {
+		t.Fatalf("expected 1 queued steering message, got rt=%d ui=%d", rt.PendingSteering(), len(m.queuedSteering))
+	}
+	if !strings.Contains(m.View().Content, "queued(1)") {
+		t.Fatalf("expected queued badge in status line:\n%s", m.View().Content)
+	}
+
+	// EventSteeringInjected moves the queued item into the transcript.
+	m.Update(agentEventMsg{ev: agent.Event{
+		Kind:    agent.EventSteeringInjected,
+		Content: llm.UserContent("skip slow benchmarks"),
+	}})
+	if len(m.queuedSteering) != 0 {
+		t.Fatalf("expected queuedSteering drained after injection, got %d", len(m.queuedSteering))
+	}
+	if !strings.Contains(m.viewport.View(), "skip slow benchmarks") {
+		t.Fatalf("expected injected steering shown in transcript:\n%s", m.viewport.View())
+	}
+
+	// Cancelling while another steering message is queued restores it to the composer.
+	m.composer.SetValue("try another approach")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.Update(runFinishedMsg{err: context.Canceled})
+	if m.composer.Value() != "try another approach" {
+		t.Fatalf("expected unsent steering restored to composer on cancel, got %q", m.composer.Value())
+	}
+	if rt.PendingSteering() != 0 {
+		t.Fatalf("expected runtime steering queue cleared on cancel")
 	}
 }

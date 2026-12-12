@@ -529,3 +529,106 @@ func TestBuildSystemPromptReportsShellToolAvailability(t *testing.T) {
 		t.Fatalf("expected grep/find hint when both missing, got:\n%s", pNeither)
 	}
 }
+
+func TestSteeringInjectedBetweenToolTurnAndNextModelTurn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "info.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		captured [][]*genai.Content
+		rt       *Runtime
+	)
+
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		mu.Lock()
+		calls++
+		idx := calls
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+		mu.Unlock()
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			switch idx {
+			case 1:
+				// Ask to read info.txt; AfterToolCall will enqueue steering before turn 2.
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "info.txt"}}},
+							},
+						},
+					}},
+				}, nil)
+			case 2:
+				// While generating final text (no tool calls), enqueue a second steering message.
+				rt.EnqueueSteeringText("Also check edge cases")
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("Read info.txt and focused on tests.", genai.RoleModel),
+					}},
+				}, nil)
+			default:
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("Checked edge cases too.", genai.RoleModel),
+					}},
+				}, nil)
+			}
+		}
+	}
+
+	rt = NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+		Hooks: Hooks{
+			AfterToolCall: func(_ context.Context, _ *genai.FunctionCall, _ *tool.Result, _ error) {
+				rt.EnqueueSteeringText("Focus on unit tests only")
+			},
+		},
+	})
+
+	var injected []string
+	err := rt.Prompt(context.Background(), "Inspect info.txt", func(ev Event) {
+		if ev.Kind == EventSteeringInjected {
+			injected = append(injected, llm.ContentText(ev.Content))
+		}
+	})
+	if err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 Gemini turns (initial + mid-tool steer + post-text steer), got %d", calls)
+	}
+	if len(injected) != 2 || injected[0] != "Focus on unit tests only" || injected[1] != "Also check edge cases" {
+		t.Fatalf("unexpected injected steering events: %v", injected)
+	}
+
+	// Turn 2's final user turn should contain BOTH the FunctionResponse and the injected steering text.
+	turn2Last := captured[1][len(captured[1])-1]
+	if len(llm.ContentFunctionResponses(turn2Last)) != 1 {
+		t.Fatalf("expected tool response in turn 2 user turn")
+	}
+	if !strings.Contains(llm.ContentText(turn2Last), "Focus on unit tests only") {
+		t.Fatalf("expected mid-tool steering merged into turn 2, got %q", llm.ContentText(turn2Last))
+	}
+
+	// Turn 3's final user turn should contain the post-text follow-up steering.
+	turn3Last := captured[2][len(captured[2])-1]
+	if !strings.Contains(llm.ContentText(turn3Last), "Also check edge cases") {
+		t.Fatalf("expected post-text steering in turn 3, got %q", llm.ContentText(turn3Last))
+	}
+}
