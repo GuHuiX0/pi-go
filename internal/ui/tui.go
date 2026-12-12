@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -709,14 +708,9 @@ func (m *tuiModel) loadItemsFromStore() {
 							}
 						}
 						if idx >= 0 {
-							if out, ok := fr.Response["output"].(string); ok {
-								m.items[idx].toolOutput = out
-							} else if errMsg, ok := fr.Response["error"].(string); ok {
-								m.items[idx].toolOutput = errMsg
-								m.items[idx].isError = true
-							} else if b, err := json.Marshal(fr.Response); err == nil {
-								m.items[idx].toolOutput = string(b)
-							}
+							text, isErr := llm.FunctionResponseText(fr)
+							m.items[idx].toolOutput = text
+							m.items[idx].isError = isErr
 						}
 					}
 				}

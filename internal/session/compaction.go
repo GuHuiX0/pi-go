@@ -373,13 +373,9 @@ func serializeEntriesForSummary(entries []Entry) string {
 			case genai.RoleUser:
 				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
 					for _, fr := range responses {
-						val := ""
-						if s, ok := fr.Response["output"].(string); ok {
-							val = s
-						} else if s, ok := fr.Response["error"].(string); ok {
-							val = "ERROR: " + s
-						} else if b, err := json.Marshal(fr.Response); err == nil {
-							val = string(b)
+						val, isErr := llm.FunctionResponseText(fr)
+						if isErr {
+							val = "ERROR: " + val
 						}
 						parts = append(parts, fmt.Sprintf("[Tool result %s]: %s", fr.Name, truncateSummaryText(val, summaryToolMaxChars)))
 					}

@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"strings"
@@ -264,6 +265,60 @@ func ContentFunctionResponses(c *genai.Content) []*genai.FunctionResponse {
 // IsFunctionResponseContent reports whether c carries tool responses.
 func IsFunctionResponseContent(c *genai.Content) bool {
 	return len(ContentFunctionResponses(c)) > 0
+}
+
+// NewFunctionResponsePart builds a FunctionResponse part using the standard {"output"} or {"error"} payload.
+func NewFunctionResponsePart(call *genai.FunctionCall, output string, err error) *genai.Part {
+	payload := map[string]any{"output": output}
+	if err != nil {
+		errMsg := output
+		if errMsg == "" {
+			errMsg = err.Error()
+		}
+		payload = map[string]any{"error": errMsg}
+	}
+	return &genai.Part{
+		FunctionResponse: &genai.FunctionResponse{
+			ID:       call.ID,
+			Name:     call.Name,
+			Response: payload,
+		},
+	}
+}
+
+// FunctionResponseText extracts display text and error status from a FunctionResponse payload.
+func FunctionResponseText(fr *genai.FunctionResponse) (text string, isError bool) {
+	if fr == nil || fr.Response == nil {
+		return "", false
+	}
+	if s, ok := fr.Response["output"].(string); ok {
+		return s, false
+	}
+	if s, ok := fr.Response["error"].(string); ok {
+		return s, true
+	}
+	if b, err := json.Marshal(fr.Response); err == nil {
+		return string(b), false
+	}
+	return "", false
+}
+
+// StripFunctionCalls returns a copy of c with FunctionCall parts removed, or nil if no parts remain.
+// Used when persisting partial aborted streams so history never contains unanswered tool calls.
+func StripFunctionCalls(c *genai.Content) *genai.Content {
+	if c == nil || len(c.Parts) == 0 {
+		return nil
+	}
+	kept := make([]*genai.Part, 0, len(c.Parts))
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionCall == nil {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return &genai.Content{Role: c.Role, Parts: kept}
 }
 
 // PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt)

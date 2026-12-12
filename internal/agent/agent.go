@@ -285,14 +285,17 @@ func (r *Runtime) SystemPrompt() string {
 	})
 }
 
+func safeEmit(emit func(Event)) func(Event) {
+	if emit != nil {
+		return emit
+	}
+	return func(Event) {}
+}
+
 // Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
 // or ctx is cancelled.
 func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
 		return fmt.Errorf("persist user message: %w", err)
@@ -354,9 +357,9 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 					continue
 				}
 			}
-			if turnRes.Content != nil && llm.ContentText(turnRes.Content) != "" {
-				_, _ = store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
+				_, _ = store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -376,11 +379,15 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 			return nil
 		}
 
-		// Execute requested function calls and send all FunctionResponses back as one user turn.
+		// Execute requested function calls and always persist a matching FunctionResponse
+		// for every call so mid-turn cancellation never leaves unanswered calls in history.
 		respParts := make([]*genai.Part, 0, len(calls))
+		var cancelErr error
 		for _, call := range calls {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				cancelErr = ctx.Err()
+				respParts = append(respParts, llm.NewFunctionResponsePart(call, "", errors.New("cancelled")))
+				continue
 			}
 			callSeq++
 			callKey := call.ID
@@ -415,26 +422,18 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 				Err:          toolErr,
 			})
 
-			payload := map[string]any{"output": res.Output}
-			if toolErr != nil {
-				errMsg := res.Output
-				if errMsg == "" {
-					errMsg = toolErr.Error()
-				}
-				payload = map[string]any{"error": errMsg}
+			respParts = append(respParts, llm.NewFunctionResponsePart(call, res.Output, toolErr))
+			if ctx.Err() != nil {
+				cancelErr = ctx.Err()
 			}
-			respParts = append(respParts, &genai.Part{
-				FunctionResponse: &genai.FunctionResponse{
-					ID:       call.ID,
-					Name:     call.Name,
-					Response: payload,
-				},
-			})
 		}
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
 		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
 			return fmt.Errorf("persist tool responses: %w", perr)
+		}
+		if cancelErr != nil {
+			return cancelErr
 		}
 	}
 
@@ -445,11 +444,7 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
 func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromContext bool, emit func(Event)) (session.BashRecord, error) {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
 
@@ -496,11 +491,7 @@ func (r *Runtime) maybeAutoCompact(ctx context.Context, reason string, emit func
 }
 
 func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, emit func(Event)) (session.CompactionRecord, error) {
-	send := func(ev Event) {
-		if emit != nil {
-			emit(ev)
-		}
-	}
+	send := safeEmit(emit)
 
 	send(Event{Kind: EventCompactionStart, Reason: reason})
 	rec, err := session.Compact(ctx, r.stream, r.Model(), r.Store().Entries(), r.compaction, custom)
