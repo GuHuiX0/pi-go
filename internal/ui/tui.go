@@ -111,9 +111,10 @@ type tuiModel struct {
 	composer textarea.Model
 	spinner  spinner.Model
 
-	width  int
-	height int
-	ready  bool
+	width          int
+	height         int
+	composerHeight int
+	ready          bool
 
 	items        []chatItem
 	showThinking bool
@@ -137,9 +138,14 @@ type tuiModel struct {
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 	ta := textarea.New()
 	ta.Placeholder = "Ask anything... (/help for commands, !cmd for bash, Alt+Enter for newline)"
-	ta.Prompt = "› "
+	ta.SetPromptFunc(2, func(lineIdx int) string {
+		if lineIdx == 0 {
+			return "› "
+		}
+		return "  "
+	})
 	ta.ShowLineNumbers = false
-	ta.SetHeight(3)
+	ta.SetHeight(1)
 	ta.CharLimit = 0
 	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
 	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
@@ -153,13 +159,14 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 
 	m := &tuiModel{
-		rt:            rt,
-		styles:        defaultStyles(),
-		composer:      ta,
-		spinner:       sp,
-		followTail:    true,
-		historyIdx:    -1,
-		initialPrompt: strings.TrimSpace(initialPrompt),
+		rt:             rt,
+		styles:         defaultStyles(),
+		composer:       ta,
+		composerHeight: 1,
+		spinner:        sp,
+		followTail:     true,
+		historyIdx:     -1,
+		initialPrompt:  strings.TrimSpace(initialPrompt),
 	}
 	m.loadItemsFromStore()
 	return m
@@ -245,6 +252,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	if !m.running {
 		m.composer, cmd = m.composer.Update(msg)
+		m.syncComposerHeight()
 	}
 	return m, cmd
 }
@@ -259,6 +267,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if strings.TrimSpace(m.composer.Value()) != "" {
 			m.composer.Reset()
 			m.historyIdx = -1
+			m.syncComposerHeight()
 			return m, nil
 		}
 		if time.Since(m.lastCtrlC) < 2*time.Second {
@@ -311,6 +320,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.composer.Reset()
 		m.historyIdx = -1
 		m.draft = ""
+		m.syncComposerHeight()
 		m.recordHistory(raw)
 		m.followTail = true
 		return m, m.handleUserSubmit(raw)
@@ -325,6 +335,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.composer.SetValue(m.history[m.historyIdx])
 			m.composer.CursorEnd()
+			m.syncComposerHeight()
 			return m, nil
 		}
 
@@ -338,6 +349,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.composer.SetValue(m.draft)
 			}
 			m.composer.CursorEnd()
+			m.syncComposerHeight()
 			return m, nil
 		}
 	}
@@ -352,6 +364,7 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	m.composer, cmd = m.composer.Update(msg)
+	m.syncComposerHeight()
 	return m, cmd
 }
 
@@ -681,14 +694,62 @@ func (m *tuiModel) loadItemsFromStore() {
 	}
 }
 
+func (m *tuiModel) computeComposerHeight() int {
+	const (
+		minLines = 1
+		maxLines = 6
+	)
+	val := m.composer.Value()
+	innerWidth := max(10, m.composer.Width()-2) // subtract 2-col prompt width
+	visualLines := 0
+	for _, line := range strings.Split(val, "\n") {
+		w := lipgloss.Width(line)
+		if w == 0 {
+			visualLines++
+		} else {
+			visualLines += (w + innerWidth - 1) / innerWidth
+		}
+	}
+	return min(maxLines, max(minLines, visualLines))
+}
+
+func (m *tuiModel) syncComposerHeight() {
+	target := m.computeComposerHeight()
+	if target != m.composerHeight {
+		grew := target > m.composerHeight
+		m.composerHeight = target
+		m.composer.SetHeight(target)
+		if grew {
+			// bubbles/textarea scrolls down when a newline is inserted at the previous height;
+			// re-applying the value resets its internal viewport YOffset to 0 while keeping cursor position.
+			val := m.composer.Value()
+			row := m.composer.Line()
+			info := m.composer.LineInfo()
+			col := info.StartColumn + info.CharOffset
+			m.composer.SetValue(val)
+			for m.composer.Line() > row {
+				m.composer.CursorUp()
+			}
+			m.composer.SetCursor(col)
+		}
+		if m.ready {
+			m.resizeLayout()
+		}
+	}
+}
+
 func (m *tuiModel) resizeLayout() {
 	const (
-		headerHeight   = 1
-		footerHeight   = 1
-		statusHeight   = 1
-		composerHeight = 5 // 3 inner lines + 2 rounded border lines
+		headerHeight = 1
+		footerHeight = 1
+		statusHeight = 1
 	)
-	vpHeight := max(4, m.height-headerHeight-footerHeight-statusHeight-composerHeight)
+	m.composer.SetWidth(max(16, m.width-4))
+	m.composerHeight = m.computeComposerHeight()
+	m.composer.SetHeight(m.composerHeight)
+
+	composerBoxHeight := m.composerHeight + 2 // inner lines + top/bottom rounded borders
+	vpHeight := max(4, m.height-headerHeight-footerHeight-statusHeight-composerBoxHeight)
 	vpWidth := max(20, m.width)
 
 	if !m.ready {
@@ -699,7 +760,6 @@ func (m *tuiModel) resizeLayout() {
 		m.viewport.Width = vpWidth
 		m.viewport.Height = vpHeight
 	}
-	m.composer.SetWidth(max(16, m.width-4))
 }
 
 func (m *tuiModel) refreshViewport() {

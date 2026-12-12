@@ -1,3 +1,6 @@
 /pi
 /pi.exe
+/pi.exe~
+*.exe
+*.exe~
 *.log
