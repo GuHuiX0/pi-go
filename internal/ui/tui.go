@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,7 +30,9 @@ const (
 
 // RunTUI launches the full-screen Bubble Tea v2 interactive terminal interface.
 func RunTUI(rt *agent.Runtime, initialPrompt string) error {
-	p := tea.NewProgram(newTUIModel(rt, initialPrompt))
+	m := newTUIModel(rt, initialPrompt)
+	defer m.stopActiveRun()
+	p := tea.NewProgram(m)
 	_, err := p.Run()
 	return err
 }
@@ -159,14 +162,17 @@ type tuiModel struct {
 	runStartedAt  time.Time
 	runErrorShown bool
 	cancelRun     context.CancelFunc
+	runDone       chan struct{}
 	streamCh      chan tea.Msg
+	quitCh        chan struct{}
+	quitOnce      sync.Once
 
 	history    []string
 	historyIdx int
 	draft      string
 
-	// Collapsed long paste attachments: token (e.g. "[Pasted #1 · 120 lines]") -> full text.
-	pastes   map[string]string
+	// Collapsed long paste attachments stored in deterministic insertion order.
+	pastes   []pasteEntry
 	pasteSeq int
 
 	lastCtrlC     time.Time
@@ -176,6 +182,11 @@ type tuiModel struct {
 	viewportDirty   bool
 	viewportPending bool
 	lastRefreshAt   time.Time
+}
+
+type pasteEntry struct {
+	token   string
+	content string
 }
 
 func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
@@ -215,7 +226,7 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 		spinner:        sp,
 		followTail:     true,
 		historyIdx:     -1,
-		pastes:         make(map[string]string),
+		quitCh:         make(chan struct{}),
 		initialPrompt:  strings.TrimSpace(initialPrompt),
 		stats:          rt.Stats(),
 	}
@@ -308,6 +319,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		m.runLabel = ""
 		m.cancelRun = nil
+		m.runDone = nil
 		m.streamCh = nil
 		errShown := m.runErrorShown
 		m.runErrorShown = false
@@ -369,10 +381,7 @@ func (m *tuiModel) insertPastedText(raw string) {
 		} else {
 			token = fmt.Sprintf("[Pasted #%d · %d chars]", m.pasteSeq, len([]rune(text)))
 		}
-		if m.pastes == nil {
-			m.pastes = make(map[string]string)
-		}
-		m.pastes[token] = text
+		m.pastes = append(m.pastes, pasteEntry{token: token, content: text})
 		m.composer.InsertString(token)
 	} else {
 		m.composer.InsertString(text)
@@ -384,18 +393,18 @@ func (m *tuiModel) expandPastes(raw string) string {
 	if len(m.pastes) == 0 {
 		return raw
 	}
-	out := raw
-	for token, content := range m.pastes {
-		out = strings.ReplaceAll(out, token, content)
+	pairs := make([]string, 0, len(m.pastes)*2)
+	for _, p := range m.pastes {
+		pairs = append(pairs, p.token, p.content)
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(raw)
 }
 
 func (m *tuiModel) clearComposer() {
 	m.composer.Reset()
 	m.historyIdx = -1
 	m.draft = ""
-	clear(m.pastes)
+	m.pastes = nil
 	m.pasteSeq = 0
 	m.syncComposerHeight()
 }
@@ -481,7 +490,8 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			} else if m.historyIdx > 0 {
 				m.historyIdx--
 			}
-			clear(m.pastes)
+			m.pastes = nil
+			m.pasteSeq = 0
 			m.composer.SetValue(m.history[m.historyIdx])
 			m.composer.CursorEnd()
 			m.syncComposerHeight()
@@ -570,24 +580,56 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan tea.Msg, 128)
+	done := make(chan struct{})
+	quitCh := m.quitCh
 
 	m.running = true
 	m.runLabel = label
 	m.runStartedAt = time.Now()
 	m.runErrorShown = false
 	m.cancelRun = cancel
+	m.runDone = done
 	m.streamCh = ch
 	m.composer.Blur()
 
+	sendMsg := func(msg tea.Msg) {
+		if quitCh == nil {
+			ch <- msg
+			return
+		}
+		select {
+		case ch <- msg:
+		case <-quitCh:
+		}
+	}
+
 	go func() {
+		defer close(done)
 		defer close(ch)
 		err := fn(ctx, func(ev agent.Event) {
-			ch <- agentEventMsg{ev: ev}
+			sendMsg(agentEventMsg{ev: ev})
 		})
-		ch <- runFinishedMsg{err: err}
+		sendMsg(runFinishedMsg{err: err})
 	}()
 
 	return tea.Batch(m.spinner.Tick, tickStatus(), waitStreamMsg(ch))
+}
+
+func (m *tuiModel) stopActiveRun() {
+	m.quitOnce.Do(func() {
+		if m.quitCh != nil {
+			close(m.quitCh)
+		}
+	})
+	if m.cancelRun != nil {
+		m.cancelRun()
+	}
+	if m.runDone != nil {
+		select {
+		case <-m.runDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {

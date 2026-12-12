@@ -6,6 +6,7 @@ import (
 	"iter"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -374,5 +375,100 @@ func TestTUIRunFinishedShowsUnemittedErrorWithoutDuplicating(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected exactly 1 error notice, got %d", count)
+	}
+}
+
+func TestTUIPasteExpansionSinglePassDeterministic(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Paste #1 literally contains Paste #2's placeholder token and Paste #1's own placeholder token.
+	paste1 := "line1\nline2\nline3\n[Pasted #2 · 6 lines]\n[Pasted #1 · 6 lines]\nline6"
+	paste2 := "a\nb\nc\nd\ne\nf"
+
+	m.Update(tea.PasteMsg{Content: paste1})
+	m.composer.InsertString(" | ")
+	m.Update(tea.PasteMsg{Content: paste2})
+
+	for i := 0; i < 20; i++ {
+		got := m.expandPastes(m.composer.Value())
+		want := paste1 + " | " + paste2
+		if got != want {
+			t.Fatalf("iteration %d: expandPastes self/cross-expanded:\ngot:  %q\nwant: %q", i, got, want)
+		}
+	}
+}
+
+func TestTUIStopActiveRunUnblocksFullStreamChannel(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	cancelled := make(chan struct{})
+	m.startAsyncRun("Busy...", func(ctx context.Context, emit func(agent.Event)) error {
+		// Overflow the 128-item channel with nobody reading; stopActiveRun must unblock and cancel cleanly.
+		for i := 0; i < 300; i++ {
+			emit(agent.Event{Kind: agent.EventTextDelta, Delta: "x"})
+		}
+		<-ctx.Done()
+		close(cancelled)
+		return ctx.Err()
+	})
+
+	// Give goroutine time to fill the buffer and block on emit.
+	time.Sleep(20 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		m.stopActiveRun()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("stopActiveRun hung waiting on blocked stream goroutine")
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatalf("expected active run context to be cancelled on exit")
+	}
+}
+
+func TestWrapLineUsesCellWidthAndWrapsTabs(t *testing.T) {
+	// Tab-indented line has len=28 <= 30, but terminal cell width > 30 so it must wrap.
+	tabbed := "\t\t\t\t\t\t" + "0123456789012345678901"
+	wrapped := wrapLine(tabbed, 30)
+	if !strings.Contains(wrapped, "\n") {
+		t.Fatalf("expected tab-indented line to wrap at width 30, got %q", wrapped)
+	}
+	for _, line := range strings.Split(wrapped, "\n") {
+		if w := lipgloss.Width(line); w > 30 {
+			t.Fatalf("wrapped line exceeds width 30 (got %d): %q", w, line)
+		}
+	}
+
+	// Short CJK line: byte length (36) > width (30), but cell width (24) <= 30 -> returned unchanged without wrapping.
+	cjk := "中文测试文本一共十二个字" // 12 runes, 36 bytes, 24 display cells
+	if got := wrapLine(cjk, 30); got != cjk {
+		t.Fatalf("expected CJK line within cell width 30 to stay unwrapped, got %q", got)
 	}
 }

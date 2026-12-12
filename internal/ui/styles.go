@@ -330,7 +330,15 @@ func (st themeStyles) renderMarkdownLight(text string, width int) string {
 }
 
 func wrapLine(s string, width int) string {
-	if width <= 10 || len(s) <= width {
+	if width <= 10 {
+		return s
+	}
+	measured := s
+	if strings.ContainsRune(s, '\t') {
+		// Expand tabs conservatively (8-col terminal tab stops) before deciding whether wrapping is needed.
+		measured = strings.ReplaceAll(s, "\t", "        ")
+	}
+	if lipgloss.Width(measured) <= width {
 		return s
 	}
 	return lipgloss.NewStyle().Width(width).Render(s)
