@@ -270,7 +270,7 @@ func estimateEntryTokens(e Entry) int {
 		return EstimateContentTokens(e.Content)
 	case EntryBash:
 		if e.Bash != nil && !e.Bash.ExcludeFromContext {
-			return (len(e.Bash.Command) + len(e.Bash.Output) + 3) / 4
+			return EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
 		}
 	}
 	return 0

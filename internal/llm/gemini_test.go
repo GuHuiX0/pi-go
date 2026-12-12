@@ -169,3 +169,20 @@ func TestPrepareContentsForAPIRepairsUnansweredCalls(t *testing.T) {
 		t.Fatalf("unexpected trailing synthetic responses: %+v", trailingResps)
 	}
 }
+
+func TestUsageContextTokensExcludesThinking(t *testing.T) {
+	u := Usage{
+		InputTokens:   50_000,
+		OutputTokens:  1_200,
+		ThoughtTokens: 24_000,
+		TotalTokens:   75_200,
+	}
+	if got := u.ContextTokens(); got != 51_200 {
+		t.Fatalf("ContextTokens() = %d, want 51200 (input + output without thought tokens)", got)
+	}
+	// Fallback when only TotalTokens/ThoughtTokens are populated.
+	onlyTotal := Usage{ThoughtTokens: 200, TotalTokens: 1_000}
+	if got := onlyTotal.ContextTokens(); got != 800 {
+		t.Fatalf("fallback ContextTokens() = %d, want 800", got)
+	}
+}

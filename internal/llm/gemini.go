@@ -51,11 +51,19 @@ type Usage struct {
 	TotalTokens   int `json:"total_tokens"`
 }
 
+// ContextTokens returns the retained post-turn context size (prompt + visible output).
+// Gemini's ThoughtsTokenCount is billed as output but not retained in subsequent turns' prompts.
 func (u Usage) ContextTokens() int {
+	if retained := u.InputTokens + u.OutputTokens; retained > 0 {
+		return retained
+	}
 	if u.TotalTokens > 0 {
+		if u.TotalTokens > u.ThoughtTokens {
+			return u.TotalTokens - u.ThoughtTokens
+		}
 		return u.TotalTokens
 	}
-	return u.InputTokens + u.OutputTokens + u.ThoughtTokens
+	return 0
 }
 
 func (u *Usage) Add(other Usage) {

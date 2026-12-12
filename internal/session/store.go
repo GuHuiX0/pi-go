@@ -145,7 +145,6 @@ type Store struct {
 	entries       []Entry
 	totalUsage    llm.Usage
 	contextTokens int
-	hasModelUsage bool
 }
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
@@ -553,7 +552,6 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		}
 		if ct := entryModelContextTokens(e); ct > 0 {
 			s.contextTokens = ct
-			s.hasModelUsage = true
 			return
 		}
 		s.contextTokens += estimateEntryTokens(e)
@@ -561,34 +559,19 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 		if e.Bash == nil || e.Bash.ExcludeFromContext {
 			return
 		}
-		if s.hasModelUsage {
-			s.contextTokens += estimateEntryTokens(e)
-		} else {
-			s.contextTokens += EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
-		}
+		s.contextTokens += estimateEntryTokens(e)
 	}
 }
 
 func (s *Store) recomputeStatsLocked() {
 	var total llm.Usage
-	lastCompIdx := -1
-	for i, e := range s.entries {
-		if e.Type == EntryCompaction && e.Compaction != nil {
-			lastCompIdx = i
-		}
+	for _, e := range s.entries {
 		if e.Type == EntryContent && e.Usage != nil {
 			total.Add(*e.Usage)
 		}
 	}
 	s.totalUsage = total
 	s.contextTokens = EstimateContextTokens(s.entries)
-	s.hasModelUsage = false
-	for i := len(s.entries) - 1; i >= lastCompIdx+1; i-- {
-		if entryModelContextTokens(s.entries[i]) > 0 {
-			s.hasModelUsage = true
-			break
-		}
-	}
 }
 
 func (s *Store) persistLocked(e Entry) error {

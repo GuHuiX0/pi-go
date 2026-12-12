@@ -196,8 +196,11 @@ func TestStoreCachedStatsMatchesRecomputed(t *testing.T) {
 		genai.NewContentFromText("answer one", genai.RoleModel),
 		"gemini-2.5-pro",
 		"stop",
-		&llm.Usage{InputTokens: 120, OutputTokens: 30, TotalTokens: 150},
+		&llm.Usage{InputTokens: 120, OutputTokens: 30, ThoughtTokens: 20_000, TotalTokens: 20_150},
 	)
+	if got := store.Stats().ContextTokens; got != 150 {
+		t.Fatalf("expected ContextTokens=150 (excluding 20k thought tokens), got %d", got)
+	}
 	check("after model with usage")
 	_, _ = store.AppendContent(llm.UserContent("follow up prompt"), "", "", nil)
 	check("after follow-up user")
