@@ -1013,7 +1013,7 @@ func (m *tuiModel) loadItemsFromStore() {
 			switch e.Content.Role {
 			case genai.RoleUser:
 				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-					for _, fr := range responses {
+					for respIdx, fr := range responses {
 						idx := -1
 						if fr.ID != "" {
 							if found, ok := toolIndexByID[fr.ID]; ok {
@@ -1033,6 +1033,13 @@ func (m *tuiModel) loadItemsFromStore() {
 							text, isErr := llm.FunctionResponseText(fr)
 							m.items[idx].toolOutput = text
 							m.items[idx].isError = isErr
+							if len(e.ToolDiffs) > 0 {
+								if diff, ok := e.ToolDiffs[fr.ID]; ok && fr.ID != "" {
+									m.items[idx].toolDiff = diff
+								} else if diff, ok := e.ToolDiffs[fmt.Sprintf("#%d", respIdx)]; ok {
+									m.items[idx].toolDiff = diff
+								}
+							}
 							m.items[idx].touch()
 						}
 					}

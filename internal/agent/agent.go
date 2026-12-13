@@ -267,6 +267,45 @@ func (r *Runtime) SwitchSession(path string) error {
 	return nil
 }
 
+// ForkSession clones the active session into a new independent session and switches to it.
+func (r *Runtime) ForkSession() (oldID, newID string, err error) {
+	r.mu.RLock()
+	store := r.store
+	sessionDir := r.sessionDir
+	r.mu.RUnlock()
+
+	oldID = store.ID()
+	forked, err := store.Fork(sessionDir)
+	if err != nil {
+		return "", "", err
+	}
+	r.mu.Lock()
+	r.store = forked
+	r.mu.Unlock()
+	r.ClearSteering()
+	return oldID, forked.ID(), nil
+}
+
+// UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
+func (r *Runtime) UndoLastTurn() (int, error) {
+	store := r.Store()
+	removed, err := store.UndoLastTurn()
+	if err != nil {
+		return 0, err
+	}
+	r.ClearSteering()
+	view := store.BuildContext()
+	r.mu.Lock()
+	if view.Model != "" {
+		r.model = view.Model
+	}
+	if view.ThinkingLevel != "" {
+		r.thinking = view.ThinkingLevel
+	}
+	r.mu.Unlock()
+	return removed, nil
+}
+
 // Stats returns live token/session metadata for status indicators.
 func (r *Runtime) Stats() SessionStats {
 	r.mu.RLock()
@@ -494,10 +533,10 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 
 		// Execute requested function calls, running consecutive read-only calls concurrently,
 		// and always persist a matching FunctionResponse for every call in original order.
-		respParts, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
+		respParts, toolDiffs, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
-		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
+		if _, perr := store.AppendContentWithDiffs(toolTurn, "", "", nil, toolDiffs); perr != nil {
 			perr = fmt.Errorf("persist tool responses: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return perr
@@ -520,8 +559,9 @@ func (r *Runtime) executeToolCalls(
 	calls []*genai.FunctionCall,
 	callSeq *int,
 	send func(Event),
-) ([]*genai.Part, error) {
+) ([]*genai.Part, map[string]string, error) {
 	respParts := make([]*genai.Part, len(calls))
+	diffs := make([]string, len(calls))
 	var cancelErr error
 
 	for i := 0; i < len(calls); {
@@ -544,7 +584,7 @@ func (r *Runtime) executeToolCalls(
 		batchLen := batchEnd - i
 		if batchLen == 1 {
 			key := nextCallKey(calls[i], callSeq)
-			respParts[i] = r.runSingleToolCall(ctx, calls[i], key, send)
+			respParts[i], diffs[i] = r.runSingleToolCall(ctx, calls[i], key, send)
 		} else {
 			keys := make([]string, batchLen)
 			for off := 0; off < batchLen; off++ {
@@ -562,7 +602,7 @@ func (r *Runtime) executeToolCalls(
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					respParts[idx] = r.runToolCallBody(ctx, call, key, send)
+					respParts[idx], diffs[idx] = r.runToolCallBody(ctx, call, key, send)
 				}()
 			}
 			wg.Wait()
@@ -573,7 +613,22 @@ func (r *Runtime) executeToolCalls(
 		}
 		i = batchEnd
 	}
-	return respParts, cancelErr
+
+	var toolDiffs map[string]string
+	for idx, d := range diffs {
+		if d == "" {
+			continue
+		}
+		if toolDiffs == nil {
+			toolDiffs = make(map[string]string)
+		}
+		key := fmt.Sprintf("#%d", idx)
+		if calls[idx] != nil && calls[idx].ID != "" {
+			key = calls[idx].ID
+		}
+		toolDiffs[key] = d
+	}
+	return respParts, toolDiffs, cancelErr
 }
 
 func nextCallKey(call *genai.FunctionCall, seq *int) string {
@@ -584,12 +639,12 @@ func nextCallKey(call *genai.FunctionCall, seq *int) string {
 	return fmt.Sprintf("call_%d", *seq)
 }
 
-func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) *genai.Part {
+func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
 	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
 	return r.runToolCallBody(ctx, call, callKey, send)
 }
 
-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) *genai.Part {
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
 	var (
 		res     tool.Result
 		toolErr error
@@ -614,7 +669,7 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
 		ToolResult:   &resCopy,
 		Err:          toolErr,
 	})
-	return llm.NewFunctionResponsePart(call, res.Output, toolErr)
+	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff
 }
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).

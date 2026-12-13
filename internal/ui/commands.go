@@ -68,6 +68,8 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model"},
 	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort"},
 	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context"},
+	{Name: "fork", Usage: "/fork", Description: "Clone this session into a new branch"},
+	{Name: "undo", Usage: "/undo", Description: "Remove the last turn from conversation history"},
 	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
@@ -152,6 +154,26 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 		return CommandOutcome{
 			Action:  ActionCompact,
 			ArgText: args,
+		}
+
+	case "fork":
+		oldID, newID, err := rt.ForkSession()
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Forked session %s -> %s.", oldID, newID),
+		}
+
+	case "undo":
+		removed, err := rt.UndoLastTurn()
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Undid last turn (%d entries removed; file edits on disk are not reverted).", removed),
 		}
 
 	case "sessions":

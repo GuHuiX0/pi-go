@@ -681,3 +681,69 @@ func TestBuildUserContentWithImagesInlineData(t *testing.T) {
 		t.Fatalf("expected attached image badge in reloaded transcript:\n%s", m.viewport.View())
 	}
 }
+
+func TestResumeRestoresEditDiffAndForkUndoCommands(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = store.AppendContent(llm.UserContent("edit foo.go"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "ed1", Name: "edit", Args: map[string]any{"path": "foo.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContentWithDiffs(
+		genai.NewContentFromParts([]*genai.Part{
+			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "ed1", Name: "edit"}, "Successfully edited foo.go", nil),
+		}, genai.RoleUser),
+		"", "", nil,
+		map[string]string{"ed1": "-1 oldLine\n+1 newLine"},
+	)
+	_, _ = store.AppendContent(llm.UserContent("second prompt"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("second reply", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     noopStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      reopened,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	// Resumed TUI must render persisted edit diff directly in the transcript.
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	vp := m.viewport.View()
+	if !strings.Contains(vp, "-1 oldLine") || !strings.Contains(vp, "+1 newLine") {
+		t.Fatalf("expected resumed transcript to display persisted diff:\n%s", vp)
+	}
+
+	// /fork switches to a new session ID preserving all entries.
+	origID := rt.Store().ID()
+	out := HandleSlashCommand(rt, "fork", "")
+	if out.Err != nil || out.Action != ActionReloadHistory || rt.Store().ID() == origID {
+		t.Fatalf("unexpected /fork outcome: %+v (id=%s)", out, rt.Store().ID())
+	}
+
+	// /undo removes the last turn ("second prompt" + "second reply").
+	out = HandleSlashCommand(rt, "undo", "")
+	if out.Err != nil || out.Action != ActionReloadHistory {
+		t.Fatalf("unexpected /undo outcome: %+v", out)
+	}
+	m.loadItemsFromStore()
+	m.refreshViewport()
+	afterUndo := m.viewport.View()
+	if strings.Contains(afterUndo, "second prompt") || !strings.Contains(afterUndo, "+1 newLine") {
+		t.Fatalf("expected /undo to remove only the second turn while keeping first diff:\n%s", afterUndo)
+	}
+}

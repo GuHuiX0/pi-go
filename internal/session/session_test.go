@@ -361,3 +361,77 @@ func TestEstimateContentTokensIncludesInlineMedia(t *testing.T) {
 		t.Fatalf("expected InlineData part to contribute at least 258 tokens, got %d", got)
 	}
 }
+
+func TestStoreToolDiffsForkAndUndo(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/proj", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = store.AppendContent(llm.UserContent("turn 1"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "e1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 50, OutputTokens: 20, TotalTokens: 70})
+	_, _ = store.AppendContentWithDiffs(
+		genai.NewContentFromParts([]*genai.Part{
+			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "e1", Name: "edit"}, "Successfully edited a.go", nil),
+		}, genai.RoleUser),
+		"", "", nil,
+		map[string]string{"e1": "-1 old\n+1 new"},
+	)
+	_, _ = store.AppendContent(llm.UserContent("turn 2"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("answer 2", genai.RoleModel), "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 90, OutputTokens: 15, TotalTokens: 105})
+
+	// 1. Reopen from disk preserves ToolDiffs.
+	reopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	entries := reopened.Entries()
+	if entries[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
+		t.Fatalf("expected ToolDiffs preserved on disk, got %+v", entries[2].ToolDiffs)
+	}
+
+	// 2. Fork clones into an independent session file with a new ID.
+	forked, err := store.Fork(dir)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if forked.ID() == store.ID() || forked.FilePath() == store.FilePath() {
+		t.Fatalf("fork must have new ID and file path: orig=%s forked=%s", store.ID(), forked.ID())
+	}
+	if len(forked.Entries()) != len(store.Entries()) {
+		t.Fatalf("fork entry count %d != orig %d", len(forked.Entries()), len(store.Entries()))
+	}
+
+	// 3. UndoLastTurn on forked removes turn 2 (user + model = 2 entries) without modifying original.
+	removed, err := forked.UndoLastTurn()
+	if err != nil {
+		t.Fatalf("UndoLastTurn: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("expected 2 entries removed, got %d", removed)
+	}
+	if len(store.Entries()) != 5 {
+		t.Fatalf("original session should remain untouched (5 entries), got %d", len(store.Entries()))
+	}
+	if len(forked.Entries()) != 3 {
+		t.Fatalf("forked session should have 3 entries after undo, got %d", len(forked.Entries()))
+	}
+	if forked.Stats().TotalUsage.TotalTokens != 70 {
+		t.Fatalf("expected stats recomputed to 70 tokens after undo, got %d", forked.Stats().TotalUsage.TotalTokens)
+	}
+
+	// Verify undo persisted cleanly to disk.
+	reopenedFork, err := Open(forked.FilePath())
+	if err != nil {
+		t.Fatalf("reopen forked: %v", err)
+	}
+	if len(reopenedFork.Entries()) != 3 || reopenedFork.Entries()[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
+		t.Fatalf("unexpected reopened forked entries after undo: %d", len(reopenedFork.Entries()))
+	}
+}

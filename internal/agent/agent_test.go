@@ -632,3 +632,89 @@ func TestSteeringInjectedBetweenToolTurnAndNextModelTurn(t *testing.T) {
 		t.Fatalf("expected post-text steering in turn 3, got %q", llm.ContentText(turn3Last))
 	}
 }
+
+func TestEditDiffPersistedInEntryWithoutBloatingFunctionResponse(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	mockStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		calls++
+		idx := calls
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx == 1 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{{
+								FunctionCall: &genai.FunctionCall{
+									ID:   "edit_1",
+									Name: "edit",
+									Args: map[string]any{
+										"path":  "hello.txt",
+										"edits": []any{map[string]any{"oldText": "beta", "newText": "BETA"}},
+									},
+								},
+							}},
+						},
+					}},
+				}, nil)
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("Updated hello.txt.", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := NewRuntime(Config{
+		Stream:     mockStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	if err := rt.Prompt(context.Background(), "capitalize beta", nil); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	foundDiff := false
+	for _, e := range reopened.Entries() {
+		if diff := e.ToolDiffs["edit_1"]; diff != "" {
+			if !strings.Contains(diff, "-2 beta") || !strings.Contains(diff, "+2 BETA") {
+				t.Fatalf("unexpected persisted diff:\n%s", diff)
+			}
+			// FunctionResponse payload itself should remain concise (without raw diff).
+			resps := llm.ContentFunctionResponses(e.Content)
+			if len(resps) != 1 {
+				t.Fatalf("expected 1 FunctionResponse, got %d", len(resps))
+			}
+			txt, _ := llm.FunctionResponseText(resps[0])
+			if strings.Contains(txt, "-2 beta") {
+				t.Fatalf("diff should not be duplicated into FunctionResponse payload: %q", txt)
+			}
+			foundDiff = true
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("expected persisted ToolDiffs for edit_1 in reopened session")
+	}
+}

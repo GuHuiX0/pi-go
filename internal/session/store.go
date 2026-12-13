@@ -98,6 +98,7 @@ type Entry struct {
 	Model      string            `json:"model,omitempty"`
 	StopReason string            `json:"stop_reason,omitempty"`
 	Usage      *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs  map[string]string `json:"tool_diffs,omitempty"`
 	Bash       *BashRecord       `json:"bash,omitempty"`
 	Compaction *CompactionRecord `json:"compaction,omitempty"`
 	Config     *ConfigRecord     `json:"config,omitempty"`
@@ -539,6 +540,13 @@ func cloneEntry(e Entry) Entry {
 		u := *e.Usage
 		cp.Usage = &u
 	}
+	if len(e.ToolDiffs) > 0 {
+		diffs := make(map[string]string, len(e.ToolDiffs))
+		for k, v := range e.ToolDiffs {
+			diffs[k] = v
+		}
+		cp.ToolDiffs = diffs
+	}
 	if e.Bash != nil {
 		b := *e.Bash
 		cp.Bash = &b
@@ -562,10 +570,28 @@ func cloneEntry(e Entry) Entry {
 
 // AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata.
 func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (Entry, error) {
+	return s.AppendContentWithDiffs(content, model, stopReason, usage, nil)
+}
+
+// AppendContentWithDiffs persists a native Gemini *genai.Content turn plus optional UI tool diffs
+// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens).
+func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (Entry, error) {
 	var uCopy *llm.Usage
 	if usage != nil {
 		u := *usage
 		uCopy = &u
+	}
+	var diffsCopy map[string]string
+	if len(toolDiffs) > 0 {
+		diffsCopy = make(map[string]string, len(toolDiffs))
+		for k, v := range toolDiffs {
+			if v != "" {
+				diffsCopy[k] = v
+			}
+		}
+		if len(diffsCopy) == 0 {
+			diffsCopy = nil
+		}
 	}
 	return s.appendEntry(Entry{
 		Type:       EntryContent,
@@ -575,7 +601,165 @@ func (s *Store) AppendContent(content *genai.Content, model, stopReason string, 
 		Model:      model,
 		StopReason: stopReason,
 		Usage:      uCopy,
+		ToolDiffs:  diffsCopy,
 	})
+}
+
+// Fork clones the current session's history into a brand-new independent session (leaving the original untouched).
+func (s *Store) Fork(sessionDir string) (*Store, error) {
+	s.mu.RLock()
+	cwd := s.cwd
+	persistent := s.filePath != ""
+	origDir := filepath.Dir(s.filePath)
+	cloned := make([]Entry, len(s.entries))
+	for i, e := range s.entries {
+		cloned[i] = cloneEntry(e)
+	}
+	s.mu.RUnlock()
+
+	id := newID()
+	now := time.Now().UTC()
+	forked := &Store{
+		id:        id,
+		cwd:       cwd,
+		createdAt: now,
+		entries:   cloned,
+	}
+	forked.recomputeStatsLocked()
+
+	if !persistent {
+		return forked, nil
+	}
+
+	dir := origDir
+	if strings.TrimSpace(sessionDir) != "" {
+		resolved, err := ResolveSessionDir(cwd, sessionDir)
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	} else if dir == "" || dir == "." {
+		resolved, err := ResolveSessionDir(cwd, "")
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	}
+
+	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
+	forked.filePath = filepath.Join(dir, filename)
+	hdr := Entry{
+		Type:      EntryHeader,
+		Version:   SessionVersion,
+		ID:        forked.id,
+		CWD:       forked.cwd,
+		Timestamp: forked.createdAt,
+	}
+	if err := writeSessionFile(forked.filePath, hdr, forked.entries); err != nil {
+		return nil, err
+	}
+	forked.headerSaved = true
+	return forked, nil
+}
+
+// UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
+// model/tool entries from the session, atomically rewriting the JSONL file if persisted.
+func (s *Store) UndoLastTurn() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutIdx := -1
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		switch e.Type {
+		case EntryCompaction, EntryBash:
+			cutIdx = i
+		case EntryContent:
+			if e.Content != nil && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
+				cutIdx = i
+			}
+		}
+		if cutIdx >= 0 {
+			break
+		}
+	}
+	if cutIdx < 0 {
+		return 0, errors.New("nothing to undo")
+	}
+
+	removed := len(s.entries) - cutIdx
+	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
+
+	if s.filePath != "" && s.headerSaved {
+		hdr := Entry{
+			Type:      EntryHeader,
+			Version:   SessionVersion,
+			ID:        s.id,
+			CWD:       s.cwd,
+			Timestamp: s.createdAt,
+		}
+		if err := writeSessionFile(s.filePath, hdr, remaining); err != nil {
+			return 0, err
+		}
+	}
+
+	s.entries = remaining
+	s.recomputeStatsLocked()
+	return removed, nil
+}
+
+func writeSessionFile(path string, hdr Entry, entries []Entry) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pi-session-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	writeLine := func(e Entry) error {
+		b, merr := json.Marshal(e)
+		if merr != nil {
+			return merr
+		}
+		_, werr := tmp.Write(append(b, '\n'))
+		return werr
+	}
+
+	if err := writeLine(hdr); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	for _, e := range entries {
+		if err := writeLine(e); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Store) AppendBash(rec BashRecord) (Entry, error) {

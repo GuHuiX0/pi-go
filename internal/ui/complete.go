@@ -52,7 +52,6 @@ var slashCommandsWithArgs = map[string]bool{
 	"thinking": true,
 	"compact":  true,
 	"resume":   true,
-	"fork":     true,
 }
 
 type fileIndexCache struct {
