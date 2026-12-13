@@ -42,7 +42,10 @@ Directory structure:
     │   │   └── write.go
     │   └── web/
     │       ├── static/
+    │       │   ├── app.css
+    │       │   ├── app.js
     │       │   └── index.html
+    │       ├── bridge.go
     │       ├── browser.go
     │       ├── embed.go
     │       ├── server.go
@@ -89,9 +92,9 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             JSONL store, /fork, /undo, single-copy API context view
+│   ├── store.go             JSONL store, /fork, /undo, ForEachEntry, single-copy API context view
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
-│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, head/tail session summaries
+│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached head/tail session summaries
 │   └── compaction.go        Zero-alloc token estimation, turn-safe cut points, file tracking, checkpointing
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
@@ -101,11 +104,12 @@ internal/
 │   ├── attachments.go       @image.{png,jpg,webp,gif} + uploaded image InlineData builder
 │   └── fileindex.go         .gitignore-aware stale-while-revalidate workspace file index
 └── web/                     Layer 6: Local HTTP/SSE server & embedded minimalist WebUI
-    ├── server.go            Loopback-only HTTP/SSE server, per-port token cookie, Host/Origin checks, panic recovery
-    ├── transcript.go        Atomic live/replay snapshot builder for SSE tabs & reloads
+    ├── server.go            Loopback-only HTTP/SSE server, per-port token cookie, multipart input, strict CSP
+    ├── bridge.go            Lock-lean run orchestration, SSE broadcast, steering & draft/image restore
+    ├── transcript.go        Atomic live/replay snapshot builder with interrupted-tool detection
     ├── browser.go           Cross-platform default browser launcher
-    ├── embed.go             go:embed static/index.html
-    └── static/index.html    Single-file Light/Dark WebUI (SSE streaming, Markdown tables, diffs, Ctrl+V images, @file)
+    ├── embed.go             go:embed static/*
+    └── static/              Zero-build frontend (index.html, app.css, app.js: O(1) streaming MD, lazy DOM, windowed history)
 ```
 
 ## Quick Start
@@ -5665,6 +5669,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/genai"
@@ -5675,7 +5680,43 @@ import (
 const (
 	sessionSummaryFullScanMaxBytes = 128 * 1024
 	sessionSummarySampleBytes      = 64 * 1024
+	maxSummaryCacheEntries         = 512
 )
+
+type cachedSessionSummary struct {
+	size        int64
+	modTimeNano int64
+	summary     SessionSummary
+}
+
+var (
+	summaryCacheMu sync.RWMutex
+	summaryCache   = make(map[string]cachedSessionSummary)
+)
+
+func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary {
+	modNano := modTime.UnixNano()
+	summaryCacheMu.RLock()
+	if hit, ok := summaryCache[path]; ok && hit.size == size && hit.modTimeNano == modNano {
+		summaryCacheMu.RUnlock()
+		return hit.summary
+	}
+	summaryCacheMu.RUnlock()
+
+	sum := summarizeSessionFile(path, size, modTime)
+
+	summaryCacheMu.Lock()
+	if len(summaryCache) >= maxSummaryCacheEntries {
+		clear(summaryCache)
+	}
+	summaryCache[path] = cachedSessionSummary{
+		size:        size,
+		modTimeNano: modNano,
+		summary:     sum,
+	}
+	summaryCacheMu.Unlock()
+	return sum
+}
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
 func DefaultSessionsRoot() (string, error) {
@@ -5847,7 +5888,7 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, summarizeSessionFile(fullPath, info.Size(), info.ModTime()))
+		out = append(out, getCachedSummary(fullPath, info.Size(), info.ModTime()))
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -6542,6 +6583,54 @@ func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
 	}
 }
 
+func TestForEachEntryAndListSessionsSummaryCache(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	s, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendContent(llm.UserContent("first prompt"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendContent(genai.NewContentFromText("first reply", genai.RoleModel), "gemini-2.5-pro", "stop", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ForEachEntry visits all entries in order and respects early stop.
+	var visited []EntryType
+	s.ForEachEntry(func(e Entry) bool {
+		visited = append(visited, e.Type)
+		return true
+	})
+	if len(visited) != 2 || visited[0] != EntryContent || visited[1] != EntryContent {
+		t.Fatalf("unexpected ForEachEntry visit sequence: %v", visited)
+	}
+	count := 0
+	s.ForEachEntry(func(e Entry) bool {
+		count++
+		return false
+	})
+	if count != 1 {
+		t.Fatalf("expected ForEachEntry early stop at 1, got %d", count)
+	}
+
+	// Verify ListSessions populates cache and refreshes automatically when the file grows.
+	list1, err := ListSessions(dir, sessDir)
+	if err != nil || len(list1) != 1 || list1[0].MessageCount != 2 || list1[0].Preview != "first prompt" {
+		t.Fatalf("unexpected first ListSessions result: %+v (err=%v)", list1, err)
+	}
+
+	if _, err := s.AppendContent(llm.UserContent("second prompt"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	list2, err := ListSessions(dir, sessDir)
+	if err != nil || len(list2) != 1 || list2[0].MessageCount != 3 {
+		t.Fatalf("expected cache invalidation on append (3 msgs), got %+v (err=%v)", list2, err)
+	}
+}
+
 ================================================
 FILE: internal/session/store.go
 ================================================
@@ -6795,6 +6884,22 @@ func (s *Store) Entries() []Entry {
 		cp[i] = cloneEntry(e)
 	}
 	return cp
+}
+
+// ForEachEntry visits each stored entry in order under a read lock without deep-cloning.
+// Callers must treat the visited Entry and its nested pointers as strictly read-only
+// and must not call back into mutating Store methods during iteration.
+func (s *Store) ForEachEntry(fn func(Entry) bool) {
+	if fn == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.entries {
+		if !fn(e) {
+			return
+		}
+	}
 }
 
 func cloneEntry(e Entry) Entry {
@@ -10307,6 +10412,479 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 }
 
 ================================================
+FILE: internal/web/bridge.go
+================================================
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/app"
+	"pi-go/internal/llm"
+)
+
+// preparedInput holds a parsed user submission whose @image files and uploads have
+// already been resolved into a *genai.Content outside s.mu.
+type preparedInput struct {
+	parsed      app.ParsedInput
+	content     *genai.Content
+	imgLabels   []string
+	warnings    []string
+	uploadNames []string
+}
+
+func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
+	parsed := app.ParseInput(raw)
+	if len(uploads) > 0 && parsed.Kind != app.InputPrompt {
+		// Treat inputs carrying explicit image uploads as prompts rather than commands.
+		parsed = app.ParsedInput{Kind: app.InputPrompt, Raw: strings.TrimSpace(raw)}
+	}
+	prep := preparedInput{parsed: parsed}
+	if parsed.Kind == app.InputPrompt {
+		prep.content, prep.imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
+		for i, u := range uploads {
+			name := strings.TrimSpace(u.Name)
+			if name == "" {
+				name = fmt.Sprintf("image-%d", i+1)
+			}
+			prep.uploadNames = append(prep.uploadNames, filepath.Base(name))
+		}
+	}
+	return prep
+}
+
+// SubmitInitial queues an initial CLI prompt through the exact same input pipeline as the WebUI.
+func (s *Server) SubmitInitial(raw string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	prep := prepareInput(s.rt.CWD(), raw, nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.submitPreparedLocked(prep)
+}
+
+func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status string) {
+	if s.switching {
+		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
+		return false, "busy"
+	}
+
+	if s.running {
+		if prep.parsed.Kind != app.InputPrompt {
+			s.broadcastLocked("toast", map[string]any{
+				"message": "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
+			})
+			return false, "busy"
+		}
+		if s.runningPrompt {
+			for _, w := range prep.warnings {
+				if item := s.transcript.appendNotice(w, true); item != nil {
+					s.broadcastLocked("item_add", map[string]any{"item": *item})
+				}
+			}
+			s.rt.EnqueueSteering(prep.content)
+			s.queuedSteering = append(s.queuedSteering, prep)
+			s.broadcastLocked("run_state", s.buildRunStateLocked())
+			return false, "steered"
+		}
+		s.queuedFollowUps = append(s.queuedFollowUps, prep)
+		s.broadcastLocked("run_state", s.buildRunStateLocked())
+		return false, "queued"
+	}
+
+	switch prep.parsed.Kind {
+	case app.InputSlash:
+		outcome := app.HandleSlashCommand(s.rt, prep.parsed.Command, prep.parsed.Args)
+		switch outcome.Action {
+		case app.ActionQuit:
+			s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
+			return true, "quit"
+		case app.ActionCompact:
+			s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
+				_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
+				return err
+			})
+			return false, "compacting"
+		case app.ActionReloadHistory:
+			s.transcript.loadFromStore(s.rt, s.rt.Store())
+			s.broadcastLocked("snapshot", s.buildSnapshotLocked())
+			if outcome.Notice != "" {
+				s.broadcastLocked("toast", map[string]any{"message": outcome.Notice})
+			}
+			return false, "reloaded"
+		default:
+			if outcome.Err != nil {
+				if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
+					s.broadcastLocked("item_add", map[string]any{"item": *item})
+				}
+			} else if outcome.Notice != "" {
+				if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
+					s.broadcastLocked("item_add", map[string]any{"item": *item})
+				}
+			}
+			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+			return false, "command"
+		}
+
+	case app.InputBashContext:
+		cmd := prep.parsed.Command
+		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
+			_, err := s.rt.ExecBash(ctx, cmd, false, emit)
+			return err
+		})
+		return false, "bash"
+
+	case app.InputBashExcluded:
+		cmd := prep.parsed.Command
+		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
+			_, err := s.rt.ExecBash(ctx, cmd, true, emit)
+			return err
+		})
+		return false, "bash"
+
+	default:
+		s.startPreparedPromptLocked(prep)
+		return false, "started"
+	}
+}
+
+func (s *Server) startPreparedPromptLocked(prep preparedInput) {
+	for _, w := range prep.warnings {
+		if item := s.transcript.appendNotice(w, true); item != nil {
+			s.broadcastLocked("item_add", map[string]any{"item": *item})
+		}
+	}
+	if item := s.transcript.appendUser(prep.parsed.Raw, prep.imgLabels); item != nil {
+		s.broadcastLocked("item_add", map[string]any{"item": *item})
+	}
+	content := prep.content
+	s.startAsyncRunLocked("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
+		return s.rt.PromptContent(ctx, content, emit)
+	})
+}
+
+func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx context.Context, emit func(agent.Event)) error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	s.running = true
+	s.runningPrompt = isPrompt
+	s.runLabel = label
+	s.runStartedAt = time.Now()
+	s.runErrorShown = false
+	s.cancelRun = cancel
+	s.runDone = done
+	s.broadcastLocked("run_state", s.buildRunStateLocked())
+
+	go func() {
+		defer close(done)
+		err := fn(ctx, func(ev agent.Event) {
+			s.mu.Lock()
+			s.applyAgentEventLocked(ev)
+			s.mu.Unlock()
+		})
+		s.mu.Lock()
+		s.finishRunLocked(err)
+		s.mu.Unlock()
+	}()
+}
+
+func (s *Server) applyAgentEventLocked(ev agent.Event) {
+	switch ev.Kind {
+	case agent.EventThoughtDelta:
+		prevLabel := s.runLabel
+		s.runLabel = "Thinking..."
+		li, created := s.transcript.ensureStreamingAssistant()
+		if created {
+			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
+		}
+		li.appendThought(ev.Delta)
+		s.broadcastLocked("assistant_delta", map[string]any{
+			"id":    li.item.ID,
+			"kind":  "thought",
+			"delta": ev.Delta,
+		})
+		if prevLabel != s.runLabel {
+			s.broadcastLocked("run_state", s.buildRunStateLocked())
+		}
+
+	case agent.EventTextDelta:
+		prevLabel := s.runLabel
+		s.runLabel = "Responding..."
+		li, created := s.transcript.ensureStreamingAssistant()
+		if created {
+			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
+		}
+		li.appendText(ev.Delta)
+		s.broadcastLocked("assistant_delta", map[string]any{
+			"id":    li.item.ID,
+			"kind":  "text",
+			"delta": ev.Delta,
+		})
+		if prevLabel != s.runLabel {
+			s.broadcastLocked("run_state", s.buildRunStateLocked())
+		}
+
+	case agent.EventAssistantEnd:
+		if id := s.transcript.finishStreamingAssistant(); id != "" {
+			s.broadcastLocked("assistant_end", map[string]any{"id": id})
+		}
+		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+
+	case agent.EventToolStart:
+		if ev.FunctionCall != nil {
+			if item := s.transcript.startTool(s.rt, ev.CallKey, ev.FunctionCall, false); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+			s.runLabel = s.transcript.activeToolsSummary(ev.FunctionCall.Name)
+			s.broadcastLocked("run_state", s.buildRunStateLocked())
+		}
+
+	case agent.EventToolUpdate:
+		if id, ok := s.transcript.updateTool(ev.CallKey, ev.Output); ok {
+			s.broadcastLocked("tool_update", map[string]any{"id": id, "output": ev.Output})
+		}
+
+	case agent.EventToolEnd:
+		var output, diff string
+		if ev.ToolResult != nil {
+			output = ev.ToolResult.Output
+			diff = ev.ToolResult.Diff
+		}
+		if item := s.transcript.finishTool(ev.CallKey, output, diff, ev.Err); item != nil {
+			s.broadcastLocked("tool_end", map[string]any{"item": *item})
+		}
+		s.runLabel = s.transcript.activeToolsSummary("")
+		s.broadcastLocked("run_state", s.buildRunStateLocked())
+
+	case agent.EventBashStart:
+		if item := s.transcript.startBash(ev.Command, ev.ExcludeFromContext); item != nil {
+			s.broadcastLocked("item_add", map[string]any{"item": *item})
+		}
+
+	case agent.EventBashUpdate:
+		if id, ok := s.transcript.updateBash(ev.Output); ok {
+			s.broadcastLocked("bash_update", map[string]any{"id": id, "output": ev.Output})
+		}
+
+	case agent.EventBashEnd:
+		if item := s.transcript.finishBash(ev.Bash, ev.Err); item != nil {
+			s.broadcastLocked("bash_end", map[string]any{"item": *item})
+		}
+		if ev.Err != nil {
+			s.runErrorShown = true
+		}
+		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+
+	case agent.EventCompactionStart:
+		s.runLabel = fmt.Sprintf("Compacting context (%s)...", ev.Reason)
+		s.broadcastLocked("run_state", s.buildRunStateLocked())
+
+	case agent.EventCompactionEnd:
+		if ev.Err != nil {
+			s.runErrorShown = true
+			if item := s.transcript.appendNotice("Compaction failed: "+ev.Err.Error(), true); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		} else if item := s.transcript.appendCompaction(ev.Compaction); item != nil {
+			s.broadcastLocked("item_add", map[string]any{"item": *item})
+		}
+		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+
+	case agent.EventSteeringInjected:
+		if len(s.queuedSteering) > 0 {
+			s.queuedSteering = s.queuedSteering[1:]
+		}
+		if item := s.transcript.appendUser(llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
+			s.broadcastLocked("item_add", map[string]any{"item": *item})
+		}
+		s.broadcastLocked("run_state", s.buildRunStateLocked())
+
+	case agent.EventError:
+		if ev.Err != nil {
+			s.runErrorShown = true
+			if item := s.transcript.appendNotice(ev.Err.Error(), true); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		}
+	}
+}
+
+func (s *Server) finishRunLocked(err error) {
+	s.running = false
+	s.runningPrompt = false
+	s.runLabel = ""
+	s.cancelRun = nil
+	s.runDone = nil
+	errShown := s.runErrorShown
+	s.runErrorShown = false
+
+	if id := s.transcript.finishStreamingAssistant(); id != "" {
+		s.broadcastLocked("assistant_end", map[string]any{"id": id})
+	}
+	s.rt.ClearSteering()
+
+	if err != nil {
+		switch {
+		case errors.Is(err, context.Canceled):
+			if item := s.transcript.appendNotice("Cancelled.", false); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		case errors.Is(err, agent.ErrMaxTurnsReached):
+			msg := fmt.Sprintf("%s. Send \"continue\" to keep going, or adjust with --max-turns.", err.Error())
+			if item := s.transcript.appendNotice(msg, false); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		case !errShown:
+			if item := s.transcript.appendNotice(err.Error(), true); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		}
+
+		// Return any unconsumed steering/follow-ups to the composer (and explicitly report
+		// any uploaded images that weren't sent so nothing vanishes silently).
+		var leftoverText []string
+		var droppedImages []string
+		for _, q := range s.queuedSteering {
+			if strings.TrimSpace(q.parsed.Raw) != "" {
+				leftoverText = append(leftoverText, q.parsed.Raw)
+			}
+			droppedImages = append(droppedImages, q.uploadNames...)
+		}
+		for _, q := range s.queuedFollowUps {
+			if strings.TrimSpace(q.parsed.Raw) != "" {
+				leftoverText = append(leftoverText, q.parsed.Raw)
+			}
+			droppedImages = append(droppedImages, q.uploadNames...)
+		}
+		s.queuedSteering = nil
+		s.queuedFollowUps = nil
+		if len(leftoverText) > 0 || len(droppedImages) > 0 {
+			s.broadcastLocked("restore_draft", map[string]any{
+				"text":          strings.Join(leftoverText, "\n"),
+				"droppedImages": droppedImages,
+			})
+		}
+	} else if len(s.queuedSteering) > 0 {
+		// Steering submitted after the agent's last check before finish: promote to follow-ups.
+		s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
+		s.queuedSteering = nil
+	}
+
+	s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+	s.broadcastLocked("run_state", s.buildRunStateLocked())
+
+	if err == nil && len(s.queuedFollowUps) > 0 {
+		next := s.queuedFollowUps[0]
+		s.queuedFollowUps = s.queuedFollowUps[1:]
+		s.startPreparedPromptLocked(next)
+	}
+}
+
+func (s *Server) broadcastLocked(event string, payload any) {
+	if len(s.subs) == 0 {
+		return
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.broadcastRawLocked(event, data)
+}
+
+func (s *Server) broadcastRawLocked(event string, data []byte) {
+	if len(s.subs) == 0 {
+		return
+	}
+	msg := sseMessage{event: event, data: data}
+	for sub := range s.subs {
+		select {
+		case sub.ch <- msg:
+		default:
+			// Slow subscriber: drop cleanly so agent execution is never blocked;
+			// EventSource will reconnect and receive a fresh atomic snapshot.
+			close(sub.ch)
+			delete(s.subs, sub)
+		}
+	}
+}
+
+func (s *Server) buildRunStateLocked() RunStateDTO {
+	rs := RunStateDTO{
+		Running:       s.running,
+		RunningPrompt: s.runningPrompt,
+		RunLabel:      s.runLabel,
+		QueuedCount:   len(s.queuedSteering) + len(s.queuedFollowUps),
+	}
+	if s.running && !s.runStartedAt.IsZero() {
+		rs.StartedAtMs = s.runStartedAt.UnixMilli()
+	}
+	if len(s.queuedSteering) > 0 {
+		rs.QueuedPreview = s.queuedSteering[0].parsed.Raw
+	} else if len(s.queuedFollowUps) > 0 {
+		rs.QueuedPreview = s.queuedFollowUps[0].parsed.Raw
+	}
+	return rs
+}
+
+func (s *Server) buildSnapshotLocked() SnapshotDTO {
+	models := make([]ModelDTO, len(llm.DefaultGeminiModels))
+	for i, m := range llm.DefaultGeminiModels {
+		models[i] = ModelDTO{
+			ID:            m.ID,
+			Description:   m.Description,
+			ContextWindow: m.ContextWindow,
+		}
+	}
+	levels := make([]string, len(llm.ValidThinkingLevels))
+	for i, l := range llm.ValidThinkingLevels {
+		levels[i] = string(l)
+	}
+	return SnapshotDTO{
+		Items:          s.transcript.snapshot(),
+		Stats:          statsDTOFromRuntime(s.rt),
+		RunState:       s.buildRunStateLocked(),
+		Models:         models,
+		ThinkingLevels: levels,
+		Commands:       app.BuiltinCommands,
+		Tools:          s.rt.ToolNames(),
+	}
+}
+
+func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
+	st := rt.Stats()
+	return StatsDTO{
+		SessionID:     st.SessionID,
+		SessionPath:   st.SessionPath,
+		Ephemeral:     st.SessionPath == "",
+		CWD:           filepath.ToSlash(st.CWD),
+		Model:         st.Model,
+		ThinkingLevel: string(st.ThinkingLevel),
+		ContextTokens: st.ContextTokens,
+		ContextWindow: st.ContextWindow,
+		TotalUsage: UsageDTO{
+			InputTokens:   st.TotalUsage.InputTokens,
+			OutputTokens:  st.TotalUsage.OutputTokens,
+			ThoughtTokens: st.TotalUsage.ThoughtTokens,
+			CachedTokens:  st.TotalUsage.CachedTokens,
+			TotalTokens:   st.TotalUsage.TotalTokens,
+		},
+		EntryCount: st.EntryCount,
+	}
+}
+
+================================================
 FILE: internal/web/browser.go
 ================================================
 package web
@@ -10335,10 +10913,10 @@ FILE: internal/web/embed.go
 ================================================
 package web
 
-import _ "embed"
+import "embed"
 
-//go:embed static/index.html
-var indexHTML []byte
+//go:embed static/*
+var staticFS embed.FS
 
 ================================================
 FILE: internal/web/server.go
@@ -10354,6 +10932,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -10375,7 +10954,7 @@ const (
 	DefaultAddr = "127.0.0.1:0"
 
 	tokenCookiePrefix   = "pi_token"
-	maxJSONRequestBytes = 32 << 20 // 32 MiB (accommodates base64-encoded images up to 15 MiB)
+	maxInputBodyBytes   = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
 	sseSubscriberBuffer = 1024
 	sseKeepalivePeriod  = 20 * time.Second
 )
@@ -10452,11 +11031,6 @@ type SessionSummaryDTO struct {
 	Current      bool   `json:"current"`
 }
 
-type queuedInput struct {
-	Text    string
-	Uploads []app.ImageUpload
-}
-
 type sseMessage struct {
 	event string
 	data  []byte
@@ -10479,6 +11053,7 @@ type Server struct {
 
 	mu              sync.Mutex
 	transcript      webTranscript
+	switching       bool
 	running         bool
 	runningPrompt   bool
 	runLabel        string
@@ -10486,8 +11061,8 @@ type Server struct {
 	runErrorShown   bool
 	cancelRun       context.CancelFunc
 	runDone         chan struct{}
-	queuedSteering  []queuedInput
-	queuedFollowUps []queuedInput
+	queuedSteering  []preparedInput
+	queuedFollowUps []preparedInput
 
 	subs         map[*subscriber]struct{}
 	shutdownCh   chan struct{}
@@ -10508,11 +11083,12 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 		subs:         make(map[*subscriber]struct{}),
 		shutdownCh:   make(chan struct{}),
 	}
-	s.transcript.loadEntries(rt, rt.Store().Entries())
+	s.transcript.loadFromStore(rt, rt.Store())
 	s.fileCache.Warmup(rt.CWD())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handleIndex)
+	mux.HandleFunc("GET /static/{file}", s.handleStatic)
 	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
@@ -10583,17 +11159,6 @@ func (s *Server) Stop() {
 		case <-time.After(2 * time.Second):
 		}
 	}
-}
-
-// SubmitInitial queues an initial CLI prompt through the exact same input pipeline as the WebUI.
-func (s *Server) SubmitInitial(raw string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.submitLocked(raw, nil)
 }
 
 // Run binds a loopback HTTP listener, prints the tokenized URL, optionally opens the browser,
@@ -10765,7 +11330,8 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if r.Method == http.MethodPost {
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-			if ct != "" && !strings.HasPrefix(ct, "application/json") {
+			allowMultipart := r.URL.Path == "/api/input" && strings.HasPrefix(ct, "multipart/form-data")
+			if ct != "" && !strings.HasPrefix(ct, "application/json") && !allowMultipart {
 				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 				return
 			}
@@ -10784,7 +11350,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'")
 
 	if !s.validateHost(r) {
 		http.Error(w, "invalid Host header", http.StatusForbidden)
@@ -10812,8 +11378,47 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	data, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		http.Error(w, "missing index.html", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(indexHTML)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if !s.validateHost(r) {
+		http.Error(w, "invalid Host header", http.StatusForbidden)
+		return
+	}
+	if !s.isAuthenticated(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	name := r.PathValue("file")
+	var contentType string
+	switch name {
+	case "app.css":
+		contentType = "text/css; charset=utf-8"
+	case "app.js":
+		contentType = "text/javascript; charset=utf-8"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	data, err := staticFS.ReadFile("static/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -10834,8 +11439,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	sub := &subscriber{ch: make(chan sseMessage, sseSubscriberBuffer)}
 
-	// Register subscriber and build the initial snapshot atomically under s.mu so
-	// no live event can be missed or duplicated between snapshot and stream.
+	// Register subscriber and capture a detached snapshot atomically under s.mu,
+	// then marshal the snapshot outside the lock so big histories don't stall live runs.
 	s.mu.Lock()
 	select {
 	case <-s.shutdownCh:
@@ -10844,7 +11449,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 	s.subs[sub] = struct{}{}
-	snapBytes, _ := json.Marshal(s.buildSnapshotLocked())
+	snap := s.buildSnapshotLocked()
 	s.mu.Unlock()
 
 	defer func() {
@@ -10856,6 +11461,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
 	if _, err := fmt.Fprint(w, "retry: 1000\n\n"); err != nil {
 		return
 	}
@@ -10906,38 +11515,33 @@ type inputRequest struct {
 }
 
 func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestBytes)
-	var req inputRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+	r.Body = http.MaxBytesReader(w, r.Body, maxInputBodyBytes)
+
+	var (
+		text    string
+		uploads []app.ImageUpload
+		err     error
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		text, uploads, err = parseMultipartInput(r)
+	} else {
+		text, uploads, err = parseJSONInput(r)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	uploads := make([]app.ImageUpload, 0, len(req.Images))
-	for _, img := range req.Images {
-		rawB64 := strings.TrimSpace(img.DataBase64)
-		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
-			rawB64 = rawB64[idx+1:]
-		}
-		data, err := base64.StdEncoding.DecodeString(rawB64)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid base64 image %q", img.Name))
-			return
-		}
-		uploads = append(uploads, app.ImageUpload{
-			Name:     img.Name,
-			MIMEType: img.MIMEType,
-			Data:     data,
-		})
-	}
-
-	if strings.TrimSpace(req.Text) == "" && len(uploads) == 0 {
+	if strings.TrimSpace(text) == "" && len(uploads) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "empty input")
 		return
 	}
 
+	// Resolve @image files on disk OUTSIDE s.mu so slow/large file reads never block SSE or /api/cancel.
+	prep := prepareInput(s.rt.CWD(), text, uploads)
+
 	s.mu.Lock()
-	quit, status := s.submitLocked(req.Text, uploads)
+	quit, status := s.submitPreparedLocked(prep)
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -10948,6 +11552,78 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	if quit && s.onQuit != nil {
 		go s.onQuit()
 	}
+}
+
+func parseJSONInput(r *http.Request) (string, []app.ImageUpload, error) {
+	var req inputRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return "", nil, fmt.Errorf("invalid JSON payload: %w", err)
+	}
+	uploads := make([]app.ImageUpload, 0, len(req.Images))
+	for _, img := range req.Images {
+		rawB64 := strings.TrimSpace(img.DataBase64)
+		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
+			rawB64 = rawB64[idx+1:]
+		}
+		data, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid base64 image %q", img.Name)
+		}
+		uploads = append(uploads, app.ImageUpload{
+			Name:     img.Name,
+			MIMEType: img.MIMEType,
+			Data:     data,
+		})
+	}
+	return req.Text, uploads, nil
+}
+
+func parseMultipartInput(r *http.Request) (string, []app.ImageUpload, error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid multipart payload: %w", err)
+	}
+	var (
+		text    string
+		uploads []app.ImageUpload
+	)
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("read multipart payload: %w", err)
+		}
+		switch part.FormName() {
+		case "text":
+			b, rerr := io.ReadAll(io.LimitReader(part, 4<<20))
+			_ = part.Close()
+			if rerr != nil {
+				return "", nil, fmt.Errorf("read text field: %w", rerr)
+			}
+			text = string(b)
+		case "images":
+			data, rerr := io.ReadAll(io.LimitReader(part, app.MaxInlineImageBytes+1))
+			_ = part.Close()
+			if rerr != nil {
+				return "", nil, fmt.Errorf("read image %q: %w", part.FileName(), rerr)
+			}
+			mimeType := strings.TrimSpace(part.Header.Get("Content-Type"))
+			if mimeType == "" || mimeType == "application/octet-stream" {
+				mimeType = http.DetectContentType(data)
+			}
+			uploads = append(uploads, app.ImageUpload{
+				Name:     part.FileName(),
+				MIMEType: mimeType,
+				Data:     data,
+			})
+		default:
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+		}
+	}
+	return text, uploads, nil
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -11005,28 +11681,46 @@ func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	if s.running {
+	if s.running || s.switching {
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "cannot switch sessions while a run is active")
+		writeJSONError(w, http.StatusConflict, "cannot switch sessions while a run or switch is active")
 		return
 	}
-	path, err := app.ResolveResumeTarget(s.rt.CWD(), s.rt.SessionDir(), ref)
-	if err != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if err := s.rt.SwitchSession(path); err != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	s.transcript.loadEntries(s.rt, s.rt.Store().Entries())
-	s.broadcastLocked("snapshot", s.buildSnapshotLocked())
-	s.broadcastLocked("toast", map[string]any{
-		"message": fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel()),
-	})
+	s.switching = true
+	cwd := s.rt.CWD()
+	sessDir := s.rt.SessionDir()
 	s.mu.Unlock()
+
+	// Perform directory lookup & JSONL replay outside s.mu so SSE and /api/ping stay responsive.
+	path, resolveErr := app.ResolveResumeTarget(cwd, sessDir, ref)
+	var switchErr error
+	if resolveErr == nil {
+		switchErr = s.rt.SwitchSession(path)
+	}
+
+	s.mu.Lock()
+	s.switching = false
+	if resolveErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, resolveErr.Error())
+		return
+	}
+	if switchErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, switchErr.Error())
+		return
+	}
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	toastMsg := fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel())
+	s.mu.Unlock()
+
+	if snapBytes, err := json.Marshal(snap); err == nil {
+		s.mu.Lock()
+		s.broadcastRawLocked("snapshot", snapBytes)
+		s.broadcastLocked("toast", map[string]any{"message": toastMsg})
+		s.mu.Unlock()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -11045,7 +11739,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	if s.running {
+	if s.running || s.switching {
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusConflict, "cannot change model or thinking level while a run is active")
 		return
@@ -11083,407 +11777,6 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"files": files})
 }
 
-// --- Run Orchestration & Event Broadcast ---
-
-func (s *Server) submitLocked(raw string, uploads []app.ImageUpload) (quit bool, status string) {
-	parsed := app.ParseInput(raw)
-	if len(uploads) > 0 && parsed.Kind != app.InputPrompt {
-		// Treat inputs carrying explicit image uploads as prompts rather than commands.
-		parsed = app.ParsedInput{Kind: app.InputPrompt, Raw: strings.TrimSpace(raw)}
-	}
-
-	if s.running {
-		if parsed.Kind != app.InputPrompt {
-			s.broadcastLocked("toast", map[string]any{
-				"message": "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
-			})
-			return false, "busy"
-		}
-		if s.runningPrompt {
-			content, _, warnings := app.BuildUserContentWithImages(s.rt.CWD(), parsed.Raw, uploads...)
-			for _, w := range warnings {
-				if item := s.transcript.appendNotice(w, true); item != nil {
-					s.broadcastLocked("item_add", map[string]any{"item": *item})
-				}
-			}
-			s.rt.EnqueueSteering(content)
-			s.queuedSteering = append(s.queuedSteering, queuedInput{Text: parsed.Raw, Uploads: uploads})
-			s.broadcastLocked("run_state", s.buildRunStateLocked())
-			return false, "steered"
-		}
-		s.queuedFollowUps = append(s.queuedFollowUps, queuedInput{Text: parsed.Raw, Uploads: uploads})
-		s.broadcastLocked("run_state", s.buildRunStateLocked())
-		return false, "queued"
-	}
-
-	switch parsed.Kind {
-	case app.InputSlash:
-		outcome := app.HandleSlashCommand(s.rt, parsed.Command, parsed.Args)
-		switch outcome.Action {
-		case app.ActionQuit:
-			s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
-			return true, "quit"
-		case app.ActionCompact:
-			s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
-				_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
-				return err
-			})
-			return false, "compacting"
-		case app.ActionReloadHistory:
-			s.transcript.loadEntries(s.rt, s.rt.Store().Entries())
-			s.broadcastLocked("snapshot", s.buildSnapshotLocked())
-			if outcome.Notice != "" {
-				s.broadcastLocked("toast", map[string]any{"message": outcome.Notice})
-			}
-			return false, "reloaded"
-		default:
-			if outcome.Err != nil {
-				if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
-					s.broadcastLocked("item_add", map[string]any{"item": *item})
-				}
-			} else if outcome.Notice != "" {
-				if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
-					s.broadcastLocked("item_add", map[string]any{"item": *item})
-				}
-			}
-			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-			return false, "command"
-		}
-
-	case app.InputBashContext:
-		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
-			_, err := s.rt.ExecBash(ctx, parsed.Command, false, emit)
-			return err
-		})
-		return false, "bash"
-
-	case app.InputBashExcluded:
-		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
-			_, err := s.rt.ExecBash(ctx, parsed.Command, true, emit)
-			return err
-		})
-		return false, "bash"
-
-	default:
-		s.startPromptLocked(parsed.Raw, uploads)
-		return false, "started"
-	}
-}
-
-func (s *Server) startPromptLocked(prompt string, uploads []app.ImageUpload) {
-	content, imgLabels, warnings := app.BuildUserContentWithImages(s.rt.CWD(), prompt, uploads...)
-	for _, w := range warnings {
-		if item := s.transcript.appendNotice(w, true); item != nil {
-			s.broadcastLocked("item_add", map[string]any{"item": *item})
-		}
-	}
-	if item := s.transcript.appendUser(prompt, imgLabels); item != nil {
-		s.broadcastLocked("item_add", map[string]any{"item": *item})
-	}
-	s.startAsyncRunLocked("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
-		return s.rt.PromptContent(ctx, content, emit)
-	})
-}
-
-func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx context.Context, emit func(agent.Event)) error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-
-	s.running = true
-	s.runningPrompt = isPrompt
-	s.runLabel = label
-	s.runStartedAt = time.Now()
-	s.runErrorShown = false
-	s.cancelRun = cancel
-	s.runDone = done
-	s.broadcastLocked("run_state", s.buildRunStateLocked())
-
-	go func() {
-		defer close(done)
-		err := fn(ctx, func(ev agent.Event) {
-			s.mu.Lock()
-			s.applyAgentEventLocked(ev)
-			s.mu.Unlock()
-		})
-		s.mu.Lock()
-		s.finishRunLocked(err)
-		s.mu.Unlock()
-	}()
-}
-
-func (s *Server) applyAgentEventLocked(ev agent.Event) {
-	switch ev.Kind {
-	case agent.EventThoughtDelta:
-		prevLabel := s.runLabel
-		s.runLabel = "Thinking..."
-		li, created := s.transcript.ensureStreamingAssistant()
-		if created {
-			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
-		}
-		li.appendThought(ev.Delta)
-		s.broadcastLocked("assistant_delta", map[string]any{
-			"id":    li.item.ID,
-			"kind":  "thought",
-			"delta": ev.Delta,
-		})
-		if prevLabel != s.runLabel {
-			s.broadcastLocked("run_state", s.buildRunStateLocked())
-		}
-
-	case agent.EventTextDelta:
-		prevLabel := s.runLabel
-		s.runLabel = "Responding..."
-		li, created := s.transcript.ensureStreamingAssistant()
-		if created {
-			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
-		}
-		li.appendText(ev.Delta)
-		s.broadcastLocked("assistant_delta", map[string]any{
-			"id":    li.item.ID,
-			"kind":  "text",
-			"delta": ev.Delta,
-		})
-		if prevLabel != s.runLabel {
-			s.broadcastLocked("run_state", s.buildRunStateLocked())
-		}
-
-	case agent.EventAssistantEnd:
-		if id := s.transcript.finishStreamingAssistant(); id != "" {
-			s.broadcastLocked("assistant_end", map[string]any{"id": id})
-		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-
-	case agent.EventToolStart:
-		if ev.FunctionCall != nil {
-			if item := s.transcript.startTool(s.rt, ev.CallKey, ev.FunctionCall, false); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-			s.runLabel = s.transcript.activeToolsSummary(ev.FunctionCall.Name)
-			s.broadcastLocked("run_state", s.buildRunStateLocked())
-		}
-
-	case agent.EventToolUpdate:
-		if id, ok := s.transcript.updateTool(ev.CallKey, ev.Output); ok {
-			s.broadcastLocked("tool_update", map[string]any{"id": id, "output": ev.Output})
-		}
-
-	case agent.EventToolEnd:
-		var output, diff string
-		if ev.ToolResult != nil {
-			output = ev.ToolResult.Output
-			diff = ev.ToolResult.Diff
-		}
-		if item := s.transcript.finishTool(ev.CallKey, output, diff, ev.Err); item != nil {
-			s.broadcastLocked("tool_end", map[string]any{"item": *item})
-		}
-		s.runLabel = s.transcript.activeToolsSummary("")
-		s.broadcastLocked("run_state", s.buildRunStateLocked())
-
-	case agent.EventBashStart:
-		if item := s.transcript.startBash(ev.Command, ev.ExcludeFromContext); item != nil {
-			s.broadcastLocked("item_add", map[string]any{"item": *item})
-		}
-
-	case agent.EventBashUpdate:
-		if id, ok := s.transcript.updateBash(ev.Output); ok {
-			s.broadcastLocked("bash_update", map[string]any{"id": id, "output": ev.Output})
-		}
-
-	case agent.EventBashEnd:
-		if item := s.transcript.finishBash(ev.Bash, ev.Err); item != nil {
-			s.broadcastLocked("bash_end", map[string]any{"item": *item})
-		}
-		if ev.Err != nil {
-			s.runErrorShown = true
-		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-
-	case agent.EventCompactionStart:
-		s.runLabel = fmt.Sprintf("Compacting context (%s)...", ev.Reason)
-		s.broadcastLocked("run_state", s.buildRunStateLocked())
-
-	case agent.EventCompactionEnd:
-		if ev.Err != nil {
-			s.runErrorShown = true
-			if item := s.transcript.appendNotice("Compaction failed: "+ev.Err.Error(), true); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-		} else if item := s.transcript.appendCompaction(ev.Compaction); item != nil {
-			s.broadcastLocked("item_add", map[string]any{"item": *item})
-		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-
-	case agent.EventSteeringInjected:
-		if len(s.queuedSteering) > 0 {
-			s.queuedSteering = s.queuedSteering[1:]
-		}
-		if item := s.transcript.appendUser(llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
-			s.broadcastLocked("item_add", map[string]any{"item": *item})
-		}
-		s.broadcastLocked("run_state", s.buildRunStateLocked())
-
-	case agent.EventUsage:
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-
-	case agent.EventError:
-		if ev.Err != nil {
-			s.runErrorShown = true
-			if item := s.transcript.appendNotice(ev.Err.Error(), true); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-		}
-	}
-}
-
-func (s *Server) finishRunLocked(err error) {
-	s.running = false
-	s.runningPrompt = false
-	s.runLabel = ""
-	s.cancelRun = nil
-	s.runDone = nil
-	errShown := s.runErrorShown
-	s.runErrorShown = false
-
-	if id := s.transcript.finishStreamingAssistant(); id != "" {
-		s.broadcastLocked("assistant_end", map[string]any{"id": id})
-	}
-	s.rt.ClearSteering()
-
-	if err != nil {
-		switch {
-		case errors.Is(err, context.Canceled):
-			if item := s.transcript.appendNotice("Cancelled.", false); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-		case errors.Is(err, agent.ErrMaxTurnsReached):
-			msg := fmt.Sprintf("%s. Send \"continue\" to keep going, or adjust with --max-turns.", err.Error())
-			if item := s.transcript.appendNotice(msg, false); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-		case !errShown:
-			if item := s.transcript.appendNotice(err.Error(), true); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
-		}
-
-		// Return any unconsumed steering/follow-ups to the composer so nothing is lost.
-		var leftover []string
-		for _, q := range s.queuedSteering {
-			if strings.TrimSpace(q.Text) != "" {
-				leftover = append(leftover, q.Text)
-			}
-		}
-		for _, q := range s.queuedFollowUps {
-			if strings.TrimSpace(q.Text) != "" {
-				leftover = append(leftover, q.Text)
-			}
-		}
-		s.queuedSteering = nil
-		s.queuedFollowUps = nil
-		if len(leftover) > 0 {
-			s.broadcastLocked("restore_draft", map[string]any{"text": strings.Join(leftover, "\n")})
-		}
-	} else if len(s.queuedSteering) > 0 {
-		// Steering submitted after the agent's last check before finish: promote to follow-ups.
-		s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
-		s.queuedSteering = nil
-	}
-
-	s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-	s.broadcastLocked("run_state", s.buildRunStateLocked())
-
-	if err == nil && len(s.queuedFollowUps) > 0 {
-		next := s.queuedFollowUps[0]
-		s.queuedFollowUps = s.queuedFollowUps[1:]
-		s.startPromptLocked(next.Text, next.Uploads)
-	}
-}
-
-func (s *Server) broadcastLocked(event string, payload any) {
-	if len(s.subs) == 0 {
-		return
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	msg := sseMessage{event: event, data: data}
-	for sub := range s.subs {
-		select {
-		case sub.ch <- msg:
-		default:
-			// Slow subscriber: drop cleanly so agent execution is never blocked;
-			// EventSource will reconnect and receive a fresh atomic snapshot.
-			close(sub.ch)
-			delete(s.subs, sub)
-		}
-	}
-}
-
-func (s *Server) buildRunStateLocked() RunStateDTO {
-	rs := RunStateDTO{
-		Running:       s.running,
-		RunningPrompt: s.runningPrompt,
-		RunLabel:      s.runLabel,
-		QueuedCount:   len(s.queuedSteering) + len(s.queuedFollowUps),
-	}
-	if s.running && !s.runStartedAt.IsZero() {
-		rs.StartedAtMs = s.runStartedAt.UnixMilli()
-	}
-	if len(s.queuedSteering) > 0 {
-		rs.QueuedPreview = s.queuedSteering[0].Text
-	} else if len(s.queuedFollowUps) > 0 {
-		rs.QueuedPreview = s.queuedFollowUps[0].Text
-	}
-	return rs
-}
-
-func (s *Server) buildSnapshotLocked() SnapshotDTO {
-	models := make([]ModelDTO, len(llm.DefaultGeminiModels))
-	for i, m := range llm.DefaultGeminiModels {
-		models[i] = ModelDTO{
-			ID:            m.ID,
-			Description:   m.Description,
-			ContextWindow: m.ContextWindow,
-		}
-	}
-	levels := make([]string, len(llm.ValidThinkingLevels))
-	for i, l := range llm.ValidThinkingLevels {
-		levels[i] = string(l)
-	}
-	return SnapshotDTO{
-		Items:          s.transcript.snapshot(),
-		Stats:          statsDTOFromRuntime(s.rt),
-		RunState:       s.buildRunStateLocked(),
-		Models:         models,
-		ThinkingLevels: levels,
-		Commands:       app.BuiltinCommands,
-		Tools:          s.rt.ToolNames(),
-	}
-}
-
-func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
-	st := rt.Stats()
-	return StatsDTO{
-		SessionID:     st.SessionID,
-		SessionPath:   st.SessionPath,
-		Ephemeral:     st.SessionPath == "",
-		CWD:           filepath.ToSlash(st.CWD),
-		Model:         st.Model,
-		ThinkingLevel: string(st.ThinkingLevel),
-		ContextTokens: st.ContextTokens,
-		ContextWindow: st.ContextWindow,
-		TotalUsage: UsageDTO{
-			InputTokens:   st.TotalUsage.InputTokens,
-			OutputTokens:  st.TotalUsage.OutputTokens,
-			ThoughtTokens: st.TotalUsage.ThoughtTokens,
-			CachedTokens:  st.TotalUsage.CachedTokens,
-			TotalTokens:   st.TotalUsage.TotalTokens,
-		},
-		EntryCount: st.EntryCount,
-	}
-}
-
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -11505,9 +11798,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"iter"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11644,11 +11940,41 @@ func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
 	var body bytes.Buffer
 	_, _ = body.ReadFrom(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body.String(), "pi-go") {
-		t.Fatalf("expected 200 HTML index, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body.String(), "/static/app.js") {
+		t.Fatalf("expected 200 HTML index referencing /static/app.js, got %d", resp.StatusCode)
 	}
-	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("Content-Security-Policy") == "" {
-		t.Fatalf("missing security headers on /: %v", resp.Header)
+	csp := resp.Header.Get("Content-Security-Policy")
+	if resp.Header.Get("X-Frame-Options") != "DENY" || csp == "" || strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("expected strict CSP without unsafe-inline, got headers: %v", resp.Header)
+	}
+
+	// 4b. Static assets require auth and serve clean CSS/JS MIME types.
+	resp, err = noRedirect.Get(ts.URL + "/static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /static/app.js, got %d", resp.StatusCode)
+	}
+	for _, tc := range []struct {
+		path string
+		mime string
+	}{
+		{"/static/app.css", "text/css"},
+		{"/static/app.js", "text/javascript"},
+	} {
+		req, _ = http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
+		req.AddCookie(authCookie)
+		resp, err = noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), tc.mime) || len(b) == 0 {
+			t.Fatalf("unexpected static asset %s: status=%d ct=%q len=%d", tc.path, resp.StatusCode, resp.Header.Get("Content-Type"), len(b))
+		}
 	}
 
 	// 5. DNS rebinding Host mismatch rejected, while localhost:<same-port> is accepted.
@@ -12211,1199 +12537,1258 @@ func TestWebPanicRecovery(t *testing.T) {
 	}
 }
 
+func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Interrupted tool call in stored session must replay with IsError=true (not ✓).
+	store := session.NewMemory(dir)
+	_, _ = store.AppendContent(llm.UserContent("run something"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "orphan-1", Name: "bash", Args: map[string]any{"command": "sleep 99"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+
+	started := make(chan struct{}, 1)
+	blockingStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    blockingStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "mp-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	snapFrame := waitFrame(t, ch, 3*time.Second)
+	var snap SnapshotDTO
+	if err := json.Unmarshal([]byte(snapFrame.Data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	foundInterrupted := false
+	for _, it := range snap.Items {
+		if it.Kind == "tool" && it.ToolKey == "orphan-1" {
+			if !it.ToolDone || !it.IsError || !strings.Contains(it.ToolOutput, "interrupted") {
+				t.Fatalf("expected interrupted orphan tool marked as error, got %+v", it)
+			}
+			foundInterrupted = true
+		}
+	}
+	if !foundInterrupted {
+		t.Fatalf("expected orphan-1 tool item in replay snapshot: %+v", snap.Items)
+	}
+
+	// 2. Submit a multipart/form-data prompt with a raw binary PNG, then steer with another binary PNG and cancel.
+	sendMultipart := func(text, fileName string, pngData []byte) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("text", text)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", `form-data; name="images"; filename="`+fileName+`"`)
+		h.Set("Content-Type", "image/png")
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = pw.Write(pngData)
+		_ = mw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/input", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "http://"+host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
+	resp := sendMultipart("inspect screenshot", "first.png", pngHeader)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on multipart prompt, got %d", resp.StatusCode)
+	}
+	<-started
+
+	resp = sendMultipart("follow up with image", "steer.png", pngHeader)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on multipart steering, got %d", resp.StatusCode)
+	}
+
+	reqCancel, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/cancel", strings.NewReader("{}"))
+	reqCancel.Header.Set("Content-Type", "application/json")
+	reqCancel.Header.Set("Authorization", "Bearer "+tok)
+	reqCancel.Header.Set("Origin", "http://"+host)
+	cResp, err := http.DefaultClient.Do(reqCancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cResp.Body.Close()
+
+	// Verify initial multipart user card carried first.png and restore_draft reports dropped steer.png.
+	sawFirstImg := false
+	sawDroppedSteer := false
+	deadline := time.After(5 * time.Second)
+	for !(sawFirstImg && sawDroppedSteer) {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out (sawFirstImg=%v sawDroppedSteer=%v)", sawFirstImg, sawDroppedSteer)
+		case f := <-ch:
+			if f.Event == "item_add" {
+				var add struct {
+					Item ViewItem `json:"item"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &add)
+				if add.Item.Kind == "user" && len(add.Item.Images) == 1 && strings.Contains(add.Item.Images[0], "first.png") {
+					sawFirstImg = true
+				}
+			}
+			if f.Event == "restore_draft" {
+				var rd struct {
+					Text          string   `json:"text"`
+					DroppedImages []string `json:"droppedImages"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &rd)
+				if rd.Text == "follow up with image" && len(rd.DroppedImages) == 1 && rd.DroppedImages[0] == "steer.png" {
+					sawDroppedSteer = true
+				}
+			}
+		}
+	}
+}
+
 ================================================
-FILE: internal/web/static/index.html
+FILE: internal/web/static/app.css
 ================================================
-<!doctype html>
-<html lang="en" data-theme="dark">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pi-go</title>
-<style>
-  :root,
-  [data-theme="dark"] {
-    color-scheme: dark;
-    --bg: #111113;
-    --sidebar-bg: #0c0c0e;
-    --surface: #18181b;
-    --surface-hover: #212126;
-    --surface-elevated: #232329;
-    --user-bg: #1e1e24;
-    --code-bg: #141418;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.14);
-    --text: #ededef;
-    --text-secondary: #a1a1aa;
-    --text-muted: #71717a;
-    --primary: #ededef;
-    --primary-fg: #111113;
-    --link: #7aa2f7;
-    --focus: rgba(255, 255, 255, 0.22);
-    --green: #4ade80;
-    --red: #f87171;
-    --amber: #fbbf24;
-    --purple: #c084fc;
-    --diff-add-bg: rgba(74, 222, 128, 0.12);
-    --diff-add-fg: #86efac;
-    --diff-del-bg: rgba(248, 113, 113, 0.12);
-    --diff-del-fg: #fca5a5;
-    --shadow-card: 0 8px 30px rgba(0, 0, 0, 0.36);
-    --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.48);
-    --fade-bottom: linear-gradient(to bottom, rgba(17, 17, 19, 0), rgba(17, 17, 19, 0.92) 45%, #111113 100%);
-  }
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111113;
+  --sidebar-bg: #0c0c0e;
+  --surface: #18181b;
+  --surface-hover: #212126;
+  --surface-elevated: #232329;
+  --user-bg: #1e1e24;
+  --code-bg: #141418;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text: #ededef;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --primary: #ededef;
+  --primary-fg: #111113;
+  --link: #7aa2f7;
+  --focus: rgba(255, 255, 255, 0.22);
+  --green: #4ade80;
+  --red: #f87171;
+  --amber: #fbbf24;
+  --purple: #c084fc;
+  --diff-add-bg: rgba(74, 222, 128, 0.12);
+  --diff-add-fg: #86efac;
+  --diff-del-bg: rgba(248, 113, 113, 0.12);
+  --diff-del-fg: #fca5a5;
+  --shadow-card: 0 8px 30px rgba(0, 0, 0, 0.36);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --fade-bottom: linear-gradient(to bottom, rgba(17, 17, 19, 0), rgba(17, 17, 19, 0.92) 45%, #111113 100%);
+}
 
-  [data-theme="light"] {
-    color-scheme: light;
-    --bg: #ffffff;
-    --sidebar-bg: #f7f7f8;
-    --surface: #ffffff;
-    --surface-hover: #f2f2f5;
-    --surface-elevated: #f4f4f6;
-    --user-bg: #f4f4f6;
-    --code-bg: #f7f7f9;
-    --border: rgba(15, 23, 42, 0.08);
-    --border-strong: rgba(15, 23, 42, 0.15);
-    --text: #141417;
-    --text-secondary: #52525b;
-    --text-muted: #8b8b96;
-    --primary: #141417;
-    --primary-fg: #ffffff;
-    --link: #2563eb;
-    --focus: rgba(20, 20, 23, 0.22);
-    --green: #16a34a;
-    --red: #dc2626;
-    --amber: #d97706;
-    --purple: #7c3aed;
-    --diff-add-bg: rgba(22, 163, 74, 0.1);
-    --diff-add-fg: #15803d;
-    --diff-del-bg: rgba(220, 38, 38, 0.09);
-    --diff-del-fg: #b91c1c;
-    --shadow-card: 0 6px 24px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
-    --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
-    --fade-bottom: linear-gradient(to bottom, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.94) 45%, #ffffff 100%);
-  }
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --sidebar-bg: #f7f7f8;
+  --surface: #ffffff;
+  --surface-hover: #f2f2f5;
+  --surface-elevated: #f4f4f6;
+  --user-bg: #f4f4f6;
+  --code-bg: #f7f7f9;
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.15);
+  --text: #141417;
+  --text-secondary: #52525b;
+  --text-muted: #8b8b96;
+  --primary: #141417;
+  --primary-fg: #ffffff;
+  --link: #2563eb;
+  --focus: rgba(20, 20, 23, 0.22);
+  --green: #16a34a;
+  --red: #dc2626;
+  --amber: #d97706;
+  --purple: #7c3aed;
+  --diff-add-bg: rgba(22, 163, 74, 0.1);
+  --diff-add-fg: #15803d;
+  --diff-del-bg: rgba(220, 38, 38, 0.09);
+  --diff-del-fg: #b91c1c;
+  --shadow-card: 0 6px 24px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --fade-bottom: linear-gradient(to bottom, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.94) 45%, #ffffff 100%);
+}
 
-  :root {
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, Helvetica, Arial, sans-serif;
-    --mono: ui-monospace, SFMono-Regular, "Cascadia Code", Menlo, Consolas, monospace;
-    --sidebar-w: 256px;
-    --content-w: 780px;
-  }
+:root {
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, Helvetica, Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "Cascadia Code", Menlo, Consolas, monospace;
+  --sidebar-w: 256px;
+  --content-w: 780px;
+}
 
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    height: 100%;
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 14.5px;
-    line-height: 1.6;
-    -webkit-font-smoothing: antialiased;
-    overflow: hidden;
-  }
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14.5px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
 
-  button, select, textarea { font-family: inherit; color: inherit; }
+button, select, textarea { font-family: inherit; color: inherit; }
+.is-hidden { display: none !important; }
 
-  /* Subtle scrollbars */
-  ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
-  ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 
-  /* App shell */
-  .shell {
-    display: flex;
-    height: 100vh;
-    width: 100vw;
-    overflow: hidden;
-  }
+/* App shell */
+.shell {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
 
-  /* Sidebar */
+/* Sidebar */
+aside.sidebar {
+  width: var(--sidebar-w);
+  flex-shrink: 0;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  transition: width 0.18s ease, opacity 0.15s ease;
+  overflow: hidden;
+}
+aside.sidebar.collapsed {
+  width: 0;
+  border-right-color: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+.sb-top {
+  height: 48px;
+  padding: 0 12px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+  transition: background 0.2s;
+}
+.conn-dot.live { background: var(--green); }
+.conn-dot.error { background: var(--red); }
+
+.sb-action {
+  padding: 4px 10px 10px;
+  flex-shrink: 0;
+}
+.new-chat-btn {
+  width: 100%;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+  white-space: nowrap;
+}
+.new-chat-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.new-chat-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.sb-section-label {
+  padding: 4px 14px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.sb-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sess-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 0.12s;
+}
+.sess-row:hover { background: var(--surface-hover); }
+.sess-row.current { background: var(--surface-elevated); }
+.sess-title {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sess-row.current .sess-title { font-weight: 500; }
+.sess-sub {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+.sb-empty {
+  padding: 12px 10px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.sb-foot {
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.sb-cwd {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-usage {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Icon buttons */
+.icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.icon-btn:hover { background: var(--surface-hover); color: var(--text); }
+.icon-btn.active {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.icon-btn svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Main column */
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--bg);
+}
+
+/* Minimal Topbar */
+header.topbar {
+  height: 48px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  border-bottom: 1px solid transparent;
+  transition: border-color 0.15s;
+}
+header.topbar.scrolled { border-bottom-color: var(--border); }
+.tb-left, .tb-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.tb-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 4px;
+}
+.tb-repo {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb-sess {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  height: 26px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.ctx-bar {
+  width: 28px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+.ctx-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--text-secondary);
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+.ctx-fill.warn { background: var(--amber); }
+.ctx-fill.high { background: var(--red); }
+.tb-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
+.conn-banner {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--amber);
+  flex-shrink: 0;
+}
+.conn-banner.show { display: flex; }
+.conn-banner.err { color: var(--red); }
+.conn-banner button {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 99px;
+  padding: 2px 10px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.conn-banner button:hover { background: var(--surface-hover); }
+
+/* Viewport */
+.viewport {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 20px 180px;
+  display: flex;
+  flex-direction: column;
+}
+.viewport.empty-mode {
+  justify-content: center;
+  padding-bottom: 160px;
+}
+.transcript {
+  width: 100%;
+  max-width: var(--content-w);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.transcript > :not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+.load-older-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+.load-older-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 99px;
+  padding: 5px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.load-older-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* Zen Empty Hero */
+.hero {
+  width: 100%;
+  max-width: 600px;
+  margin: 0 auto;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 12px;
+}
+.hero-mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.04em;
+  box-shadow: var(--shadow-card);
+}
+.hero h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+.hero-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+.hero-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.prompt-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 99px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.prompt-chip:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* Conversation Items */
+.msg-user {
+  background: var(--user-bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 16px;
+  align-self: flex-end;
+  max-width: 88%;
+  min-width: 120px;
+}
+.user-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+.img-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.img-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 7px;
+}
+
+.msg-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 2px;
+}
+details.thought {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+}
+details.thought > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  user-select: none;
+  list-style: none;
+}
+details.thought > summary::-webkit-details-marker { display: none; }
+details.thought > summary:hover { color: var(--text-secondary); }
+details.thought > summary .chev { transition: transform 0.15s; display: inline-flex; }
+details.thought[open] > summary .chev { transform: rotate(90deg); }
+.thought-body {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Markdown */
+.md { font-size: 14.5px; line-height: 1.65; word-break: break-word; }
+.md-blocks > :last-child,
+.md-tail > :last-child { margin-bottom: 0; }
+.md-blocks:not(:empty) + .md-tail:not(:empty) { margin-top: 11px; }
+.md p { margin: 0 0 11px; }
+.md h1, .md h2, .md h3, .md h4 {
+  margin: 18px 0 8px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.md h1 { font-size: 1.28em; }
+.md h2 { font-size: 1.14em; }
+.md h3 { font-size: 1.03em; }
+.md ul, .md ol { margin: 6px 0 12px; padding-left: 22px; }
+.md li { margin: 3px 0; }
+.md blockquote {
+  margin: 8px 0 12px;
+  padding: 2px 0 2px 13px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+.md hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+.md a { color: var(--link); text-decoration: none; }
+.md a:hover { text-decoration: underline; }
+.md code.inline {
+  font-family: var(--mono);
+  font-size: 0.87em;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.table-wrap {
+  margin: 10px 0 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.md th, .md td {
+  padding: 7px 11px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+.md th {
+  background: var(--surface-elevated);
+  font-weight: 600;
+  color: var(--text);
+}
+.md tr:last-child td { border-bottom: none; }
+
+.code-wrap {
+  margin: 10px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 12px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.copy-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 5px;
+  font-family: var(--sans);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.copy-btn:hover { background: var(--surface-hover); color: var(--text); }
+.code-wrap pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  margin-top: 2px;
+  animation: pulse-caret 1s ease-in-out infinite;
+}
+@keyframes pulse-caret {
+  0%, 100% { opacity: 0.25; transform: scale(0.85); }
+  50% { opacity: 0.9; transform: scale(1); }
+}
+
+/* Tool & Bash Cards */
+details.box-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+details.box-card.err-card { border-color: rgba(248, 113, 113, 0.35); }
+details.box-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  user-select: none;
+  list-style: none;
+  transition: background 0.12s;
+}
+details.box-card > summary:hover { background: var(--surface-hover); }
+details.box-card > summary::-webkit-details-marker { display: none; }
+details.box-card > summary .chev {
+  color: var(--text-muted);
+  transition: transform 0.15s;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+details.box-card[open] > summary .chev { transform: rotate(90deg); }
+.st-ok { color: var(--green); }
+.st-err { color: var(--red); }
+.st-run { color: var(--amber); }
+.tool-name { color: var(--text); font-weight: 600; flex-shrink: 0; }
+.bash-tag { color: var(--amber); font-weight: 600; flex-shrink: 0; }
+.tool-arg {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.meta-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.box-body {
+  border-top: 1px solid var(--border);
+  background: var(--code-bg);
+  max-height: 420px;
+  overflow: auto;
+}
+.box-pre {
+  margin: 0;
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+.box-pre.err-text { color: var(--red); }
+.diff-pre {
+  margin: 0;
+  padding: 8px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.diff-line { padding: 0 14px; white-space: pre-wrap; word-break: break-word; }
+.diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+.diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+.diff-ctx { color: var(--text-muted); }
+.spill-note {
+  padding: 6px 14px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
+
+/* Compaction & Notices */
+.card-compact {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 13px;
+  background: var(--surface);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.card-compact .compact-head {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--amber);
+}
+.card-compact .compact-meta { margin-top: 4px; }
+.card-compact details { margin-top: 6px; }
+.card-compact summary { cursor: pointer; font-size: 12px; color: var(--text-muted); }
+
+.card-notice {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.card-notice.err {
+  border-color: rgba(248, 113, 113, 0.35);
+  color: var(--red);
+}
+
+/* Spinner */
+.spin {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 1.75px solid var(--border-strong);
+  border-top-color: var(--amber);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  vertical-align: -2px;
+  flex-shrink: 0;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Floating Composer Dock */
+.composer-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 26px 20px 18px;
+  background: var(--fade-bottom);
+  pointer-events: none;
+}
+.composer-shell {
+  max-width: var(--content-w);
+  margin: 0 auto;
+  position: relative;
+  pointer-events: auto;
+}
+
+.jump-btn {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(100% + 10px);
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+}
+.jump-btn.show { display: inline-flex; }
+.jump-btn:hover { background: var(--surface-hover); }
+.jump-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; }
+
+/* Composer Card */
+.composer-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.15s, box-shadow 0.15s;
+  overflow: hidden;
+}
+.composer-card:focus-within { border-color: var(--focus); }
+.composer-card.drag { border-color: var(--green); }
+
+.run-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.run-banner.show { display: flex; }
+.run-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stop-pill {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 99px;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-family: var(--sans);
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.stop-pill:hover { border-color: var(--red); color: var(--red); }
+
+.pending-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px 0;
+}
+.pending-imgs:empty { display: none; }
+.img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px 8px 3px 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.img-chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 5px; }
+.img-chip button {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.img-chip button:hover { color: var(--red); }
+
+.composer-card textarea {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  padding: 13px 16px 6px;
+  font-size: 14.5px;
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+  min-height: 46px;
+  max-height: 220px;
+  overflow-y: auto;
+  field-sizing: content;
+}
+.composer-card textarea::placeholder { color: var(--text-muted); }
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 9px 10px;
+}
+.cb-left, .cb-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pill-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.pill-select select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding: 4px 22px 4px 8px;
+  font-size: 12px;
+  font-family: var(--mono);
+  cursor: pointer;
+  outline: none;
+  transition: background 0.12s, color 0.12s;
+}
+.pill-select select:hover { background: var(--surface-hover); color: var(--text); }
+.pill-select select:disabled { opacity: 0.4; cursor: not-allowed; }
+.pill-select select option {
+  background: var(--surface-elevated);
+  color: var(--text);
+}
+.pill-select svg {
+  position: absolute;
+  right: 6px;
+  width: 12px;
+  height: 12px;
+  stroke: var(--text-muted);
+  fill: none;
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+.send-circle {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: none;
+  background: var(--primary);
+  color: var(--primary-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s, transform 0.1s;
+}
+.send-circle:hover { opacity: 0.86; }
+.send-circle:active { transform: scale(0.95); }
+.send-circle.muted { opacity: 0.28; }
+.send-circle svg {
+  width: 15px;
+  height: 15px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Autocomplete popup */
+.ac-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  box-shadow: var(--shadow-pop);
+  padding: 4px;
+  display: none;
+  z-index: 30;
+}
+.ac-menu.open { display: block; }
+.ac-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.ac-item:hover, .ac-item.selected {
+  background: var(--surface-elevated);
+  color: var(--text);
+}
+.ac-desc {
+  font-family: var(--sans);
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translate(-50%, -14px);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  padding: 6px 14px;
+  border-radius: 99px;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-pop);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  z-index: 50;
+}
+.toast.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (max-width: 760px) {
   aside.sidebar {
-    width: var(--sidebar-w);
-    flex-shrink: 0;
-    background: var(--sidebar-bg);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    transition: width 0.18s ease, opacity 0.15s ease;
-    overflow: hidden;
-  }
-  aside.sidebar.collapsed {
-    width: 0;
-    border-right-color: transparent;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .sb-top {
-    height: 48px;
-    padding: 0 12px 0 14px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-shrink: 0;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 600;
-    font-size: 14px;
-    letter-spacing: -0.02em;
-    white-space: nowrap;
-  }
-  .conn-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--amber);
-    flex-shrink: 0;
-    transition: background 0.2s;
-  }
-  .conn-dot.live { background: var(--green); }
-  .conn-dot.error { background: var(--red); }
-
-  .sb-action {
-    padding: 4px 10px 10px;
-    flex-shrink: 0;
-  }
-  .new-chat-btn {
-    width: 100%;
-    height: 34px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.12s, border-color 0.12s;
-    white-space: nowrap;
-  }
-  .new-chat-btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
-  .new-chat-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-  .sb-section-label {
-    padding: 4px 14px 6px;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-muted);
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-  }
-  .sb-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 0 8px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .sess-row {
-    width: 100%;
-    text-align: left;
-    border: none;
-    background: transparent;
-    border-radius: 8px;
-    padding: 8px 10px;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    transition: background 0.12s;
-  }
-  .sess-row:hover { background: var(--surface-hover); }
-  .sess-row.current { background: var(--surface-elevated); }
-  .sess-title {
-    font-size: 13px;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .sess-row.current .sess-title { font-weight: 500; }
-  .sess-sub {
-    display: flex;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-muted);
-    font-family: var(--mono);
-  }
-  .sb-empty {
-    padding: 12px 10px;
-    font-size: 12.5px;
-    color: var(--text-muted);
-  }
-
-  .sb-foot {
-    padding: 10px 12px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .sb-cwd {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .sb-usage {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* Icon buttons */
-  .icon-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background 0.12s, color 0.12s, border-color 0.12s;
-  }
-  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
-  .icon-btn.active {
-    background: var(--surface-elevated);
-    border-color: var(--border-strong);
-    color: var(--text);
-  }
-  .icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-  .icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-
-  /* Main column */
-  .main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    position: relative;
-    background: var(--bg);
-  }
-
-  /* Minimal Topbar */
-  header.topbar {
-    height: 48px;
-    padding: 0 14px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-shrink: 0;
-    border-bottom: 1px solid transparent;
-    transition: border-color 0.15s;
-  }
-  header.topbar.scrolled { border-bottom-color: var(--border); }
-  .tb-left, .tb-right {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-  }
-  .tb-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    padding: 0 4px;
-  }
-  .tb-repo {
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .tb-sess {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-  .ctx-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 8px;
-    height: 26px;
-    border-radius: 99px;
-    border: 1px solid var(--border);
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-secondary);
-    margin-right: 4px;
-    white-space: nowrap;
-  }
-  .ctx-bar {
-    width: 28px;
-    height: 4px;
-    border-radius: 99px;
-    background: var(--border-strong);
-    overflow: hidden;
-  }
-  .ctx-fill {
-    height: 100%;
-    width: 0%;
-    background: var(--text-secondary);
-    border-radius: 99px;
-    transition: width 0.25s ease;
-  }
-  .ctx-fill.warn { background: var(--amber); }
-  .ctx-fill.high { background: var(--red); }
-  .tb-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border);
-    margin: 0 4px;
-  }
-
-  /* Viewport */
-  .viewport {
-    flex: 1;
-    overflow-y: auto;
-    padding: 16px 20px 180px;
-    display: flex;
-    flex-direction: column;
-  }
-  .viewport.empty-mode {
-    justify-content: center;
-    padding-bottom: 160px;
-  }
-  .transcript {
-    width: 100%;
-    max-width: var(--content-w);
-    margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-  }
-
-  /* Zen Empty Hero */
-  .hero {
-    width: 100%;
-    max-width: 600px;
-    margin: 0 auto;
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 14px;
-    padding: 20px 12px;
-  }
-  .hero-mark {
-    width: 38px;
-    height: 38px;
-    border-radius: 11px;
-    border: 1px solid var(--border-strong);
-    background: var(--surface);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-family: var(--mono);
-    font-weight: 700;
-    font-size: 16px;
-    letter-spacing: -0.04em;
-    box-shadow: var(--shadow-card);
-  }
-  .hero h1 {
-    margin: 0;
-    font-size: 22px;
-    font-weight: 600;
-    letter-spacing: -0.025em;
-    color: var(--text);
-  }
-  .hero-sub {
-    margin: 0;
-    font-size: 13px;
-    color: var(--text-muted);
-    font-family: var(--mono);
-  }
-  .hero-prompts {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
-    margin-top: 6px;
-  }
-  .prompt-chip {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-secondary);
-    border-radius: 99px;
-    padding: 6px 13px;
-    font-size: 12.5px;
-    cursor: pointer;
-    transition: background 0.12s, border-color 0.12s, color 0.12s;
-  }
-  .prompt-chip:hover {
-    background: var(--surface-hover);
-    border-color: var(--border-strong);
-    color: var(--text);
-  }
-
-  /* Conversation Items */
-  .msg-user {
-    background: var(--user-bg);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 12px 16px;
-    align-self: flex-end;
-    max-width: 88%;
-    min-width: 120px;
-  }
-  .user-text {
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 14.5px;
-    line-height: 1.55;
-  }
-  .img-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 8px;
-  }
-  .img-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-secondary);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 2px 7px;
-  }
-
-  .msg-assistant {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 0 2px;
-  }
-  details.thought {
-    border-left: 2px solid var(--border-strong);
-    padding-left: 12px;
-  }
-  details.thought > summary {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    font-size: 12.5px;
-    color: var(--text-muted);
-    user-select: none;
-    list-style: none;
-  }
-  details.thought > summary::-webkit-details-marker { display: none; }
-  details.thought > summary:hover { color: var(--text-secondary); }
-  details.thought > summary .chev { transition: transform 0.15s; display: inline-flex; }
-  details.thought[open] > summary .chev { transform: rotate(90deg); }
-  .thought-body {
-    margin-top: 6px;
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--text-muted);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  /* Markdown */
-  .md { font-size: 14.5px; line-height: 1.65; word-break: break-word; }
-  .md p { margin: 0 0 11px; }
-  .md p:last-child { margin-bottom: 0; }
-  .md h1, .md h2, .md h3, .md h4 {
-    margin: 18px 0 8px;
-    line-height: 1.3;
-    font-weight: 600;
-    letter-spacing: -0.015em;
-  }
-  .md h1 { font-size: 1.28em; }
-  .md h2 { font-size: 1.14em; }
-  .md h3 { font-size: 1.03em; }
-  .md ul, .md ol { margin: 6px 0 12px; padding-left: 22px; }
-  .md li { margin: 3px 0; }
-  .md blockquote {
-    margin: 8px 0 12px;
-    padding: 2px 0 2px 13px;
-    border-left: 2px solid var(--border-strong);
-    color: var(--text-secondary);
-  }
-  .md hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
-  .md a { color: var(--link); text-decoration: none; }
-  .md a:hover { text-decoration: underline; }
-  .md code.inline {
-    font-family: var(--mono);
-    font-size: 0.87em;
-    background: var(--surface-elevated);
-    border: 1px solid var(--border);
-    padding: 1px 5px;
-    border-radius: 5px;
-  }
-  .table-wrap {
-    margin: 10px 0 12px;
-    overflow-x: auto;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-  }
-  .md table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }
-  .md th, .md td {
-    padding: 7px 11px;
-    text-align: left;
-    border-bottom: 1px solid var(--border);
-  }
-  .md th {
-    background: var(--surface-elevated);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .md tr:last-child td { border-bottom: none; }
-  .stream-caret {
-    display: inline-block;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    margin-top: 2px;
-    animation: pulse-caret 1s ease-in-out infinite;
-  }
-  @keyframes pulse-caret {
-    0%, 100% { opacity: 0.25; transform: scale(0.85); }
-    50% { opacity: 0.9; transform: scale(1); }
-  }
-  .conn-banner {
-    display: none;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 7px 14px;
-    background: var(--surface-elevated);
-    border-bottom: 1px solid var(--border);
-    font-size: 12.5px;
-    color: var(--amber);
-    flex-shrink: 0;
-  }
-  .conn-banner.show { display: flex; }
-  .conn-banner.err { color: var(--red); }
-  .conn-banner button {
-    border: 1px solid var(--border-strong);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 99px;
-    padding: 2px 10px;
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-  .conn-banner button:hover { background: var(--surface-hover); }
-  .code-wrap {
-    margin: 10px 0 12px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--code-bg);
-    overflow: hidden;
-  }
-  .code-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 6px 12px;
-    background: var(--surface-elevated);
-    border-bottom: 1px solid var(--border);
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-  .copy-btn {
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text-secondary);
-    border-radius: 5px;
-    font-family: var(--sans);
-    font-size: 11px;
-    padding: 2px 8px;
-    cursor: pointer;
-    transition: background 0.12s, color 0.12s;
-  }
-  .copy-btn:hover { background: var(--surface-hover); color: var(--text); }
-  .code-wrap pre {
-    margin: 0;
-    padding: 12px 14px;
-    overflow-x: auto;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    line-height: 1.5;
-  }
-
-  /* Tool & Bash Cards */
-  details.box-card {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--surface);
-    overflow: hidden;
-  }
-  details.box-card.err-card { border-color: rgba(248, 113, 113, 0.35); }
-  details.box-card > summary {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    cursor: pointer;
-    font-family: var(--mono);
-    font-size: 12px;
-    user-select: none;
-    list-style: none;
-    transition: background 0.12s;
-  }
-  details.box-card > summary:hover { background: var(--surface-hover); }
-  details.box-card > summary::-webkit-details-marker { display: none; }
-  details.box-card > summary .chev {
-    color: var(--text-muted);
-    transition: transform 0.15s;
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-  details.box-card[open] > summary .chev { transform: rotate(90deg); }
-  .st-ok { color: var(--green); }
-  .st-err { color: var(--red); }
-  .st-run { color: var(--amber); }
-  .tool-name { color: var(--text); font-weight: 600; flex-shrink: 0; }
-  .bash-tag { color: var(--amber); font-weight: 600; flex-shrink: 0; }
-  .tool-arg {
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-    min-width: 0;
-  }
-  .meta-tag {
-    font-size: 11px;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-  .box-body {
-    border-top: 1px solid var(--border);
-    background: var(--code-bg);
-    max-height: 420px;
-    overflow: auto;
-  }
-  .box-pre {
-    margin: 0;
-    padding: 10px 14px;
-    font-family: var(--mono);
-    font-size: 12px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-    color: var(--text-secondary);
-  }
-  .box-pre.err-text { color: var(--red); }
-  .diff-pre {
-    margin: 0;
-    padding: 8px 0;
-    font-family: var(--mono);
-    font-size: 12px;
-    line-height: 1.5;
-  }
-  .diff-line { padding: 0 14px; white-space: pre-wrap; word-break: break-word; }
-  .diff-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
-  .diff-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
-  .diff-ctx { color: var(--text-muted); }
-  .spill-note {
-    padding: 6px 14px 8px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-muted);
-    border-top: 1px solid var(--border);
-  }
-
-  /* Compaction & Notices */
-  .card-compact {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 9px 13px;
-    background: var(--surface);
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-  .card-compact .compact-head {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--amber);
-  }
-  .card-compact details { margin-top: 6px; }
-  .card-compact summary { cursor: pointer; font-size: 12px; color: var(--text-muted); }
-
-  .card-notice {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 10px 14px;
-    background: var(--surface);
-    color: var(--text-secondary);
-    font-family: var(--mono);
-    font-size: 12.5px;
-    line-height: 1.55;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .card-notice.err {
-    border-color: rgba(248, 113, 113, 0.35);
-    color: var(--red);
-  }
-
-  /* Spinner */
-  .spin {
-    display: inline-block;
-    width: 12px;
-    height: 12px;
-    border: 1.75px solid var(--border-strong);
-    border-top-color: var(--amber);
-    border-radius: 50%;
-    animation: spin 0.75s linear infinite;
-    vertical-align: -2px;
-    flex-shrink: 0;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  /* Floating Composer Dock */
-  .composer-dock {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    padding: 26px 20px 18px;
-    background: var(--fade-bottom);
-    pointer-events: none;
-  }
-  .composer-shell {
-    max-width: var(--content-w);
-    margin: 0 auto;
-    position: relative;
-    pointer-events: auto;
-  }
-
-  /* Jump to bottom */
-  .jump-btn {
-    position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    bottom: calc(100% + 10px);
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: 1px solid var(--border-strong);
-    background: var(--surface);
-    color: var(--text);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    box-shadow: var(--shadow-card);
-  }
-  .jump-btn.show { display: inline-flex; }
-  .jump-btn:hover { background: var(--surface-hover); }
-  .jump-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; }
-
-  /* Composer Card */
-  .composer-card {
-    background: var(--surface);
-    border: 1px solid var(--border-strong);
-    border-radius: 16px;
-    box-shadow: var(--shadow-card);
-    transition: border-color 0.15s, box-shadow 0.15s;
-    overflow: hidden;
-  }
-  .composer-card:focus-within {
-    border-color: var(--focus);
-  }
-  .composer-card.drag {
-    border-color: var(--green);
-  }
-
-  .run-banner {
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 7px 14px;
-    background: var(--surface-elevated);
-    border-bottom: 1px solid var(--border);
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--text-secondary);
-  }
-  .run-banner.show { display: flex; }
-  .run-banner-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .stop-pill {
-    border: 1px solid var(--border-strong);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 99px;
-    padding: 2px 10px;
-    font-size: 11px;
-    font-family: var(--sans);
-    font-weight: 500;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-  .stop-pill:hover { border-color: var(--red); color: var(--red); }
-
-  .pending-imgs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 10px 14px 0;
-  }
-  .pending-imgs:empty { display: none; }
-  .img-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    background: var(--surface-elevated);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 3px 8px 3px 4px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-  .img-chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 5px; }
-  .img-chip button {
-    border: none;
-    background: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    font-size: 14px;
-    line-height: 1;
-    padding: 0 2px;
-  }
-  .img-chip button:hover { color: var(--red); }
-
-  .composer-card textarea {
-    display: block;
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    padding: 13px 16px 6px;
-    font-size: 14.5px;
-    line-height: 1.5;
-    resize: none;
-    outline: none;
-    min-height: 46px;
-    max-height: 220px;
-    overflow-y: auto;
-  }
-  .composer-card textarea::placeholder { color: var(--text-muted); }
-
-  .composer-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px 9px 10px;
-  }
-  .cb-left, .cb-right {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-  }
-
-  /* Borderless ghost select pills inside composer */
-  .pill-select {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-  }
-  .pill-select select {
-    appearance: none;
-    -webkit-appearance: none;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    border-radius: 7px;
-    padding: 4px 22px 4px 8px;
-    font-size: 12px;
-    font-family: var(--mono);
-    cursor: pointer;
-    outline: none;
-    transition: background 0.12s, color 0.12s;
-  }
-  .pill-select select:hover { background: var(--surface-hover); color: var(--text); }
-  .pill-select select:disabled { opacity: 0.4; cursor: not-allowed; }
-  .pill-select select option {
-    background: var(--surface-elevated);
-    color: var(--text);
-  }
-  .pill-select svg {
-    position: absolute;
-    right: 6px;
-    width: 12px;
-    height: 12px;
-    stroke: var(--text-muted);
-    fill: none;
-    stroke-width: 2;
-    pointer-events: none;
-  }
-
-  .send-circle {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: none;
-    background: var(--primary);
-    color: var(--primary-fg);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: opacity 0.12s, transform 0.1s;
-  }
-  .send-circle:hover { opacity: 0.86; }
-  .send-circle:active { transform: scale(0.95); }
-  .send-circle.muted { opacity: 0.28; }
-  .send-circle svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-
-  /* Autocomplete popup */
-  .ac-menu {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: calc(100% + 8px);
-    background: var(--surface);
-    border: 1px solid var(--border-strong);
-    border-radius: 12px;
-    max-height: 240px;
-    overflow-y: auto;
-    box-shadow: var(--shadow-pop);
-    padding: 4px;
-    display: none;
-    z-index: 30;
-  }
-  .ac-menu.open { display: block; }
-  .ac-item {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    padding: 7px 10px;
-    border-radius: 8px;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    cursor: pointer;
-  }
-  .ac-item:hover, .ac-item.selected {
-    background: var(--surface-elevated);
-    color: var(--text);
-  }
-  .ac-desc {
-    font-family: var(--sans);
-    color: var(--text-muted);
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  /* Toast */
-  .toast {
     position: fixed;
-    top: 14px;
-    left: 50%;
-    transform: translate(-50%, -14px);
-    background: var(--surface-elevated);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 6px 14px;
-    border-radius: 99px;
-    font-size: 12.5px;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
     box-shadow: var(--shadow-pop);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.18s ease, transform 0.18s ease;
-    z-index: 50;
   }
-  .toast.show {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
+  .tb-sess { display: none; }
+  .msg-user { max-width: 96%; }
+}
 
-  @media (max-width: 760px) {
-    aside.sidebar {
-      position: fixed;
-      top: 0;
-      bottom: 0;
-      left: 0;
-      z-index: 40;
-      box-shadow: var(--shadow-pop);
-    }
-    .tb-sess { display: none; }
-    .msg-user { max-width: 96%; }
-  }
-</style>
-</head>
-<body>
-<div class="shell">
-  <aside id="sidebar" class="sidebar">
-    <div class="sb-top">
-      <span class="brand"><span id="connDot" class="conn-dot"></span>pi-go</span>
-      <button id="btnCollapseSb" class="icon-btn" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
-        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-      </button>
-    </div>
-
-    <div class="sb-action">
-      <button id="btnNew" class="new-chat-btn">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        <span>New session</span>
-      </button>
-    </div>
-
-    <div class="sb-section-label">Sessions</div>
-    <div id="sessionsList" class="sb-list"></div>
-
-    <div class="sb-foot">
-      <div id="sbCwd" class="sb-cwd" title=""></div>
-      <div id="sbUsage" class="sb-usage">tok 0</div>
-    </div>
-  </aside>
-
-  <main class="main">
-    <header id="topbar" class="topbar">
-      <div class="tb-left">
-        <button id="btnOpenSb" class="icon-btn" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar" style="display:none">
-          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-        </button>
-        <div class="tb-title">
-          <span id="tbRepo" class="tb-repo">pi-go</span>
-          <span id="tbSess" class="tb-sess"></span>
-        </div>
-      </div>
-
-      <div class="tb-right">
-        <span id="ctxChip" class="ctx-chip" title="Context window usage">
-          <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
-          <span id="ctxPct">0%</span>
-        </span>
-        <button id="btnThink" class="icon-btn" title="Toggle thinking blocks" aria-label="Toggle thinking">
-          <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
-        </button>
-        <button id="btnExpand" class="icon-btn" title="Expand or collapse tool details" aria-label="Expand tools">
-          <svg viewBox="0 0 24 24"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>
-        </button>
-        <span class="tb-sep"></span>
-        <button id="btnUndo" class="icon-btn" title="Undo last turn (/undo)" aria-label="Undo">
-          <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
-        </button>
-        <button id="btnFork" class="icon-btn" title="Fork session (/fork)" aria-label="Fork">
-          <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>
-        </button>
-        <button id="btnCompact" class="icon-btn" title="Compact context (/compact)" aria-label="Compact">
-          <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-        </button>
-        <span class="tb-sep"></span>
-        <button id="btnTheme" class="icon-btn" title="Switch light / dark theme" aria-label="Toggle theme"></button>
-      </div>
-    </header>
-
-    <div id="connBanner" class="conn-banner">
-      <span id="connBannerText">Reconnecting...</span>
-      <button id="btnReconnect" type="button">Reconnect</button>
-    </div>
-
-    <div id="viewport" class="viewport empty-mode">
-      <div id="transcript" class="transcript"></div>
-    </div>
-
-    <div class="composer-dock">
-      <div class="composer-shell">
-        <button id="jumpBtn" class="jump-btn" title="Jump to latest" aria-label="Jump to latest">
-          <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
-        </button>
-
-        <div id="acMenu" class="ac-menu"></div>
-
-        <div id="composerCard" class="composer-card">
-          <div id="runBanner" class="run-banner">
-            <span id="runBannerText" class="run-banner-left"><span class="spin"></span><span>Working...</span></span>
-            <button id="stopBtn" class="stop-pill">Stop · Esc</button>
-          </div>
-
-          <div id="pendingImgs" class="pending-imgs"></div>
-
-          <textarea id="composer" rows="1" placeholder="Ask anything, /help, !cmd, @file..."></textarea>
-
-          <div class="composer-bar">
-            <div class="cb-left">
-              <button id="attachBtn" class="icon-btn" title="Attach image (Ctrl+V or drop)" aria-label="Attach image">
-                <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78"/></svg>
-              </button>
-              <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-
-              <span class="pill-select">
-                <select id="modelSelect" title="Gemini model"></select>
-                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-              </span>
-
-              <span class="pill-select">
-                <select id="thinkingSelect" title="Thinking effort"></select>
-                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-              </span>
-            </div>
-
-            <div class="cb-right">
-              <button id="sendBtn" class="send-circle muted" title="Send (Enter)" aria-label="Send">
-                <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </main>
-</div>
-
-<div id="toast" class="toast"></div>
-
-<script>
+================================================
+FILE: internal/web/static/app.js
+================================================
 (() => {
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -13436,7 +13821,7 @@ FILE: internal/web/static/index.html
     acMenu: $('acMenu'),
     composerCard: $('composerCard'),
     runBanner: $('runBanner'),
-    runBannerText: $('runBannerText'),
+    runBannerMsg: $('runBannerMsg'),
     stopBtn: $('stopBtn'),
     pendingImgs: $('pendingImgs'),
     composer: $('composer'),
@@ -13452,8 +13837,15 @@ FILE: internal/web/static/index.html
   const ICON_MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   const ICON_CHEV = '<span class="chev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>';
 
+  const supportsFieldSizing = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
+  const SNAPSHOT_WINDOW_THRESHOLD = 200;
+  const SNAPSHOT_INITIAL_TAIL = 120;
+  const SNAPSHOT_OLDER_BATCH = 80;
+
   const state = {
-    items: new Map(),
+    items: new Map(), // id -> { item, node, refs }
+    olderItems: [],   // Leading historical items deferred until user clicks "Load earlier"
+    olderBanner: null,
     stats: null,
     runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },
     models: [],
@@ -13466,16 +13858,23 @@ FILE: internal/web/static/index.html
     history: [],
     historyIdx: -1,
     draft: '',
-    pendingImages: [],
+    pendingImages: [], // { file, name, previewUrl }
     ac: { open: false, items: [], selected: 0, start: 0, end: 0 },
     acTimer: null,
+    acAbort: null,
+    acSeq: 0,
     dirtyAssistants: new Set(),
     rafScheduled: false,
+    runTimer: null,
     toastTimer: null,
     wasRunning: false,
     submitting: false,
     connProbePending: false,
     serverStopped: false,
+    sessions: [],
+    sessionsLoaded: false,
+    sessionsDirty: true,
+    lastSessionId: '',
   };
 
   // --- Theme & Sidebar ---
@@ -13501,10 +13900,17 @@ FILE: internal/web/static/index.html
     applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
 
+  function isSidebarCollapsed() {
+    return el.sidebar.classList.contains('collapsed');
+  }
+
   function setSidebarCollapsed(collapsed) {
     el.sidebar.classList.toggle('collapsed', collapsed);
-    el.btnOpenSb.style.display = collapsed ? '' : 'none';
+    el.btnOpenSb.classList.toggle('is-hidden', !collapsed);
     try { localStorage.setItem('pi-go-sb', collapsed ? '1' : '0'); } catch (_) {}
+    if (!collapsed && (!state.sessionsLoaded || state.sessionsDirty)) {
+      maybeLoadSessions();
+    }
   }
 
   el.btnCollapseSb.addEventListener('click', () => setSidebarCollapsed(true));
@@ -13517,7 +13923,8 @@ FILE: internal/web/static/index.html
       if (saved === '1') collapsed = true;
       else if (saved === '0' && window.innerWidth >= 760) collapsed = false;
     } catch (_) {}
-    setSidebarCollapsed(collapsed);
+    el.sidebar.classList.toggle('collapsed', collapsed);
+    el.btnOpenSb.classList.toggle('is-hidden', !collapsed);
   }
 
   function showToast(msg) {
@@ -13525,10 +13932,10 @@ FILE: internal/web/static/index.html
     clearTimeout(state.toastTimer);
     el.toast.textContent = msg;
     el.toast.classList.add('show');
-    state.toastTimer = setTimeout(() => el.toast.classList.remove('show'), 2600);
+    state.toastTimer = setTimeout(() => el.toast.classList.remove('show'), 2800);
   }
 
-  // --- Formatting & Markdown ---
+  // --- Formatting & Incremental Markdown ---
 
   function fmtTokens(n) {
     n = Number(n) || 0;
@@ -13634,7 +14041,7 @@ FILE: internal/web/static/index.html
           rows.push(splitRow(lines[i]));
           i++;
         }
-        const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+        const thead = `<thead><tr>${headers.map((hCell) => `<th>${hCell}</th>`).join('')}</tr></thead>`;
         const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody>`;
         out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
         continue;
@@ -13658,6 +14065,63 @@ FILE: internal/web/static/index.html
       out.push(`<p>${para.join('<br>')}</p>`);
     }
     return out.join('');
+  }
+
+  // Scans only the uncommitted suffix of a streaming assistant message, committing any
+  // top-level block closed by a blank line outside fenced code blocks in O(1) amortized time.
+  function flushIncrementalMarkdown(item, refs) {
+    const text = item.text || '';
+    if (!item.streaming) {
+      const rem = text.slice(refs.committedOffset);
+      if (rem) {
+        refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(rem));
+        refs.committedOffset = text.length;
+      }
+      if (refs.mdTail.innerHTML !== '') refs.mdTail.innerHTML = '';
+      return;
+    }
+
+    const slice = text.slice(refs.committedOffset);
+    let pos = 0;
+    let blockStart = 0;
+    let hasContent = false;
+    let inFence = false;
+    let committedDelta = 0;
+
+    while (pos < slice.length) {
+      const nl = slice.indexOf('\n', pos);
+      if (nl === -1) break; // Incomplete trailing line stays in tail.
+      const line = slice.slice(pos, nl);
+      const nextPos = nl + 1;
+
+      if (!inFence && /^```(\S*)\s*$/.test(line)) {
+        inFence = true;
+        hasContent = true;
+      } else if (inFence && line.startsWith('```')) {
+        inFence = false;
+        hasContent = true;
+      } else if (!inFence && line.trim() === '') {
+        if (hasContent) {
+          const chunk = slice.slice(blockStart, pos);
+          refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
+          committedDelta = nextPos;
+          blockStart = nextPos;
+          hasContent = false;
+        } else {
+          committedDelta = nextPos;
+          blockStart = nextPos;
+        }
+      } else if (line.trim() !== '') {
+        hasContent = true;
+      }
+      pos = nextPos;
+    }
+
+    if (committedDelta > 0) {
+      refs.committedOffset += committedDelta;
+    }
+    const tail = text.slice(refs.committedOffset);
+    refs.mdTail.innerHTML = tail ? renderMarkdown(tail) : '';
   }
 
   function renderDiffHtml(diff) {
@@ -13744,7 +14208,21 @@ FILE: internal/web/static/index.html
     return parts[parts.length - 1] || cwd;
   }
 
+  function syncAssistantThought(item, refs) {
+    if (item.thought) {
+      refs.thoughtWrap.classList.remove('is-hidden');
+      refs.thoughtLabel.textContent = `Thought · ${item.thought.length} chars`;
+      if (refs.thoughtWrap.open && refs.thoughtRenderedLen !== item.thought.length) {
+        refs.thoughtBody.textContent = item.thought.trim();
+        refs.thoughtRenderedLen = item.thought.length;
+      }
+    } else {
+      refs.thoughtWrap.classList.add('is-hidden');
+    }
+  }
+
   function createCard(item) {
+    if (item.text) item.text = item.text.replace(/\r\n/g, '\n');
     const wrap = document.createElement('div');
     wrap.dataset.id = item.id;
     const refs = {};
@@ -13760,16 +14238,31 @@ FILE: internal/web/static/index.html
     } else if (item.kind === 'assistant') {
       wrap.className = 'msg-assistant';
       wrap.innerHTML =
-        `<details class="thought" style="display:none"><summary>${ICON_CHEV}<span class="th-label"></span></summary><div class="thought-body"></div></details>` +
-        `<div class="md"></div>` +
-        `<span class="stream-caret" style="display:none"></span>`;
+        `<details class="thought is-hidden"><summary>${ICON_CHEV}<span class="th-label"></span></summary><div class="thought-body"></div></details>` +
+        `<div class="md"><div class="md-blocks"></div><div class="md-tail"></div></div>` +
+        `<span class="stream-caret is-hidden"></span>`;
       refs.thoughtWrap = wrap.querySelector('details.thought');
       refs.thoughtWrap.open = state.showThinking;
       refs.thoughtLabel = refs.thoughtWrap.querySelector('.th-label');
       refs.thoughtBody = refs.thoughtWrap.querySelector('.thought-body');
-      refs.md = wrap.querySelector('.md');
+      refs.thoughtRenderedLen = -1;
+      refs.mdBlocks = wrap.querySelector('.md-blocks');
+      refs.mdTail = wrap.querySelector('.md-tail');
       refs.caret = wrap.querySelector('.stream-caret');
-      updateAssistantDOM(item, refs);
+      refs.committedOffset = 0;
+      refs.dirtyThought = false;
+      refs.dirtyText = false;
+
+      refs.thoughtWrap.addEventListener('toggle', () => {
+        if (refs.thoughtWrap.open && item.thought && refs.thoughtRenderedLen !== item.thought.length) {
+          refs.thoughtBody.textContent = item.thought.trim();
+          refs.thoughtRenderedLen = item.thought.length;
+        }
+      });
+
+      syncAssistantThought(item, refs);
+      flushIncrementalMarkdown(item, refs);
+      refs.caret.classList.toggle('is-hidden', !item.streaming);
     } else if (item.kind === 'tool') {
       populateToolCard(wrap, item, refs);
     } else if (item.kind === 'bash') {
@@ -13779,12 +14272,33 @@ FILE: internal/web/static/index.html
       const meta = [];
       if (item.compactMod?.length) meta.push(`Modified: ${item.compactMod.join(', ')}`);
       if (item.compactRead?.length) meta.push(`Read: ${item.compactRead.join(', ')}`);
-      let html = `<div class="compact-head">Context compacted · ~${fmtTokens(item.compactBefore)} tokens</div>`;
-      if (meta.length) html += `<div style="margin-top:4px">${meta.map(escHtml).join('<br>')}</div>`;
-      if (item.compactSummary) {
-        html += `<details${state.expandTools ? ' open' : ''}><summary>Checkpoint summary</summary><div class="box-pre">${escHtml(item.compactSummary)}</div></details>`;
+      const head = document.createElement('div');
+      head.className = 'compact-head';
+      head.textContent = `Context compacted · ~${fmtTokens(item.compactBefore)} tokens`;
+      wrap.appendChild(head);
+      if (meta.length) {
+        const mDiv = document.createElement('div');
+        mDiv.className = 'compact-meta';
+        mDiv.innerHTML = meta.map(escHtml).join('<br>');
+        wrap.appendChild(mDiv);
       }
-      wrap.innerHTML = html;
+      if (item.compactSummary) {
+        const details = document.createElement('details');
+        details.open = state.expandTools;
+        details.innerHTML = '<summary>Checkpoint summary</summary>';
+        const body = document.createElement('div');
+        body.className = 'box-pre';
+        details.appendChild(body);
+        let hydrated = false;
+        const hydrate = () => {
+          if (hydrated) return;
+          hydrated = true;
+          body.textContent = item.compactSummary;
+        };
+        if (details.open) hydrate();
+        details.addEventListener('toggle', () => { if (details.open) hydrate(); });
+        wrap.appendChild(details);
+      }
     } else if (item.kind === 'notice') {
       wrap.className = 'card-notice' + (item.isError ? ' err' : '');
       wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
@@ -13793,17 +14307,19 @@ FILE: internal/web/static/index.html
     return { item, node: wrap, refs };
   }
 
-  function updateAssistantDOM(item, refs) {
-    if (item.thought) {
-      refs.thoughtWrap.style.display = '';
-      refs.thoughtLabel.textContent = `Thought · ${item.thought.length} chars`;
-      refs.thoughtBody.textContent = item.thought.trim();
-    } else {
-      refs.thoughtWrap.style.display = 'none';
-    }
-    refs.md.innerHTML = renderMarkdown(item.text || '');
-    if (refs.caret) {
-      refs.caret.style.display = item.streaming ? '' : 'none';
+  function hydrateToolBody(item, refs) {
+    if (refs.bodyHydrated) return;
+    refs.bodyHydrated = true;
+    refs.body.innerHTML = '';
+    if (item.toolDiff) {
+      refs.body.innerHTML = `<div class="diff-pre">${renderDiffHtml(item.toolDiff)}</div>`;
+      refs.outputPre = null;
+    } else if (item.toolOutput) {
+      const pre = document.createElement('pre');
+      pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+      pre.textContent = item.toolOutput;
+      refs.body.appendChild(pre);
+      refs.outputPre = pre;
     }
   }
 
@@ -13826,22 +14342,45 @@ FILE: internal/web/static/index.html
 
     const body = document.createElement('div');
     body.className = 'box-body';
-    if (item.toolDiff) {
-      body.innerHTML = `<div class="diff-pre">${renderDiffHtml(item.toolDiff)}</div>`;
-    } else if (item.toolOutput) {
-      const pre = document.createElement('pre');
-      pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
-      pre.textContent = item.toolOutput;
-      body.appendChild(pre);
-      refs.outputPre = pre;
-    } else {
-      body.style.display = 'none';
-    }
+    if (!hasBody) body.classList.add('is-hidden');
+    details.appendChild(body);
+
     refs.body = body;
     refs.details = details;
-    details.appendChild(body);
+    refs.outputPre = null;
+    refs.bodyHydrated = false;
+
+    if (hasBody && details.open) {
+      hydrateToolBody(item, refs);
+    }
+    details.addEventListener('toggle', () => {
+      if (details.open && (item.toolDiff || item.toolOutput)) {
+        body.classList.remove('is-hidden');
+        hydrateToolBody(item, refs);
+      }
+    });
+
     wrap.innerHTML = '';
     wrap.appendChild(details);
+  }
+
+  function hydrateBashBody(item, refs) {
+    if (refs.bodyHydrated) return;
+    refs.bodyHydrated = true;
+    refs.body.innerHTML = '';
+    if (item.bashOutput) {
+      const pre = document.createElement('pre');
+      pre.className = 'box-pre';
+      pre.textContent = item.bashOutput;
+      refs.body.appendChild(pre);
+      refs.outputPre = pre;
+    }
+    if (item.bashTruncated && item.bashSpill) {
+      const spill = document.createElement('div');
+      spill.className = 'spill-note';
+      spill.textContent = 'Full output: ' + item.bashSpill;
+      refs.body.appendChild(spill);
+    }
   }
 
   function populateBashCard(wrap, item, refs) {
@@ -13860,9 +14399,10 @@ FILE: internal/web/static/index.html
       }
     }
 
+    const hasBody = Boolean(item.bashOutput || (item.bashTruncated && item.bashSpill));
     const details = document.createElement('details');
     details.className = 'box-card' + errCls;
-    details.open = state.expandTools || !item.bashDone || Boolean(item.bashOutput);
+    details.open = state.expandTools || !item.bashDone || Boolean(item.isError) || (item.bashExitCode !== 0 && item.bashDone);
     details.innerHTML =
       `<summary>${ICON_CHEV}${statusHtml}<span class="bash-tag">${prefix}</span>` +
       `<span class="tool-arg" title="${escHtml(item.bashCmd || '')}">${escHtml(item.bashCmd || '')}</span>` +
@@ -13870,25 +14410,24 @@ FILE: internal/web/static/index.html
 
     const body = document.createElement('div');
     body.className = 'box-body';
-    if (item.bashOutput) {
-      const pre = document.createElement('pre');
-      pre.className = 'box-pre';
-      pre.textContent = item.bashOutput;
-      body.appendChild(pre);
-      refs.outputPre = pre;
-    } else {
-      body.style.display = 'none';
-    }
-    if (item.bashTruncated && item.bashSpill) {
-      const spill = document.createElement('div');
-      spill.className = 'spill-note';
-      spill.textContent = 'Full output: ' + item.bashSpill;
-      body.appendChild(spill);
-      body.style.display = '';
-    }
+    if (!hasBody) body.classList.add('is-hidden');
+    details.appendChild(body);
+
     refs.body = body;
     refs.details = details;
-    details.appendChild(body);
+    refs.outputPre = null;
+    refs.bodyHydrated = false;
+
+    if (hasBody && details.open) {
+      hydrateBashBody(item, refs);
+    }
+    details.addEventListener('toggle', () => {
+      if (details.open && (item.bashOutput || (item.bashTruncated && item.bashSpill))) {
+        body.classList.remove('is-hidden');
+        hydrateBashBody(item, refs);
+      }
+    });
+
     wrap.innerHTML = '';
     wrap.appendChild(details);
   }
@@ -13909,7 +14448,15 @@ FILE: internal/web/static/index.html
       state.rafScheduled = false;
       for (const dirtyId of state.dirtyAssistants) {
         const rec = state.items.get(dirtyId);
-        if (rec) updateAssistantDOM(rec.item, rec.refs);
+        if (!rec) continue;
+        if (rec.refs.dirtyThought) {
+          rec.refs.dirtyThought = false;
+          syncAssistantThought(rec.item, rec.refs);
+        }
+        if (rec.refs.dirtyText) {
+          rec.refs.dirtyText = false;
+          flushIncrementalMarkdown(rec.item, rec.refs);
+        }
       }
       state.dirtyAssistants.clear();
       scrollToBottom(false);
@@ -13952,6 +14499,28 @@ FILE: internal/web/static/index.html
     sel.value = val;
   }
 
+  function renderRunBannerText() {
+    if (!state.runState.running) return;
+    const secs = state.runState.startedAtMs
+      ? Math.max(0, Math.floor((Date.now() - state.runState.startedAtMs) / 1000))
+      : 0;
+    let extra = '';
+    if (state.runState.queuedCount > 0) {
+      const preview = (state.runState.queuedPreview || '').replace(/\s+/g, ' ').slice(0, 34);
+      extra = ` · queued(${state.runState.queuedCount}): "${preview}"`;
+    }
+    el.runBannerMsg.textContent = `${state.runState.runLabel || 'Working...'} · ${secs}s${extra}`;
+  }
+
+  function syncRunTimer(running) {
+    if (running && !state.runTimer) {
+      state.runTimer = setInterval(renderRunBannerText, 1000);
+    } else if (!running && state.runTimer) {
+      clearInterval(state.runTimer);
+      state.runTimer = null;
+    }
+  }
+
   function applyRunState(rs) {
     const prevRunning = state.wasRunning;
     state.runState = rs || { running: false };
@@ -13968,28 +14537,70 @@ FILE: internal/web/static/index.html
     el.composer.placeholder = busy
       ? 'Steer while running (Enter to queue, Esc to stop)...'
       : 'Ask anything, /help, !cmd, @file...';
-    renderRunBanner();
+    renderRunBannerText();
+    syncRunTimer(busy);
     updateSendBtn();
 
+    // Only refresh the sidebar sessions list on run end if the current session is not
+    // already pinned at the top with a preview (e.g. first turn or resumed older session).
     if (prevRunning && !busy) {
-      loadSessions();
+      const top = state.sessions[0];
+      const alreadyPinned = Boolean(top && top.current && top.preview);
+      if (!alreadyPinned) {
+        state.sessionsDirty = true;
+        maybeLoadSessions();
+      }
     }
   }
 
-  function renderRunBanner() {
-    if (!state.runState.running) return;
-    const secs = state.runState.startedAtMs
-      ? Math.max(0, Math.floor((Date.now() - state.runState.startedAtMs) / 1000))
-      : 0;
-    let extra = '';
-    if (state.runState.queuedCount > 0) {
-      const preview = (state.runState.queuedPreview || '').replace(/\s+/g, ' ').slice(0, 34);
-      extra = ` · queued(${state.runState.queuedCount}): "${preview}"`;
+  function renderOlderBanner() {
+    if (state.olderItems.length === 0) {
+      if (state.olderBanner) {
+        state.olderBanner.remove();
+        state.olderBanner = null;
+      }
+      return null;
     }
-    el.runBannerText.innerHTML = `<span class="spin"></span><span>${escHtml(state.runState.runLabel || 'Working...')} · ${secs}s${escHtml(extra)}</span>`;
+    if (!state.olderBanner) {
+      const wrap = document.createElement('div');
+      wrap.className = 'load-older-wrap';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'load-older-btn';
+      btn.addEventListener('click', loadOlderBatch);
+      wrap.appendChild(btn);
+      state.olderBanner = wrap;
+    }
+    const nextBatch = Math.min(SNAPSHOT_OLDER_BATCH, state.olderItems.length);
+    state.olderBanner.firstChild.textContent =
+      `↑ Load ${nextBatch} earlier items (${state.olderItems.length} hidden)`;
+    return state.olderBanner;
   }
 
-  setInterval(renderRunBanner, 1000);
+  function loadOlderBatch() {
+    if (state.olderItems.length === 0) return;
+    const prevHeight = el.viewport.scrollHeight;
+    const prevTop = el.viewport.scrollTop;
+
+    const start = Math.max(0, state.olderItems.length - SNAPSHOT_OLDER_BATCH);
+    const batch = state.olderItems.splice(start);
+    const frag = document.createDocumentFragment();
+    for (const item of batch) {
+      const rec = createCard(item);
+      state.items.set(item.id, rec);
+      frag.appendChild(rec.node);
+    }
+
+    const banner = state.olderBanner;
+    if (banner && banner.parentNode === el.transcript) {
+      banner.after(frag);
+    } else {
+      el.transcript.prepend(frag);
+    }
+    renderOlderBanner();
+
+    el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
+  }
 
   function applySnapshot(snap) {
     state.models = snap.models || [];
@@ -14004,32 +14615,57 @@ FILE: internal/web/static/index.html
       .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
       .join('');
 
+    const sessionChanged = (snap.stats?.sessionId || '') !== state.lastSessionId;
+    state.lastSessionId = snap.stats?.sessionId || '';
     applyStats(snap.stats);
 
     const visibleItems = snap.items || [];
     state.items.clear();
+    state.olderItems = [];
+    state.olderBanner = null;
     el.transcript.innerHTML = '';
     if (visibleItems.length === 0) {
       renderHero();
     } else {
       clearHero();
-      for (const item of visibleItems) {
+      let mountItems = visibleItems;
+      if (visibleItems.length > SNAPSHOT_WINDOW_THRESHOLD) {
+        const cut = visibleItems.length - SNAPSHOT_INITIAL_TAIL;
+        state.olderItems = visibleItems.slice(0, cut);
+        mountItems = visibleItems.slice(cut);
+      }
+      const frag = document.createDocumentFragment();
+      if (state.olderItems.length > 0) {
+        frag.appendChild(renderOlderBanner());
+      }
+      for (const item of mountItems) {
         const rec = createCard(item);
         state.items.set(item.id, rec);
-        el.transcript.appendChild(rec.node);
+        frag.appendChild(rec.node);
       }
+      el.transcript.appendChild(frag);
       scrollToBottom(true);
     }
 
     applyRunState(snap.runState);
-    loadSessions();
+    if (!state.sessionsLoaded || sessionChanged) {
+      state.sessionsDirty = true;
+      maybeLoadSessions();
+    }
   }
 
   // --- Sessions Sidebar ---
 
-  async function loadSessions() {
+  async function maybeLoadSessions() {
     if (state.stats?.ephemeral) {
+      state.sessions = [];
+      state.sessionsLoaded = true;
+      state.sessionsDirty = false;
       el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+      return;
+    }
+    if (isSidebarCollapsed()) {
+      state.sessionsDirty = true;
       return;
     }
     try {
@@ -14037,13 +14673,18 @@ FILE: internal/web/static/index.html
       if (!res.ok) return;
       const data = await res.json();
       const list = data.sessions || [];
+      state.sessions = list;
+      state.sessionsLoaded = true;
+      state.sessionsDirty = false;
+
       if (!list.length) {
         el.sessionsList.innerHTML = '<div class="sb-empty">No saved sessions</div>';
         return;
       }
-      el.sessionsList.innerHTML = '';
+      const frag = document.createDocumentFragment();
       for (const s of list) {
         const btn = document.createElement('button');
+        btn.type = 'button';
         btn.className = 'sess-row' + (s.current ? ' current' : '');
         const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
         const dateShort = (s.updatedAt || '').slice(5);
@@ -14059,8 +14700,10 @@ FILE: internal/web/static/index.html
             showToast(err.message);
           }
         });
-        el.sessionsList.appendChild(btn);
+        frag.appendChild(btn);
       }
+      el.sessionsList.innerHTML = '';
+      el.sessionsList.appendChild(frag);
     } catch (_) {}
   }
 
@@ -14078,9 +14721,24 @@ FILE: internal/web/static/index.html
     return data;
   }
 
-  async function submitInput(rawText, images) {
+  async function submitInput(rawText, pendingImgs) {
     try {
-      await apiPost('/api/input', { text: rawText, images: images || [] });
+      if (pendingImgs && pendingImgs.length > 0) {
+        const fd = new FormData();
+        fd.append('text', rawText);
+        for (const img of pendingImgs) {
+          fd.append('images', img.file, img.name);
+        }
+        const res = await fetch('/api/input', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: fd,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      } else {
+        await apiPost('/api/input', { text: rawText });
+      }
       return true;
     } catch (err) {
       showToast(err.message);
@@ -14092,7 +14750,7 @@ FILE: internal/web/static/index.html
     el.connBanner.classList.toggle('show', show);
     el.connBanner.classList.toggle('err', Boolean(isErr));
     if (msg) el.connBannerText.textContent = msg;
-    el.btnReconnect.style.display = showBtn ? '' : 'none';
+    el.btnReconnect.classList.toggle('is-hidden', !showBtn);
   }
 
   async function diagnoseDisconnect() {
@@ -14145,8 +14803,14 @@ FILE: internal/web/static/index.html
       const { id, kind, delta } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
-      if (kind === 'thought') rec.item.thought = (rec.item.thought || '') + delta;
-      else rec.item.text = (rec.item.text || '') + delta;
+      const norm = String(delta || '').replace(/\r\n/g, '\n');
+      if (kind === 'thought') {
+        rec.item.thought = (rec.item.thought || '') + norm;
+        rec.refs.dirtyThought = true;
+      } else {
+        rec.item.text = (rec.item.text || '') + norm;
+        rec.refs.dirtyText = true;
+      }
       scheduleAssistantFlush(id);
     });
     es.addEventListener('assistant_end', (e) => {
@@ -14154,7 +14818,11 @@ FILE: internal/web/static/index.html
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.streaming = false;
-      updateAssistantDOM(rec.item, rec.refs);
+      rec.refs.dirtyThought = false;
+      rec.refs.dirtyText = false;
+      syncAssistantThought(rec.item, rec.refs);
+      flushIncrementalMarkdown(rec.item, rec.refs);
+      if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
       scrollToBottom(false);
     });
     es.addEventListener('tool_update', (e) => {
@@ -14162,10 +14830,14 @@ FILE: internal/web/static/index.html
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.toolOutput = output;
-      if (!rec.refs.outputPre) populateToolCard(rec.node, rec.item, rec.refs);
-      else {
-        rec.refs.outputPre.textContent = output;
-        rec.refs.body.style.display = '';
+      if (output && !rec.item.toolDone && !rec.item.toolReadOnly && !rec.refs.autoOpened && rec.refs.details) {
+        rec.refs.autoOpened = true;
+        rec.refs.details.open = true;
+      }
+      if (rec.refs.details?.open) {
+        rec.refs.body.classList.remove('is-hidden');
+        if (!rec.refs.bodyHydrated) hydrateToolBody(rec.item, rec.refs);
+        if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);
     });
@@ -14182,10 +14854,10 @@ FILE: internal/web/static/index.html
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.bashOutput = output;
-      if (!rec.refs.outputPre) populateBashCard(rec.node, rec.item, rec.refs);
-      else {
-        rec.refs.outputPre.textContent = output;
-        rec.refs.body.style.display = '';
+      if (rec.refs.details?.open) {
+        rec.refs.body.classList.remove('is-hidden');
+        if (!rec.refs.bodyHydrated) hydrateBashBody(rec.item, rec.refs);
+        if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);
     });
@@ -14200,16 +14872,21 @@ FILE: internal/web/static/index.html
     es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
     es.addEventListener('run_state', (e) => applyRunState(JSON.parse(e.data)));
     es.addEventListener('restore_draft', (e) => {
-      const { text } = JSON.parse(e.data);
-      if (!text) return;
-      const cur = el.composer.value;
-      el.composer.value = cur.trim() ? `${text}\n${cur}` : text;
-      autoSizeComposer();
-      updateSendBtn();
+      const { text, droppedImages } = JSON.parse(e.data);
+      if (text) {
+        const cur = el.composer.value;
+        el.composer.value = cur.trim() ? `${text}\n${cur}` : text;
+        autoSizeComposer();
+        updateSendBtn();
+      }
+      if (Array.isArray(droppedImages) && droppedImages.length > 0) {
+        showToast(`Unsent image(s) not restored — please re-attach: ${droppedImages.join(', ')}`);
+      }
     });
     es.addEventListener('shutdown', (e) => {
       const { reason } = JSON.parse(e.data);
       state.serverStopped = true;
+      syncRunTimer(false);
       el.connDot.className = 'conn-dot error';
       setConnBanner(true, reason || 'pi server stopped.', false, false);
       es.close();
@@ -14258,7 +14935,7 @@ FILE: internal/web/static/index.html
   el.btnNew.addEventListener('click', () => submitInput('/new'));
   el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
 
-  // --- Image Attachments ---
+  // --- Image Attachments (zero-copy ObjectURL + multipart/form-data) ---
 
   function addImageFiles(fileList) {
     for (const file of fileList) {
@@ -14267,19 +14944,19 @@ FILE: internal/web/static/index.html
         showToast(`Skipped ${file.name}: exceeds 15MB limit`);
         continue;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = String(reader.result || '');
-        state.pendingImages.push({
-          name: file.name || `image-${Date.now()}.png`,
-          mimeType: file.type || 'image/png',
-          dataBase64: dataUrl,
-          previewUrl: dataUrl,
-        });
-        renderPendingImages();
-        updateSendBtn();
-      };
-      reader.readAsDataURL(file);
+      state.pendingImages.push({
+        file,
+        name: file.name || `image-${Date.now()}.png`,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+    renderPendingImages();
+    updateSendBtn();
+  }
+
+  function revokeImages(imgs) {
+    for (const img of imgs) {
+      if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
     }
   }
 
@@ -14298,7 +14975,8 @@ FILE: internal/web/static/index.html
       rm.title = 'Remove';
       rm.textContent = '×';
       rm.addEventListener('click', () => {
-        state.pendingImages.splice(idx, 1);
+        const [removed] = state.pendingImages.splice(idx, 1);
+        if (removed) revokeImages([removed]);
         renderPendingImages();
         updateSendBtn();
       });
@@ -14333,9 +15011,13 @@ FILE: internal/web/static/index.html
     if (e.dataTransfer?.files?.length) addImageFiles(e.dataTransfer.files);
   });
 
-  // --- Autocomplete (/slash & @file) ---
+  // --- Autocomplete (/slash & @file with AbortController) ---
 
   function closeAC() {
+    if (state.acAbort) {
+      state.acAbort.abort();
+      state.acAbort = null;
+    }
     state.ac.open = false;
     state.ac.items = [];
     el.acMenu.classList.remove('open');
@@ -14344,6 +15026,7 @@ FILE: internal/web/static/index.html
   function renderAC() {
     if (!state.ac.open || !state.ac.items.length) { closeAC(); return; }
     el.acMenu.innerHTML = '';
+    const frag = document.createDocumentFragment();
     state.ac.items.forEach((it, idx) => {
       const row = document.createElement('div');
       row.className = 'ac-item' + (idx === state.ac.selected ? ' selected' : '');
@@ -14352,8 +15035,9 @@ FILE: internal/web/static/index.html
         e.preventDefault();
         acceptAC(idx);
       });
-      el.acMenu.appendChild(row);
+      frag.appendChild(row);
     });
+    el.acMenu.appendChild(frag);
     el.acMenu.classList.add('open');
     el.acMenu.querySelector('.selected')?.scrollIntoView({ block: 'nearest' });
   }
@@ -14373,6 +15057,10 @@ FILE: internal/web/static/index.html
 
   function updateAC() {
     clearTimeout(state.acTimer);
+    if (state.acAbort) {
+      state.acAbort.abort();
+      state.acAbort = null;
+    }
     const pos = el.composer.selectionStart;
     const before = el.composer.value.slice(0, pos);
 
@@ -14412,18 +15100,24 @@ FILE: internal/web/static/index.html
     if (m) {
       const query = m[2].replace(/^"/, '');
       const tokStart = pos - m[2].length - 1;
+      const seq = ++state.acSeq;
       state.acTimer = setTimeout(async () => {
+        const ctrl = new AbortController();
+        state.acAbort = ctrl;
         try {
-          const res = await fetch('/api/files?q=' + encodeURIComponent(query), { credentials: 'same-origin' });
-          if (!res.ok) return;
+          const res = await fetch('/api/files?q=' + encodeURIComponent(query), {
+            credentials: 'same-origin',
+            signal: ctrl.signal,
+          });
+          if (!res.ok || seq !== state.acSeq) return;
           const { files } = await res.json();
+          if (seq !== state.acSeq || el.composer.selectionStart !== pos) return;
           const items = (files || []).map((p) => ({
             label: p,
             desc: '',
             insert: p.includes(' ') ? `@"${p}"` : `@${p}`,
             addSpace: true,
           }));
-          if (el.composer.selectionStart !== pos) return;
           state.ac = { open: items.length > 0, items, selected: 0, start: tokStart, end: pos };
           renderAC();
         } catch (_) {}
@@ -14437,6 +15131,7 @@ FILE: internal/web/static/index.html
   // --- Composer ---
 
   function autoSizeComposer() {
+    if (supportsFieldSizing) return;
     el.composer.style.height = 'auto';
     el.composer.style.height = Math.min(220, Math.max(46, el.composer.scrollHeight)) + 'px';
   }
@@ -14452,8 +15147,7 @@ FILE: internal/web/static/index.html
     const rawValue = el.composer.value;
     const text = rawValue.trim();
     const savedImgs = [...state.pendingImages];
-    const imgs = savedImgs.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
-    if (!text && !imgs.length) return;
+    if (!text && !savedImgs.length) return;
 
     state.submitting = true;
     state.historyIdx = -1;
@@ -14466,10 +15160,10 @@ FILE: internal/web/static/index.html
     updateSendBtn();
     state.followTail = true;
 
-    const ok = await submitInput(text, imgs);
+    const ok = await submitInput(text, savedImgs);
     state.submitting = false;
     if (!ok) {
-      // Restore composer draft + attachments so nothing is lost on transient network errors.
+      // Restore composer draft + attachments (keeping ObjectURLs alive) on transient errors.
       el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
       state.pendingImages = [...savedImgs, ...state.pendingImages];
       renderPendingImages();
@@ -14477,6 +15171,7 @@ FILE: internal/web/static/index.html
       updateSendBtn();
       return;
     }
+    revokeImages(savedImgs);
     if (text && (state.history.length === 0 || state.history[state.history.length - 1] !== text)) {
       state.history.push(text);
       if (state.history.length > 100) state.history.shift();
@@ -14572,7 +15267,7 @@ FILE: internal/web/static/index.html
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
-      setSidebarCollapsed(!el.sidebar.classList.contains('collapsed'));
+      setSidebarCollapsed(!isSidebarCollapsed());
       return;
     }
     if (e.key === 'Escape' && state.runState.running && document.activeElement !== el.composer) {
@@ -14585,7 +15280,141 @@ FILE: internal/web/static/index.html
   connectSSE();
   el.composer.focus();
 })();
-</script>
+
+================================================
+FILE: internal/web/static/index.html
+================================================
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-go</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <aside id="sidebar" class="sidebar">
+    <div class="sb-top">
+      <span class="brand"><span id="connDot" class="conn-dot"></span>pi-go</span>
+      <button id="btnCollapseSb" class="icon-btn" type="button" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+      </button>
+    </div>
+
+    <div class="sb-action">
+      <button id="btnNew" class="new-chat-btn" type="button">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>New session</span>
+      </button>
+    </div>
+
+    <div class="sb-section-label">Sessions</div>
+    <div id="sessionsList" class="sb-list"></div>
+
+    <div class="sb-foot">
+      <div id="sbCwd" class="sb-cwd" title=""></div>
+      <div id="sbUsage" class="sb-usage">tok 0</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header id="topbar" class="topbar">
+      <div class="tb-left">
+        <button id="btnOpenSb" class="icon-btn is-hidden" type="button" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
+        <div class="tb-title">
+          <span id="tbRepo" class="tb-repo">pi-go</span>
+          <span id="tbSess" class="tb-sess"></span>
+        </div>
+      </div>
+
+      <div class="tb-right">
+        <span id="ctxChip" class="ctx-chip" title="Context window usage">
+          <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
+          <span id="ctxPct">0%</span>
+        </span>
+        <button id="btnThink" class="icon-btn" type="button" title="Toggle thinking blocks" aria-label="Toggle thinking">
+          <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
+        </button>
+        <button id="btnExpand" class="icon-btn" type="button" title="Expand or collapse tool details" aria-label="Expand tools">
+          <svg viewBox="0 0 24 24"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>
+        </button>
+        <span class="tb-sep"></span>
+        <button id="btnUndo" class="icon-btn" type="button" title="Undo last turn (/undo)" aria-label="Undo">
+          <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+        </button>
+        <button id="btnFork" class="icon-btn" type="button" title="Fork session (/fork)" aria-label="Fork">
+          <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>
+        </button>
+        <button id="btnCompact" class="icon-btn" type="button" title="Compact context (/compact)" aria-label="Compact">
+          <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <span class="tb-sep"></span>
+        <button id="btnTheme" class="icon-btn" type="button" title="Switch light / dark theme" aria-label="Toggle theme"></button>
+      </div>
+    </header>
+
+    <div id="connBanner" class="conn-banner">
+      <span id="connBannerText">Reconnecting...</span>
+      <button id="btnReconnect" type="button">Reconnect</button>
+    </div>
+
+    <div id="viewport" class="viewport empty-mode">
+      <div id="transcript" class="transcript"></div>
+    </div>
+
+    <div class="composer-dock">
+      <div class="composer-shell">
+        <button id="jumpBtn" class="jump-btn" type="button" title="Jump to latest" aria-label="Jump to latest">
+          <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+        </button>
+
+        <div id="acMenu" class="ac-menu"></div>
+
+        <div id="composerCard" class="composer-card">
+          <div id="runBanner" class="run-banner">
+            <span class="run-banner-left"><span class="spin"></span><span id="runBannerMsg">Working...</span></span>
+            <button id="stopBtn" class="stop-pill" type="button">Stop · Esc</button>
+          </div>
+
+          <div id="pendingImgs" class="pending-imgs"></div>
+
+          <textarea id="composer" rows="1" placeholder="Ask anything, /help, !cmd, @file..."></textarea>
+
+          <div class="composer-bar">
+            <div class="cb-left">
+              <button id="attachBtn" class="icon-btn" type="button" title="Attach image (Ctrl+V or drop)" aria-label="Attach image">
+                <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78"/></svg>
+              </button>
+              <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+
+              <span class="pill-select">
+                <select id="modelSelect" title="Gemini model"></select>
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+
+              <span class="pill-select">
+                <select id="thinkingSelect" title="Thinking effort"></select>
+                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </div>
+
+            <div class="cb-right">
+              <button id="sendBtn" class="send-circle muted" type="button" title="Send (Enter)" aria-label="Send">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
 </body>
 </html>
 
@@ -14989,34 +15818,55 @@ func (t *webTranscript) appendCompaction(rec *session.CompactionRecord) *ViewIte
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) loadEntries(rt *agent.Runtime, entries []session.Entry) {
+func (t *webTranscript) loadFromStore(rt *agent.Runtime, store *session.Store) {
 	t.reset()
-	for _, e := range entries {
-		switch e.Type {
-		case session.EntryContent:
-			if e.Content == nil {
-				continue
+	if store == nil {
+		return
+	}
+	store.ForEachEntry(func(e session.Entry) bool {
+		t.applyStoredEntry(rt, e)
+		return true
+	})
+	// Any tool call left without a matching FunctionResponse (e.g. process crash mid-tool)
+	// must be marked as errored/interrupted rather than displaying a misleading ✓ checkmark.
+	for _, idx := range t.pendingToolIndices {
+		if idx >= 0 && idx < len(t.items) {
+			it := &t.items[idx].item
+			it.ToolDone = true
+			it.IsError = true
+			if it.ToolOutput == "" {
+				it.ToolOutput = "(interrupted — no tool response recorded)"
 			}
-			switch e.Content.Role {
-			case genai.RoleUser:
-				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-					t.applyToolResponses(responses, e.ToolDiffs)
-				}
-				t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
-			case genai.RoleModel:
-				t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
-				for _, call := range llm.ContentFunctionCalls(e.Content) {
-					t.startTool(rt, call.ID, call, true)
-				}
-			}
-		case session.EntryBash:
-			if e.Bash != nil {
-				t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
-				t.finishBash(e.Bash, nil)
-			}
-		case session.EntryCompaction:
-			t.appendCompaction(e.Compaction)
 		}
+	}
+	t.pendingToolIndices = nil
+}
+
+func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
+	switch e.Type {
+	case session.EntryContent:
+		if e.Content == nil {
+			return
+		}
+		switch e.Content.Role {
+		case genai.RoleUser:
+			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+				t.applyToolResponses(responses, e.ToolDiffs)
+			}
+			t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
+		case genai.RoleModel:
+			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
+			for _, call := range llm.ContentFunctionCalls(e.Content) {
+				t.startTool(rt, call.ID, call, false)
+			}
+		}
+	case session.EntryBash:
+		if e.Bash != nil {
+			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
+			t.finishBash(e.Bash, nil)
+		}
+	case session.EntryCompaction:
+		t.appendCompaction(e.Compaction)
 	}
 }
 
