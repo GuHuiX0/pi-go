@@ -13981,6 +13981,70 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 	}
 }
 
+func TestWebBashToolPreservesFullMultilineCommand(t *testing.T) {
+	dir := t.TempDir()
+	longCmd := "set -euo pipefail\n# multi-line script exceeding 90 character summary limit\necho \"line-one-marker\"\necho \"line-two-tail-marker\""
+
+	store := session.NewMemory(dir)
+	_, _ = store.AppendContent(llm.UserContent("run script"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{
+				ID:   "bash-ml-1",
+				Name: "bash",
+				Args: map[string]any{"command": longCmd + "\n"},
+			}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContent(genai.NewContentFromParts([]*genai.Part{
+		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "bash-ml-1", Name: "bash"}, "line-one-marker\nline-two-tail-marker", nil),
+	}, genai.RoleUser), "", "", nil)
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "cmd-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	srv := NewServer(rt, tok, ts.Listener.Addr().String(), nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	snapFrame := waitFrame(t, ch, 3*time.Second)
+	var snap SnapshotDTO
+	if err := json.Unmarshal([]byte(snapFrame.Data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range snap.Items {
+		if it.Kind == "tool" && it.ToolKey == "bash-ml-1" {
+			found = true
+			if it.ToolCmd != longCmd {
+				t.Fatalf("expected full multiline ToolCmd:\ngot:  %q\nwant: %q", it.ToolCmd, longCmd)
+			}
+			if !strings.HasSuffix(it.ToolArg, "...") {
+				t.Fatalf("expected truncated 1-line ToolArg summary, got %q", it.ToolArg)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("bash-ml-1 tool item not found in snapshot: %+v", snap.Items)
+	}
+}
+
 ================================================
 FILE: internal/web/static/app.css
 ================================================
@@ -14971,6 +15035,32 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
   max-height: 420px;
   overflow: auto;
 }
+.cmd-block {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.cmd-block:last-child { border-bottom: none; }
+.cmd-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 14px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.cmd-pre {
+  margin: 0;
+  padding: 9px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
 .box-pre {
   margin: 0;
   padding: 10px 14px;
@@ -15958,6 +16048,15 @@ FILE: internal/web/static/app.js
       });
       return;
     }
+    const copyCmdBtn = e.target.closest('button[data-copy-cmd]');
+    if (copyCmdBtn) {
+      const cmd = copyCmdBtn.closest('.cmd-block')?.querySelector('.cmd-pre')?.textContent || '';
+      navigator.clipboard?.writeText(cmd).then(() => {
+        copyCmdBtn.textContent = 'Copied';
+        setTimeout(() => { copyCmdBtn.textContent = 'Copy'; }, 1200);
+      });
+      return;
+    }
     const chip = e.target.closest('button[data-starter]');
     if (chip) {
       el.composer.value = chip.dataset.starter || '';
@@ -16099,13 +16198,31 @@ FILE: internal/web/static/app.js
     return { item, node: wrap, refs };
   }
 
+  function buildCommandBlock(cmdText) {
+    const block = document.createElement('div');
+    block.className = 'cmd-block';
+    block.innerHTML =
+      `<div class="cmd-head"><span>command</span><button type="button" class="copy-btn" data-copy-cmd>Copy</button></div>`;
+    const pre = document.createElement('pre');
+    pre.className = 'cmd-pre';
+    pre.textContent = cmdText;
+    block.appendChild(pre);
+    return block;
+  }
+
   function hydrateToolBody(item, refs) {
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
+    refs.outputPre = null;
+    if (item.toolCmd) {
+      refs.body.appendChild(buildCommandBlock(item.toolCmd));
+    }
     if (item.toolDiff) {
-      refs.body.innerHTML = `<div class="diff-pre">${renderDiffHtml(item.toolDiff)}</div>`;
-      refs.outputPre = null;
+      const diffWrap = document.createElement('div');
+      diffWrap.className = 'diff-pre';
+      diffWrap.innerHTML = renderDiffHtml(item.toolDiff);
+      refs.body.appendChild(diffWrap);
     } else if (item.toolOutput) {
       const pre = document.createElement('pre');
       pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
@@ -16116,8 +16233,8 @@ FILE: internal/web/static/app.js
   }
 
   function populateToolCard(wrap, item, refs) {
-    const hasBody = Boolean(item.toolDiff || item.toolOutput);
-    const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && hasBody);
+    const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
+    const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
     const statusHtml = !item.toolDone
       ? `<span class="spin"></span>`
       : item.isError
@@ -16129,7 +16246,7 @@ FILE: internal/web/static/app.js
     details.open = shouldOpen;
     details.innerHTML =
       `<summary>${ICON_CHEV}${statusHtml}<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
-      `<span class="tool-arg" title="${escHtml(item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
+      `<span class="tool-arg" title="${escHtml(item.toolCmd || item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
       `<span class="meta-tag">${item.toolDiff ? 'diff' : item.toolDone ? (item.isError ? 'error' : '') : 'running'}</span></summary>`;
 
     const body = document.createElement('div');
@@ -16146,7 +16263,7 @@ FILE: internal/web/static/app.js
       hydrateToolBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (item.toolDiff || item.toolOutput)) {
+      if (details.open && (item.toolCmd || item.toolDiff || item.toolOutput)) {
         body.classList.remove('is-hidden');
         hydrateToolBody(item, refs);
       }
@@ -16160,6 +16277,10 @@ FILE: internal/web/static/app.js
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
+    refs.outputPre = null;
+    if (item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80)) {
+      refs.body.appendChild(buildCommandBlock(item.bashCmd));
+    }
     if (item.bashOutput) {
       const pre = document.createElement('pre');
       pre.className = 'box-pre';
@@ -16191,7 +16312,8 @@ FILE: internal/web/static/app.js
       }
     }
 
-    const hasBody = Boolean(item.bashOutput || (item.bashTruncated && item.bashSpill));
+    const hasLongCmd = Boolean(item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80));
+    const hasBody = Boolean(hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill));
     const details = document.createElement('details');
     details.className = 'box-card' + errCls;
     details.open = state.expandTools || !item.bashDone || Boolean(item.isError) || (item.bashExitCode !== 0 && item.bashDone);
@@ -16214,7 +16336,7 @@ FILE: internal/web/static/app.js
       hydrateBashBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (item.bashOutput || (item.bashTruncated && item.bashSpill))) {
+      if (details.open && (hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill))) {
         body.classList.remove('is-hidden');
         hydrateBashBody(item, refs);
       }
@@ -16556,7 +16678,7 @@ FILE: internal/web/static/app.js
     }
     if (item.kind === 'tool') {
       const inHead = has(item.toolName) || has(item.toolArg);
-      const inBody = has(item.toolOutput) || has(item.toolDiff);
+      const inBody = has(item.toolCmd) || has(item.toolOutput) || has(item.toolDiff);
       if (inHead || inBody) return { openBox: inBody };
       return null;
     }
@@ -17087,6 +17209,12 @@ FILE: internal/web/static/app.js
       if (rec.refs.details?.open) {
         rec.refs.body.classList.remove('is-hidden');
         if (!rec.refs.bodyHydrated) hydrateToolBody(rec.item, rec.refs);
+        if (!rec.refs.outputPre && output) {
+          const pre = document.createElement('pre');
+          pre.className = 'box-pre' + (rec.item.isError ? ' err-text' : '');
+          rec.refs.body.appendChild(pre);
+          rec.refs.outputPre = pre;
+        }
         if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);
@@ -17107,6 +17235,12 @@ FILE: internal/web/static/app.js
       if (rec.refs.details?.open) {
         rec.refs.body.classList.remove('is-hidden');
         if (!rec.refs.bodyHydrated) hydrateBashBody(rec.item, rec.refs);
+        if (!rec.refs.outputPre && output) {
+          const pre = document.createElement('pre');
+          pre.className = 'box-pre';
+          rec.refs.body.appendChild(pre);
+          rec.refs.outputPre = pre;
+        }
         if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);
@@ -17754,6 +17888,7 @@ type ViewItem struct {
 	ToolKey      string `json:"toolKey,omitempty"`
 	ToolName     string `json:"toolName,omitempty"`
 	ToolArg      string `json:"toolArg,omitempty"`
+	ToolCmd      string `json:"toolCmd,omitempty"`
 	ToolOutput   string `json:"toolOutput,omitempty"`
 	ToolDiff     string `json:"toolDiff,omitempty"`
 	ToolDone     bool   `json:"toolDone,omitempty"`
@@ -17961,6 +18096,10 @@ func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *
 	if key == "" {
 		key = call.ID
 	}
+	var toolCmd string
+	if rawCmd, ok := call.Args["command"].(string); ok {
+		toolCmd = strings.TrimRight(rawCmd, "\r\n")
+	}
 	idx := len(t.items)
 	item := ViewItem{
 		ID:           t.nextID(),
@@ -17969,6 +18108,7 @@ func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *
 		ToolKey:      key,
 		ToolName:     call.Name,
 		ToolArg:      rt.SummarizeToolCall(call),
+		ToolCmd:      toolCmd,
 		ToolDone:     done,
 		ToolReadOnly: rt.IsReadOnlyTool(call.Name),
 	}
