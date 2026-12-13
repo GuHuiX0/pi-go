@@ -32,6 +32,7 @@ Directory structure:
     │   └── ui/
     │       ├── commands.go
     │       ├── commands_test.go
+    │       ├── complete.go
     │       ├── styles.go
     │       └── tui.go
     ├── .gitignore
@@ -293,27 +294,31 @@ import (
 	"pi-go/internal/tool"
 )
 
-const DefaultMaxTurns = 64
+const (
+	DefaultMaxTurns  = 64
+	maxParallelTools = 8
+)
 
 // EventKind identifies lifecycle and streaming events emitted by Runtime.
 type EventKind string
 
 const (
-	EventTurnStart       EventKind = "turn_start"
-	EventTextDelta       EventKind = "text_delta"
-	EventThoughtDelta    EventKind = "thought_delta"
-	EventToolStart       EventKind = "tool_start"
-	EventToolUpdate      EventKind = "tool_update"
-	EventToolEnd         EventKind = "tool_end"
-	EventUsage           EventKind = "usage"
-	EventAssistantEnd    EventKind = "assistant_end"
-	EventCompactionStart EventKind = "compaction_start"
-	EventCompactionEnd   EventKind = "compaction_end"
-	EventBashStart       EventKind = "bash_start"
-	EventBashUpdate      EventKind = "bash_update"
-	EventBashEnd         EventKind = "bash_end"
-	EventError           EventKind = "error"
-	EventTurnEnd         EventKind = "turn_end"
+	EventTurnStart        EventKind = "turn_start"
+	EventTextDelta        EventKind = "text_delta"
+	EventThoughtDelta     EventKind = "thought_delta"
+	EventToolStart        EventKind = "tool_start"
+	EventToolUpdate       EventKind = "tool_update"
+	EventToolEnd          EventKind = "tool_end"
+	EventUsage            EventKind = "usage"
+	EventAssistantEnd     EventKind = "assistant_end"
+	EventCompactionStart  EventKind = "compaction_start"
+	EventCompactionEnd    EventKind = "compaction_end"
+	EventBashStart        EventKind = "bash_start"
+	EventBashUpdate       EventKind = "bash_update"
+	EventBashEnd          EventKind = "bash_end"
+	EventSteeringInjected EventKind = "steering_injected"
+	EventError            EventKind = "error"
+	EventTurnEnd          EventKind = "turn_end"
 )
 
 // Event carries incremental updates from the agent loop to the UI.
@@ -349,6 +354,7 @@ type Config struct {
 	CWD                string
 	SessionDir         string
 	ShellPath          string
+	ShellEnv           *tool.ShellEnv
 	Model              string
 	ThinkingLevel      llm.ThinkingLevel
 	CustomPrompt       string
@@ -382,6 +388,8 @@ type Runtime struct {
 	cwd                string
 	sessionDir         string
 	shellPath          string
+	shellEnvOnce       sync.Once
+	shellEnv           tool.ShellEnv
 	model              string
 	thinking           llm.ThinkingLevel
 	customPrompt       string
@@ -390,6 +398,9 @@ type Runtime struct {
 	maxTurns           int
 	hooks              Hooks
 	noSession          bool
+
+	steerMu    sync.Mutex
+	steerQueue []*genai.Content
 }
 
 // NewRuntime creates a ready-to-use agent Runtime.
@@ -423,7 +434,7 @@ func NewRuntime(cfg Config) *Runtime {
 		thinking = view.ThinkingLevel
 	}
 
-	return &Runtime{
+	rt := &Runtime{
 		stream:             cfg.Stream,
 		tools:              toolsReg,
 		store:              store,
@@ -439,6 +450,11 @@ func NewRuntime(cfg Config) *Runtime {
 		hooks:              cfg.Hooks,
 		noSession:          cfg.NoSession,
 	}
+	if cfg.ShellEnv != nil {
+		rt.shellEnv = *cfg.ShellEnv
+		rt.shellEnvOnce.Do(func() {})
+	}
+	return rt
 }
 
 func (r *Runtime) Store() *session.Store {
@@ -507,6 +523,7 @@ func (r *Runtime) NewSession() error {
 	r.mu.Lock()
 	r.store = store
 	r.mu.Unlock()
+	r.ClearSteering()
 	return nil
 }
 
@@ -526,7 +543,47 @@ func (r *Runtime) SwitchSession(path string) error {
 		r.thinking = view.ThinkingLevel
 	}
 	r.mu.Unlock()
+	r.ClearSteering()
 	return nil
+}
+
+// ForkSession clones the active session into a new independent session and switches to it.
+func (r *Runtime) ForkSession() (oldID, newID string, err error) {
+	r.mu.RLock()
+	store := r.store
+	sessionDir := r.sessionDir
+	r.mu.RUnlock()
+
+	oldID = store.ID()
+	forked, err := store.Fork(sessionDir)
+	if err != nil {
+		return "", "", err
+	}
+	r.mu.Lock()
+	r.store = forked
+	r.mu.Unlock()
+	r.ClearSteering()
+	return oldID, forked.ID(), nil
+}
+
+// UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
+func (r *Runtime) UndoLastTurn() (int, error) {
+	store := r.Store()
+	removed, err := store.UndoLastTurn()
+	if err != nil {
+		return 0, err
+	}
+	r.ClearSteering()
+	view := store.BuildContext()
+	r.mu.Lock()
+	if view.Model != "" {
+		r.model = view.Model
+	}
+	if view.ThinkingLevel != "" {
+		r.thinking = view.ThinkingLevel
+	}
+	r.mu.Unlock()
+	return removed, nil
 }
 
 // Stats returns live token/session metadata for status indicators.
@@ -553,6 +610,15 @@ func (r *Runtime) Stats() SessionStats {
 	}
 }
 
+func (r *Runtime) resolvedShellEnv() tool.ShellEnv {
+	r.shellEnvOnce.Do(func() {
+		if _, hasBash := r.tools.Get("bash"); hasBash {
+			r.shellEnv = tool.ProbeShellEnv(r.cwd, r.shellPath)
+		}
+	})
+	return r.shellEnv
+}
+
 // SystemPrompt renders the current system prompt.
 func (r *Runtime) SystemPrompt() string {
 	return BuildSystemPrompt(PromptOptions{
@@ -560,22 +626,99 @@ func (r *Runtime) SystemPrompt() string {
 		AppendSystemPrompt: r.appendSystemPrompt,
 		CWD:                r.cwd,
 		Tools:              r.tools.All(),
+		ShellEnv:           r.resolvedShellEnv(),
 	})
 }
 
 func safeEmit(emit func(Event)) func(Event) {
-	if emit != nil {
-		return emit
+	if emit == nil {
+		return func(Event) {}
 	}
-	return func(Event) {}
+	var mu sync.Mutex
+	return func(ev Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		emit(ev)
+	}
+}
+
+// EnqueueSteering queues a user Content turn to be injected before the next Gemini call
+// while Prompt/PromptContent is actively executing.
+func (r *Runtime) EnqueueSteering(content *genai.Content) {
+	if content == nil || len(content.Parts) == 0 {
+		return
+	}
+	cp := llm.CloneContent(content)
+	if cp.Role == "" {
+		cp.Role = genai.RoleUser
+	}
+	r.steerMu.Lock()
+	r.steerQueue = append(r.steerQueue, cp)
+	r.steerMu.Unlock()
+}
+
+// EnqueueSteeringText queues plain text steering guidance for the next model turn.
+func (r *Runtime) EnqueueSteeringText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	r.EnqueueSteering(llm.UserContent(text))
+}
+
+// PendingSteering reports the number of queued steering messages waiting to inject.
+func (r *Runtime) PendingSteering() int {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	return len(r.steerQueue)
+}
+
+// ClearSteering drains and returns any unconsumed steering messages.
+func (r *Runtime) ClearSteering() []*genai.Content {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	if len(r.steerQueue) == 0 {
+		return nil
+	}
+	out := r.steerQueue
+	r.steerQueue = nil
+	return out
+}
+
+func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, error) {
+	queued := r.ClearSteering()
+	if len(queued) == 0 {
+		return false, nil
+	}
+	for _, sc := range queued {
+		if _, perr := store.AppendContent(sc, "", "", nil); perr != nil {
+			perr = fmt.Errorf("persist steering message: %w", perr)
+			send(Event{Kind: EventError, Err: perr})
+			return false, perr
+		}
+		send(Event{Kind: EventSteeringInjected, Content: llm.CloneContent(sc)})
+	}
+	return true, nil
 }
 
 // Prompt appends userText to the session and runs the linear ReAct loop until Gemini finishes
 // or ctx is cancelled.
 func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event)) error {
-	send := safeEmit(emit)
+	return r.PromptContent(ctx, llm.UserContent(userText), emit)
+}
 
-	if _, err := r.Store().AppendContent(llm.UserContent(userText), "", "", nil); err != nil {
+// PromptContent appends a native user *genai.Content (text and/or inline media) and runs
+// the linear ReAct loop until Gemini finishes or ctx is cancelled.
+func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content, emit func(Event)) error {
+	send := safeEmit(emit)
+	if userContent == nil || len(userContent.Parts) == 0 {
+		return errors.New("prompt content cannot be empty")
+	}
+	content := llm.CloneContent(userContent)
+	if content.Role == "" {
+		content.Role = genai.RoleUser
+	}
+
+	if _, err := r.Store().AppendContent(content, "", "", nil); err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
@@ -658,60 +801,22 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
 		if len(calls) == 0 {
+			injected, serr := r.injectSteering(store, send)
+			if serr != nil {
+				return serr
+			}
+			if injected {
+				continue
+			}
 			return nil
 		}
 
-		// Execute requested function calls and always persist a matching FunctionResponse
-		// for every call so mid-turn cancellation never leaves unanswered calls in history.
-		respParts := make([]*genai.Part, 0, len(calls))
-		var cancelErr error
-		for _, call := range calls {
-			if ctx.Err() != nil {
-				cancelErr = ctx.Err()
-				respParts = append(respParts, llm.NewFunctionResponsePart(call, "", errors.New("cancelled")))
-				continue
-			}
-			callSeq++
-			callKey := call.ID
-			if callKey == "" {
-				callKey = fmt.Sprintf("call_%d", callSeq)
-			}
-
-			send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
-
-			var (
-				res     tool.Result
-				toolErr error
-			)
-			if r.hooks.BeforeToolCall != nil {
-				toolErr = r.hooks.BeforeToolCall(ctx, call)
-			}
-			if toolErr == nil {
-				res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
-					send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
-				})
-			}
-			if r.hooks.AfterToolCall != nil {
-				r.hooks.AfterToolCall(ctx, call, &res, toolErr)
-			}
-
-			resCopy := res
-			send(Event{
-				Kind:         EventToolEnd,
-				CallKey:      callKey,
-				FunctionCall: call,
-				ToolResult:   &resCopy,
-				Err:          toolErr,
-			})
-
-			respParts = append(respParts, llm.NewFunctionResponsePart(call, res.Output, toolErr))
-			if ctx.Err() != nil {
-				cancelErr = ctx.Err()
-			}
-		}
+		// Execute requested function calls, running consecutive read-only calls concurrently,
+		// and always persist a matching FunctionResponse for every call in original order.
+		respParts, toolDiffs, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
-		if _, perr := store.AppendContent(toolTurn, "", "", nil); perr != nil {
+		if _, perr := store.AppendContentWithDiffs(toolTurn, "", "", nil, toolDiffs); perr != nil {
 			perr = fmt.Errorf("persist tool responses: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return perr
@@ -719,11 +824,132 @@ func (r *Runtime) Prompt(ctx context.Context, userText string, emit func(Event))
 		if cancelErr != nil {
 			return cancelErr
 		}
+		if _, serr := r.injectSteering(store, send); serr != nil {
+			return serr
+		}
 	}
 
 	err := fmt.Errorf("agent reached max turns (%d)", r.maxTurns)
 	send(Event{Kind: EventError, Err: err})
 	return err
+}
+
+func (r *Runtime) executeToolCalls(
+	ctx context.Context,
+	calls []*genai.FunctionCall,
+	callSeq *int,
+	send func(Event),
+) ([]*genai.Part, map[string]string, error) {
+	respParts := make([]*genai.Part, len(calls))
+	diffs := make([]string, len(calls))
+	var cancelErr error
+
+	for i := 0; i < len(calls); {
+		if ctx.Err() != nil {
+			cancelErr = ctx.Err()
+			for j := i; j < len(calls); j++ {
+				respParts[j] = llm.NewFunctionResponsePart(calls[j], "", errors.New("cancelled"))
+			}
+			break
+		}
+
+		// Group consecutive read-only calls into one concurrent batch.
+		batchEnd := i + 1
+		if r.tools.IsReadOnly(calls[i].Name) {
+			for batchEnd < len(calls) && r.tools.IsReadOnly(calls[batchEnd].Name) {
+				batchEnd++
+			}
+		}
+
+		batchLen := batchEnd - i
+		if batchLen == 1 {
+			key := nextCallKey(calls[i], callSeq)
+			respParts[i], diffs[i] = r.runSingleToolCall(ctx, calls[i], key, send)
+		} else {
+			keys := make([]string, batchLen)
+			for off := 0; off < batchLen; off++ {
+				keys[off] = nextCallKey(calls[i+off], callSeq)
+				send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[i+off]})
+			}
+			sem := make(chan struct{}, min(batchLen, maxParallelTools))
+			var wg sync.WaitGroup
+			for off := 0; off < batchLen; off++ {
+				idx := i + off
+				call := calls[idx]
+				key := keys[off]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					respParts[idx], diffs[idx] = r.runToolCallBody(ctx, call, key, send)
+				}()
+			}
+			wg.Wait()
+		}
+
+		if ctx.Err() != nil {
+			cancelErr = ctx.Err()
+		}
+		i = batchEnd
+	}
+
+	var toolDiffs map[string]string
+	for idx, d := range diffs {
+		if d == "" {
+			continue
+		}
+		if toolDiffs == nil {
+			toolDiffs = make(map[string]string)
+		}
+		key := fmt.Sprintf("#%d", idx)
+		if calls[idx] != nil && calls[idx].ID != "" {
+			key = calls[idx].ID
+		}
+		toolDiffs[key] = d
+	}
+	return respParts, toolDiffs, cancelErr
+}
+
+func nextCallKey(call *genai.FunctionCall, seq *int) string {
+	*seq++
+	if call != nil && call.ID != "" {
+		return call.ID
+	}
+	return fmt.Sprintf("call_%d", *seq)
+}
+
+func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
+	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
+	return r.runToolCallBody(ctx, call, callKey, send)
+}
+
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
+	var (
+		res     tool.Result
+		toolErr error
+	)
+	if r.hooks.BeforeToolCall != nil {
+		toolErr = r.hooks.BeforeToolCall(ctx, call)
+	}
+	if toolErr == nil {
+		res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
+			send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
+		})
+	}
+	if r.hooks.AfterToolCall != nil {
+		r.hooks.AfterToolCall(ctx, call, &res, toolErr)
+	}
+
+	resCopy := res
+	send(Event{
+		Kind:         EventToolEnd,
+		CallKey:      callKey,
+		FunctionCall: call,
+		ToolResult:   &resCopy,
+		Err:          toolErr,
+	})
+	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff
 }
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
@@ -798,6 +1024,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"os"
@@ -805,6 +1032,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -961,7 +1189,7 @@ func TestCancelMidToolLoopPersistsAllResponses(t *testing.T) {
 						Content: &genai.Content{
 							Role: genai.RoleModel,
 							Parts: []*genai.Part{
-								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "a.txt"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "write", Args: map[string]any{"path": "a.txt", "content": "updated A\n"}}},
 								{FunctionCall: &genai.FunctionCall{ID: "tc_2", Name: "read", Args: map[string]any{"path": "b.txt"}}},
 							},
 						},
@@ -1026,7 +1254,7 @@ func TestCancelMidToolLoopPersistsAllResponses(t *testing.T) {
 		t.Fatalf("expected 2 matching FunctionResponses persisted on cancel, got %d", len(resps))
 	}
 	out1, isErr1 := llm.FunctionResponseText(resps[0])
-	if resps[0].ID != "tc_1" || isErr1 || !strings.Contains(out1, "content A") {
+	if resps[0].ID != "tc_1" || isErr1 || !strings.Contains(out1, "a.txt") {
 		t.Fatalf("unexpected tc_1 response: id=%q isErr=%v text=%q", resps[0].ID, isErr1, out1)
 	}
 	out2, isErr2 := llm.FunctionResponseText(resps[1])
@@ -1148,6 +1376,371 @@ func TestPromptPersistenceErrorEmitsEventError(t *testing.T) {
 	}
 }
 
+type barrierReadTool struct {
+	started chan string
+	release chan struct{}
+}
+
+func (b *barrierReadTool) Name() string               { return "ro_barrier" }
+func (b *barrierReadTool) ReadOnly() bool             { return true }
+func (b *barrierReadTool) Description() string        { return "test parallel read-only tool" }
+func (b *barrierReadTool) PromptSnippet() string      { return "" }
+func (b *barrierReadTool) PromptGuidelines() []string { return nil }
+func (b *barrierReadTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (b *barrierReadTool) Execute(ctx context.Context, raw json.RawMessage, _ func(string)) (tool.Result, error) {
+	var args struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &args)
+	b.started <- args.ID
+	select {
+	case <-b.release:
+		return tool.Result{Output: "ok:" + args.ID}, nil
+	case <-ctx.Done():
+		return tool.Result{}, ctx.Err()
+	}
+}
+
+type seqMutateTool struct {
+	mu          sync.Mutex
+	sawReleased bool
+	release     chan struct{}
+}
+
+func (s *seqMutateTool) Name() string               { return "mutate_after" }
+func (s *seqMutateTool) Description() string        { return "test sequential mutating tool" }
+func (s *seqMutateTool) PromptSnippet() string      { return "" }
+func (s *seqMutateTool) PromptGuidelines() []string { return nil }
+func (s *seqMutateTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (s *seqMutateTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) (tool.Result, error) {
+	select {
+	case <-s.release:
+		s.mu.Lock()
+		s.sawReleased = true
+		s.mu.Unlock()
+	default:
+	}
+	return tool.Result{Output: "mutated"}, nil
+}
+
+func TestParallelReadOnlyToolCallsPreserveOrderAndBarrier(t *testing.T) {
+	dir := t.TempDir()
+	barrier := &barrierReadTool{
+		started: make(chan string, 2),
+		release: make(chan struct{}),
+	}
+	mutate := &seqMutateTool{release: barrier.release}
+
+	reg := tool.NewRegistry()
+	reg.Register(barrier)
+	reg.Register(mutate)
+
+	// Release the barrier ONLY once BOTH parallel read-only calls have started concurrently.
+	bothConcurrent := make(chan bool, 1)
+	go func() {
+		seen := 0
+		timeout := time.After(2 * time.Second)
+		for seen < 2 {
+			select {
+			case <-barrier.started:
+				seen++
+			case <-timeout:
+				bothConcurrent <- false
+				close(barrier.release)
+				return
+			}
+		}
+		bothConcurrent <- true
+		close(barrier.release)
+	}()
+
+	var captured [][]*genai.Content
+	callNum := 0
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		callNum++
+		idx := callNum
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx == 1 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{ID: "r1", Name: "ro_barrier", Args: map[string]any{"id": "first"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "r2", Name: "ro_barrier", Args: map[string]any{"id": "second"}}},
+								{FunctionCall: &genai.FunctionCall{ID: "m1", Name: "mutate_after", Args: map[string]any{}}},
+							},
+						},
+					}},
+				}, nil)
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("all done", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	rt := NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     reg,
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	if err := rt.Prompt(context.Background(), "parallel check", nil); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if !<-bothConcurrent {
+		t.Fatalf("read-only tool calls did not execute concurrently")
+	}
+	if !mutate.sawReleased {
+		t.Fatalf("mutating tool ran before parallel read-only batch finished")
+	}
+
+	// Responses must remain in exact original call order: r1, r2, m1.
+	resps := llm.ContentFunctionResponses(captured[1][len(captured[1])-1])
+	if len(resps) != 3 || resps[0].ID != "r1" || resps[1].ID != "r2" || resps[2].ID != "m1" {
+		t.Fatalf("unexpected response order: %+v", resps)
+	}
+	if out, _ := llm.FunctionResponseText(resps[0]); out != "ok:first" {
+		t.Fatalf("r1 output = %q, want ok:first", out)
+	}
+	if out, _ := llm.FunctionResponseText(resps[1]); out != "ok:second" {
+		t.Fatalf("r2 output = %q, want ok:second", out)
+	}
+}
+
+func TestBuildSystemPromptReportsShellToolAvailability(t *testing.T) {
+	// Missing rg, git available -> explicit git grep guidance.
+	pNoRG := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: false, HasGit: true},
+	})
+	if !strings.Contains(pNoRG, "shell_tools: git") ||
+		!strings.Contains(pNoRG, "missing_shell_tools: rg") ||
+		!strings.Contains(pNoRG, "git grep") {
+		t.Fatalf("expected git grep hint when rg is missing, got:\n%s", pNoRG)
+	}
+
+	// Both available -> no missing tools or fallback hint.
+	pBoth := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: true, HasGit: true},
+	})
+	if !strings.Contains(pBoth, "shell_tools: rg, git") || strings.Contains(pBoth, "missing_shell_tools") || strings.Contains(pBoth, "search_hint") {
+		t.Fatalf("unexpected prompt when both rg and git exist:\n%s", pBoth)
+	}
+
+	// Neither available -> grep -rn / find fallback hint.
+	pNeither := BuildSystemPrompt(PromptOptions{
+		CWD:      "/repo",
+		ShellEnv: tool.ShellEnv{Probed: true, HasRG: false, HasGit: false},
+	})
+	if !strings.Contains(pNeither, "missing_shell_tools: rg, git") || !strings.Contains(pNeither, "grep -rn") {
+		t.Fatalf("expected grep/find hint when both missing, got:\n%s", pNeither)
+	}
+}
+
+func TestSteeringInjectedBetweenToolTurnAndNextModelTurn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "info.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		calls    int
+		captured [][]*genai.Content
+		rt       *Runtime
+	)
+
+	mockStream := func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		mu.Lock()
+		calls++
+		idx := calls
+		cp := make([]*genai.Content, len(contents))
+		copy(cp, contents)
+		captured = append(captured, cp)
+		mu.Unlock()
+
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			switch idx {
+			case 1:
+				// Ask to read info.txt; AfterToolCall will enqueue steering before turn 2.
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{ID: "tc_1", Name: "read", Args: map[string]any{"path": "info.txt"}}},
+							},
+						},
+					}},
+				}, nil)
+			case 2:
+				// While generating final text (no tool calls), enqueue a second steering message.
+				rt.EnqueueSteeringText("Also check edge cases")
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("Read info.txt and focused on tests.", genai.RoleModel),
+					}},
+				}, nil)
+			default:
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("Checked edge cases too.", genai.RoleModel),
+					}},
+				}, nil)
+			}
+		}
+	}
+
+	rt = NewRuntime(Config{
+		Stream:    mockStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+		Hooks: Hooks{
+			AfterToolCall: func(_ context.Context, _ *genai.FunctionCall, _ *tool.Result, _ error) {
+				rt.EnqueueSteeringText("Focus on unit tests only")
+			},
+		},
+	})
+
+	var injected []string
+	err := rt.Prompt(context.Background(), "Inspect info.txt", func(ev Event) {
+		if ev.Kind == EventSteeringInjected {
+			injected = append(injected, llm.ContentText(ev.Content))
+		}
+	})
+	if err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 Gemini turns (initial + mid-tool steer + post-text steer), got %d", calls)
+	}
+	if len(injected) != 2 || injected[0] != "Focus on unit tests only" || injected[1] != "Also check edge cases" {
+		t.Fatalf("unexpected injected steering events: %v", injected)
+	}
+
+	// Turn 2's final user turn should contain BOTH the FunctionResponse and the injected steering text.
+	turn2Last := captured[1][len(captured[1])-1]
+	if len(llm.ContentFunctionResponses(turn2Last)) != 1 {
+		t.Fatalf("expected tool response in turn 2 user turn")
+	}
+	if !strings.Contains(llm.ContentText(turn2Last), "Focus on unit tests only") {
+		t.Fatalf("expected mid-tool steering merged into turn 2, got %q", llm.ContentText(turn2Last))
+	}
+
+	// Turn 3's final user turn should contain the post-text follow-up steering.
+	turn3Last := captured[2][len(captured[2])-1]
+	if !strings.Contains(llm.ContentText(turn3Last), "Also check edge cases") {
+		t.Fatalf("expected post-text steering in turn 3, got %q", llm.ContentText(turn3Last))
+	}
+}
+
+func TestEditDiffPersistedInEntryWithoutBloatingFunctionResponse(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	mockStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		calls++
+		idx := calls
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if idx == 1 {
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{{
+								FunctionCall: &genai.FunctionCall{
+									ID:   "edit_1",
+									Name: "edit",
+									Args: map[string]any{
+										"path":  "hello.txt",
+										"edits": []any{map[string]any{"oldText": "beta", "newText": "BETA"}},
+									},
+								},
+							}},
+						},
+					}},
+				}, nil)
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("Updated hello.txt.", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := NewRuntime(Config{
+		Stream:     mockStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	if err := rt.Prompt(context.Background(), "capitalize beta", nil); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	foundDiff := false
+	for _, e := range reopened.Entries() {
+		if diff := e.ToolDiffs["edit_1"]; diff != "" {
+			if !strings.Contains(diff, "-2 beta") || !strings.Contains(diff, "+2 BETA") {
+				t.Fatalf("unexpected persisted diff:\n%s", diff)
+			}
+			// FunctionResponse payload itself should remain concise (without raw diff).
+			resps := llm.ContentFunctionResponses(e.Content)
+			if len(resps) != 1 {
+				t.Fatalf("expected 1 FunctionResponse, got %d", len(resps))
+			}
+			txt, _ := llm.FunctionResponseText(resps[0])
+			if strings.Contains(txt, "-2 beta") {
+				t.Fatalf("diff should not be duplicated into FunctionResponse payload: %q", txt)
+			}
+			foundDiff = true
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("expected persisted ToolDiffs for edit_1 in reopened session")
+	}
+}
+
 ================================================
 FILE: internal/agent/prompt.go
 ================================================
@@ -1169,6 +1762,7 @@ type PromptOptions struct {
 	AppendSystemPrompt string
 	CWD                string
 	Tools              []tool.Tool
+	ShellEnv           tool.ShellEnv
 }
 
 // BuildSystemPrompt constructs a clean, structured system prompt tailored to the registered tools.
@@ -1220,13 +1814,37 @@ func BuildSystemPrompt(opts PromptOptions) string {
 		sections = append(sections, "<addendum>\n"+strings.TrimSpace(opts.AppendSystemPrompt)+"\n</addendum>")
 	}
 
-	envInfo := fmt.Sprintf("<environment>\ncwd: %s\nos: %s/%s\ndate: %s\n</environment>",
-		filepath.ToSlash(opts.CWD),
-		runtime.GOOS,
-		runtime.GOARCH,
-		time.Now().Format("2006-01-02"),
-	)
-	sections = append(sections, envInfo)
+	envLines := []string{
+		fmt.Sprintf("cwd: %s", filepath.ToSlash(opts.CWD)),
+		fmt.Sprintf("os: %s/%s", runtime.GOOS, runtime.GOARCH),
+		fmt.Sprintf("date: %s", time.Now().Format("2006-01-02")),
+	}
+	if opts.ShellEnv.Probed {
+		var avail, missing []string
+		if opts.ShellEnv.HasRG {
+			avail = append(avail, "rg")
+		} else {
+			missing = append(missing, "rg")
+		}
+		if opts.ShellEnv.HasGit {
+			avail = append(avail, "git")
+		} else {
+			missing = append(missing, "git")
+		}
+		if len(avail) > 0 {
+			envLines = append(envLines, "shell_tools: "+strings.Join(avail, ", "))
+		}
+		if len(missing) > 0 {
+			envLines = append(envLines, "missing_shell_tools: "+strings.Join(missing, ", "))
+		}
+		switch {
+		case !opts.ShellEnv.HasRG && opts.ShellEnv.HasGit:
+			envLines = append(envLines, "search_hint: rg is unavailable in this shell; prefer `git grep` (or `grep -rn`) instead of `rg`.")
+		case !opts.ShellEnv.HasRG && !opts.ShellEnv.HasGit:
+			envLines = append(envLines, "search_hint: rg and git are unavailable in this shell; use `grep -rn` and `find`.")
+		}
+	}
+	sections = append(sections, "<environment>\n"+strings.Join(envLines, "\n")+"\n</environment>")
 
 	return strings.Join(sections, "\n\n")
 }
@@ -2311,12 +2929,16 @@ func EstimateContentTokens(c *genai.Content) int {
 		return 0
 	}
 	chars := 0
+	mediaTokens := 0
 	for _, p := range c.Parts {
 		if p == nil {
 			continue
 		}
 		if !p.Thought && p.Text != "" {
 			chars += len(p.Text)
+		}
+		if p.InlineData != nil {
+			mediaTokens += 258
 		}
 		if p.FunctionCall != nil {
 			chars += len(p.FunctionCall.Name)
@@ -2331,10 +2953,11 @@ func EstimateContentTokens(c *genai.Content) int {
 			}
 		}
 	}
-	if chars == 0 {
-		return 0
+	tokens := mediaTokens
+	if chars > 0 {
+		tokens += (chars + 3) / 4
 	}
-	return (chars + 3) / 4
+	return tokens
 }
 
 // entryModelContextTokens returns the reported context token count for a completed model turn,
@@ -2639,6 +3262,11 @@ func serializeEntriesForSummary(entries []Entry) string {
 				}
 				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
 					parts = append(parts, "[User]: "+txt)
+				}
+				for _, p := range e.Content.Parts {
+					if p != nil && p.InlineData != nil {
+						parts = append(parts, fmt.Sprintf("[User attached %s]", p.InlineData.MIMEType))
+					}
 				}
 			case genai.RoleModel:
 				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
@@ -3084,6 +3712,93 @@ func TestEncodeCWDCollisionFreeBoundedAndPermissions(t *testing.T) {
 	}
 }
 
+func TestEstimateContentTokensIncludesInlineMedia(t *testing.T) {
+	c := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			genai.NewPartFromText("describe this"),
+			genai.NewPartFromBytes([]byte{1, 2, 3, 4}, "image/png"),
+		},
+	}
+	if got := EstimateContentTokens(c); got < 258 {
+		t.Fatalf("expected InlineData part to contribute at least 258 tokens, got %d", got)
+	}
+}
+
+func TestStoreToolDiffsForkAndUndo(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/proj", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = store.AppendContent(llm.UserContent("turn 1"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "e1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 50, OutputTokens: 20, TotalTokens: 70})
+	_, _ = store.AppendContentWithDiffs(
+		genai.NewContentFromParts([]*genai.Part{
+			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "e1", Name: "edit"}, "Successfully edited a.go", nil),
+		}, genai.RoleUser),
+		"", "", nil,
+		map[string]string{"e1": "-1 old\n+1 new"},
+	)
+	_, _ = store.AppendContent(llm.UserContent("turn 2"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("answer 2", genai.RoleModel), "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 90, OutputTokens: 15, TotalTokens: 105})
+
+	// 1. Reopen from disk preserves ToolDiffs.
+	reopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	entries := reopened.Entries()
+	if entries[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
+		t.Fatalf("expected ToolDiffs preserved on disk, got %+v", entries[2].ToolDiffs)
+	}
+
+	// 2. Fork clones into an independent session file with a new ID.
+	forked, err := store.Fork(dir)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if forked.ID() == store.ID() || forked.FilePath() == store.FilePath() {
+		t.Fatalf("fork must have new ID and file path: orig=%s forked=%s", store.ID(), forked.ID())
+	}
+	if len(forked.Entries()) != len(store.Entries()) {
+		t.Fatalf("fork entry count %d != orig %d", len(forked.Entries()), len(store.Entries()))
+	}
+
+	// 3. UndoLastTurn on forked removes turn 2 (user + model = 2 entries) without modifying original.
+	removed, err := forked.UndoLastTurn()
+	if err != nil {
+		t.Fatalf("UndoLastTurn: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("expected 2 entries removed, got %d", removed)
+	}
+	if len(store.Entries()) != 5 {
+		t.Fatalf("original session should remain untouched (5 entries), got %d", len(store.Entries()))
+	}
+	if len(forked.Entries()) != 3 {
+		t.Fatalf("forked session should have 3 entries after undo, got %d", len(forked.Entries()))
+	}
+	if forked.Stats().TotalUsage.TotalTokens != 70 {
+		t.Fatalf("expected stats recomputed to 70 tokens after undo, got %d", forked.Stats().TotalUsage.TotalTokens)
+	}
+
+	// Verify undo persisted cleanly to disk.
+	reopenedFork, err := Open(forked.FilePath())
+	if err != nil {
+		t.Fatalf("reopen forked: %v", err)
+	}
+	if len(reopenedFork.Entries()) != 3 || reopenedFork.Entries()[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
+		t.Fatalf("unexpected reopened forked entries after undo: %d", len(reopenedFork.Entries()))
+	}
+}
+
 ================================================
 FILE: internal/session/store.go
 ================================================
@@ -3187,6 +3902,7 @@ type Entry struct {
 	Model      string            `json:"model,omitempty"`
 	StopReason string            `json:"stop_reason,omitempty"`
 	Usage      *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs  map[string]string `json:"tool_diffs,omitempty"`
 	Bash       *BashRecord       `json:"bash,omitempty"`
 	Compaction *CompactionRecord `json:"compaction,omitempty"`
 	Config     *ConfigRecord     `json:"config,omitempty"`
@@ -3628,6 +4344,13 @@ func cloneEntry(e Entry) Entry {
 		u := *e.Usage
 		cp.Usage = &u
 	}
+	if len(e.ToolDiffs) > 0 {
+		diffs := make(map[string]string, len(e.ToolDiffs))
+		for k, v := range e.ToolDiffs {
+			diffs[k] = v
+		}
+		cp.ToolDiffs = diffs
+	}
 	if e.Bash != nil {
 		b := *e.Bash
 		cp.Bash = &b
@@ -3651,10 +4374,28 @@ func cloneEntry(e Entry) Entry {
 
 // AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata.
 func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (Entry, error) {
+	return s.AppendContentWithDiffs(content, model, stopReason, usage, nil)
+}
+
+// AppendContentWithDiffs persists a native Gemini *genai.Content turn plus optional UI tool diffs
+// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens).
+func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (Entry, error) {
 	var uCopy *llm.Usage
 	if usage != nil {
 		u := *usage
 		uCopy = &u
+	}
+	var diffsCopy map[string]string
+	if len(toolDiffs) > 0 {
+		diffsCopy = make(map[string]string, len(toolDiffs))
+		for k, v := range toolDiffs {
+			if v != "" {
+				diffsCopy[k] = v
+			}
+		}
+		if len(diffsCopy) == 0 {
+			diffsCopy = nil
+		}
 	}
 	return s.appendEntry(Entry{
 		Type:       EntryContent,
@@ -3664,7 +4405,165 @@ func (s *Store) AppendContent(content *genai.Content, model, stopReason string, 
 		Model:      model,
 		StopReason: stopReason,
 		Usage:      uCopy,
+		ToolDiffs:  diffsCopy,
 	})
+}
+
+// Fork clones the current session's history into a brand-new independent session (leaving the original untouched).
+func (s *Store) Fork(sessionDir string) (*Store, error) {
+	s.mu.RLock()
+	cwd := s.cwd
+	persistent := s.filePath != ""
+	origDir := filepath.Dir(s.filePath)
+	cloned := make([]Entry, len(s.entries))
+	for i, e := range s.entries {
+		cloned[i] = cloneEntry(e)
+	}
+	s.mu.RUnlock()
+
+	id := newID()
+	now := time.Now().UTC()
+	forked := &Store{
+		id:        id,
+		cwd:       cwd,
+		createdAt: now,
+		entries:   cloned,
+	}
+	forked.recomputeStatsLocked()
+
+	if !persistent {
+		return forked, nil
+	}
+
+	dir := origDir
+	if strings.TrimSpace(sessionDir) != "" {
+		resolved, err := ResolveSessionDir(cwd, sessionDir)
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	} else if dir == "" || dir == "." {
+		resolved, err := ResolveSessionDir(cwd, "")
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	}
+
+	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
+	forked.filePath = filepath.Join(dir, filename)
+	hdr := Entry{
+		Type:      EntryHeader,
+		Version:   SessionVersion,
+		ID:        forked.id,
+		CWD:       forked.cwd,
+		Timestamp: forked.createdAt,
+	}
+	if err := writeSessionFile(forked.filePath, hdr, forked.entries); err != nil {
+		return nil, err
+	}
+	forked.headerSaved = true
+	return forked, nil
+}
+
+// UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
+// model/tool entries from the session, atomically rewriting the JSONL file if persisted.
+func (s *Store) UndoLastTurn() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutIdx := -1
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		switch e.Type {
+		case EntryCompaction, EntryBash:
+			cutIdx = i
+		case EntryContent:
+			if e.Content != nil && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
+				cutIdx = i
+			}
+		}
+		if cutIdx >= 0 {
+			break
+		}
+	}
+	if cutIdx < 0 {
+		return 0, errors.New("nothing to undo")
+	}
+
+	removed := len(s.entries) - cutIdx
+	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
+
+	if s.filePath != "" && s.headerSaved {
+		hdr := Entry{
+			Type:      EntryHeader,
+			Version:   SessionVersion,
+			ID:        s.id,
+			CWD:       s.cwd,
+			Timestamp: s.createdAt,
+		}
+		if err := writeSessionFile(s.filePath, hdr, remaining); err != nil {
+			return 0, err
+		}
+	}
+
+	s.entries = remaining
+	s.recomputeStatsLocked()
+	return removed, nil
+}
+
+func writeSessionFile(path string, hdr Entry, entries []Entry) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pi-session-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	writeLine := func(e Entry) error {
+		b, merr := json.Marshal(e)
+		if merr != nil {
+			return merr
+		}
+		_, werr := tmp.Write(append(b, '\n'))
+		return werr
+	}
+
+	if err := writeLine(hdr); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	for _, e := range entries {
+		if err := writeLine(e); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
@@ -3917,6 +4816,43 @@ type BashOutput struct {
 	Truncated      bool
 	FullOutputPath string
 	Duration       time.Duration
+}
+
+// ShellEnv reports CLI tool availability probed once in the resolved bash shell.
+type ShellEnv struct {
+	ShellPath string
+	HasRG     bool
+	HasGit    bool
+	Probed    bool
+}
+
+var shellEnvCache sync.Map // resolved shell path -> ShellEnv
+
+// ProbeShellEnv checks once per resolved shell path whether rg and git are available.
+func ProbeShellEnv(cwd, customShell string) ShellEnv {
+	shell, _, _, err := resolveBashShell(customShell)
+	if err != nil {
+		return ShellEnv{}
+	}
+	if cached, ok := shellEnvCache.Load(shell); ok {
+		return cached.(ShellEnv)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	out, err := RunBash(ctx, cwd, shell, `command -v rg >/dev/null 2>&1 && echo RG=1; command -v git >/dev/null 2>&1 && echo GIT=1; true`, 0, nil)
+	if err != nil || out.TimedOut || out.Cancelled {
+		return ShellEnv{ShellPath: shell}
+	}
+	env := ShellEnv{
+		ShellPath: shell,
+		HasRG:     strings.Contains(out.Output, "RG=1"),
+		HasGit:    strings.Contains(out.Output, "GIT=1"),
+		Probed:    true,
+	}
+	shellEnvCache.Store(shell, env)
+	return env
 }
 
 // BashTool executes shell commands via bash.
@@ -5042,6 +5978,7 @@ func NewReadTool(cwd string) *ReadTool {
 }
 
 func (t *ReadTool) Name() string          { return "read" }
+func (t *ReadTool) ReadOnly() bool        { return true }
 func (t *ReadTool) PromptSnippet() string { return "Read file contents" }
 func (t *ReadTool) PromptGuidelines() []string {
 	return []string{"Use read to examine files instead of cat or sed."}
@@ -5541,6 +6478,12 @@ type Tool interface {
 	Execute(ctx context.Context, args json.RawMessage, onUpdate func(string)) (Result, error)
 }
 
+// ReadOnlyTool may be implemented by side-effect-free tools that can safely execute
+// concurrently with other read-only tools in the same model turn.
+type ReadOnlyTool interface {
+	ReadOnly() bool
+}
+
 // Registry stores tools in deterministic registration order.
 type Registry struct {
 	order []string
@@ -5576,6 +6519,16 @@ func (r *Registry) Register(t Tool) {
 func (r *Registry) Get(name string) (Tool, bool) {
 	t, ok := r.tools[name]
 	return t, ok
+}
+
+// IsReadOnly reports whether name refers to a registered tool opting into parallel read-only execution.
+func (r *Registry) IsReadOnly(name string) bool {
+	t, ok := r.tools[name]
+	if !ok {
+		return false
+	}
+	ro, ok := t.(ReadOnlyTool)
+	return ok && ro.ReadOnly()
 }
 
 // All returns all registered tools in registration order.
@@ -6153,6 +7106,22 @@ func TestReadToolOffsetValidationAndLargeFileEarlyStop(t *testing.T) {
 	}
 }
 
+func TestProbeShellEnvCachesResult(t *testing.T) {
+	dir := t.TempDir()
+	env1 := ProbeShellEnv(dir, "")
+	if !env1.Probed || env1.ShellPath == "" {
+		t.Fatalf("expected ProbeShellEnv to probe shell, got %+v", env1)
+	}
+	start := time.Now()
+	env2 := ProbeShellEnv(dir, "")
+	if env1 != env2 {
+		t.Fatalf("cached ShellEnv mismatch: %+v vs %+v", env1, env2)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected cached ProbeShellEnv to return immediately, took %s", elapsed)
+	}
+}
+
 ================================================
 FILE: internal/tool/truncate.go
 ================================================
@@ -6465,6 +7434,8 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model"},
 	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort"},
 	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context"},
+	{Name: "fork", Usage: "/fork", Description: "Clone this session into a new branch"},
+	{Name: "undo", Usage: "/undo", Description: "Remove the last turn from conversation history"},
 	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
@@ -6549,6 +7520,26 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 		return CommandOutcome{
 			Action:  ActionCompact,
 			ArgText: args,
+		}
+
+	case "fork":
+		oldID, newID, err := rt.ForkSession()
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Forked session %s -> %s.", oldID, newID),
+		}
+
+	case "undo":
+		removed, err := rt.UndoLastTurn()
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		return CommandOutcome{
+			Action: ActionReloadHistory,
+			Notice: fmt.Sprintf("Undid last turn (%d entries removed; file edits on disk are not reverted).", removed),
 		}
 
 	case "sessions":
@@ -6640,8 +7631,10 @@ func formatHelpText() string {
 	sb.WriteString("  !<command>                             Run bash command and include output in LLM context\n")
 	sb.WriteString("  !!<command>                            Run bash command locally (excluded from LLM context)\n")
 	sb.WriteString("\nKeybindings:\n")
-	sb.WriteString("  Enter                                  Send message\n")
+	sb.WriteString("  Enter                                  Send message (or queue steering while running)\n")
 	sb.WriteString("  Shift+Enter / Alt+Enter / Ctrl+J       Insert newline\n")
+	sb.WriteString("  Tab / Shift+Tab                        Autocomplete /commands and @file paths\n")
+	sb.WriteString("  @image.png                             Attach local images (png/jpg/webp/gif) to prompt\n")
 	sb.WriteString("  Ctrl+V / Right-Click (or Alt+V)        Paste (long pastes auto-collapse to [Pasted #N])\n")
 	sb.WriteString("  Up / Down (on empty input)             Browse prompt history\n")
 	sb.WriteString("  PgUp / PgDn / Mouse Wheel              Scroll transcript\n")
@@ -6720,9 +7713,12 @@ FILE: internal/ui/commands_test.go
 package ui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"iter"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -7141,7 +8137,7 @@ func TestTUIStopActiveRunUnblocksFullStreamChannel(t *testing.T) {
 
 	m := newTUIModel(rt, "")
 	cancelled := make(chan struct{})
-	m.startAsyncRun("Busy...", func(ctx context.Context, emit func(agent.Event)) error {
+	m.startAsyncRun("Busy...", true, func(ctx context.Context, emit func(agent.Event)) error {
 		// Overflow the 128-item channel with nobody reading; stopActiveRun must unblock and cancel cleanly.
 		for i := 0; i < 300; i++ {
 			emit(agent.Event{Kind: agent.EventTextDelta, Delta: "x"})
@@ -7189,6 +8185,738 @@ func TestWrapLineUsesCellWidthAndWrapsTabs(t *testing.T) {
 	cjk := "中文测试文本一共十二个字" // 12 runes, 36 bytes, 24 display cells
 	if got := wrapLine(cjk, 30); got != cjk {
 		t.Fatalf("expected CJK line within cell width 30 to stay unwrapped, got %q", got)
+	}
+}
+
+func TestTUISteeringQueueWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.runningPrompt = true
+
+	// User types and submits follow-up steering while a prompt run is active.
+	m.composer.SetValue("skip slow benchmarks")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.composer.Value() != "" {
+		t.Fatalf("expected composer cleared after queueing steering, got %q", m.composer.Value())
+	}
+	if rt.PendingSteering() != 1 || len(m.queuedSteering) != 1 {
+		t.Fatalf("expected 1 queued steering message, got rt=%d ui=%d", rt.PendingSteering(), len(m.queuedSteering))
+	}
+	if !strings.Contains(m.View().Content, "queued(1)") {
+		t.Fatalf("expected queued badge in status line:\n%s", m.View().Content)
+	}
+
+	// EventSteeringInjected moves the queued item into the transcript.
+	m.Update(agentEventMsg{ev: agent.Event{
+		Kind:    agent.EventSteeringInjected,
+		Content: llm.UserContent("skip slow benchmarks"),
+	}})
+	if len(m.queuedSteering) != 0 {
+		t.Fatalf("expected queuedSteering drained after injection, got %d", len(m.queuedSteering))
+	}
+	if !strings.Contains(m.viewport.View(), "skip slow benchmarks") {
+		t.Fatalf("expected injected steering shown in transcript:\n%s", m.viewport.View())
+	}
+
+	// Cancelling while another steering message is queued restores it to the composer.
+	m.composer.SetValue("try another approach")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.Update(runFinishedMsg{err: context.Canceled})
+	if m.composer.Value() != "try another approach" {
+		t.Fatalf("expected unsent steering restored to composer on cancel, got %q", m.composer.Value())
+	}
+	if rt.PendingSteering() != 0 {
+		t.Fatalf("expected runtime steering queue cleared on cancel")
+	}
+}
+
+func TestTUITabAutocompleteSlashAndAtFiles(t *testing.T) {
+	dir := t.TempDir()
+	// Create workspace files + ignored .git directory.
+	for _, rel := range []string{
+		"main.go",
+		"internal/ui/tui.go",
+		"internal/ui/styles.go",
+		"docs/shot 1.png",
+		".git/config",
+	} {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// 1. Unambiguous slash command completion appends trailing space for arg-taking commands.
+	m.composer.SetValue("/mo")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/model " {
+		t.Fatalf("expected '/model ', got %q", m.composer.Value())
+	}
+
+	// 2. Slash argument completion for /thinking.
+	m.composer.SetValue("/thinking hi")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/thinking high" {
+		t.Fatalf("expected '/thinking high', got %q", m.composer.Value())
+	}
+
+	// 3. Ambiguous slash completion (/s -> /sessions, /stats) cycles forward and backward.
+	m.composer.SetValue("/s")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	first := m.composer.Value()
+	if first != "/sessions" {
+		t.Fatalf("expected first /s match '/sessions', got %q", first)
+	}
+	if !m.comp.active || !strings.Contains(m.View().Content, "Tab (1/2)") {
+		t.Fatalf("expected completion hint bar in View")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/stats" {
+		t.Fatalf("expected second /s match '/stats', got %q", m.composer.Value())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.composer.Value() != "/sessions" {
+		t.Fatalf("expected Shift+Tab to cycle back to '/sessions', got %q", m.composer.Value())
+	}
+
+	// 4. @file completion matches workspace files, skips .git, and quotes paths with spaces.
+	m.composer.SetValue("inspect @internal/ui/")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "inspect @internal/ui/styles.go" && m.composer.Value() != "inspect @internal/ui/tui.go" {
+		t.Fatalf("unexpected @file completion: %q", m.composer.Value())
+	}
+	firstFile := m.composer.Value()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() == firstFile {
+		t.Fatalf("expected second Tab to cycle to other internal/ui file, stayed %q", firstFile)
+	}
+
+	m.composer.SetValue("look at @shot")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != `look at @"docs/shot 1.png" ` {
+		t.Fatalf("expected quoted spaced path completion, got %q", m.composer.Value())
+	}
+
+	// .git files must not be suggested.
+	m.composer.SetValue("@.git")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "@.git" {
+		t.Fatalf("expected ignored .git path not to complete, got %q", m.composer.Value())
+	}
+}
+
+func TestBuildUserContentWithImagesInlineData(t *testing.T) {
+	dir := t.TempDir()
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x01, 0x02}
+	if err := os.WriteFile(filepath.Join(dir, "ui.png"), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "my diagram.webp"), []byte("RIFFWEBP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prompt := `Compare @ui.png, @ui.png and @"my diagram.webp" with @main.go (contact dev@ui.png)`
+	content, labels, warnings := buildUserContentWithImages(dir, prompt)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if content.Role != genai.RoleUser {
+		t.Fatalf("expected RoleUser, got %q", content.Role)
+	}
+	// Should have 1 text part + 2 deduplicated image InlineData parts (not main.go, not email).
+	if len(content.Parts) != 3 {
+		t.Fatalf("expected 3 parts (text + 2 images), got %d", len(content.Parts))
+	}
+	if content.Parts[0].Text != prompt {
+		t.Fatalf("text part mismatch: %q", content.Parts[0].Text)
+	}
+	if content.Parts[1].InlineData == nil || content.Parts[1].InlineData.MIMEType != "image/png" || !bytes.Equal(content.Parts[1].InlineData.Data, pngBytes) {
+		t.Fatalf("unexpected png InlineData part: %+v", content.Parts[1].InlineData)
+	}
+	if content.Parts[2].InlineData == nil || content.Parts[2].InlineData.MIMEType != "image/webp" {
+		t.Fatalf("unexpected webp InlineData part: %+v", content.Parts[2].InlineData)
+	}
+	if len(labels) != 2 || !strings.Contains(labels[0], "ui.png") || !strings.Contains(labels[1], "my diagram.webp") {
+		t.Fatalf("unexpected image labels: %v", labels)
+	}
+
+	// Verify TUI renders attached image badge both live and after loading from Store.
+	store := session.NewMemory(dir)
+	if _, err := store.AppendContent(content, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if !strings.Contains(m.viewport.View(), "attached:") || !strings.Contains(m.viewport.View(), "image/png") {
+		t.Fatalf("expected attached image badge in reloaded transcript:\n%s", m.viewport.View())
+	}
+}
+
+func TestResumeRestoresEditDiffAndForkUndoCommands(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = store.AppendContent(llm.UserContent("edit foo.go"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "ed1", Name: "edit", Args: map[string]any{"path": "foo.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContentWithDiffs(
+		genai.NewContentFromParts([]*genai.Part{
+			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "ed1", Name: "edit"}, "Successfully edited foo.go", nil),
+		}, genai.RoleUser),
+		"", "", nil,
+		map[string]string{"ed1": "-1 oldLine\n+1 newLine"},
+	)
+	_, _ = store.AppendContent(llm.UserContent("second prompt"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("second reply", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     noopStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      reopened,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	// Resumed TUI must render persisted edit diff directly in the transcript.
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	vp := m.viewport.View()
+	if !strings.Contains(vp, "-1 oldLine") || !strings.Contains(vp, "+1 newLine") {
+		t.Fatalf("expected resumed transcript to display persisted diff:\n%s", vp)
+	}
+
+	// /fork switches to a new session ID preserving all entries.
+	origID := rt.Store().ID()
+	out := HandleSlashCommand(rt, "fork", "")
+	if out.Err != nil || out.Action != ActionReloadHistory || rt.Store().ID() == origID {
+		t.Fatalf("unexpected /fork outcome: %+v (id=%s)", out, rt.Store().ID())
+	}
+
+	// /undo removes the last turn ("second prompt" + "second reply").
+	out = HandleSlashCommand(rt, "undo", "")
+	if out.Err != nil || out.Action != ActionReloadHistory {
+		t.Fatalf("unexpected /undo outcome: %+v", out)
+	}
+	m.loadItemsFromStore()
+	m.refreshViewport()
+	afterUndo := m.viewport.View()
+	if strings.Contains(afterUndo, "second prompt") || !strings.Contains(afterUndo, "+1 newLine") {
+		t.Fatalf("expected /undo to remove only the second turn while keeping first diff:\n%s", afterUndo)
+	}
+}
+
+================================================
+FILE: internal/ui/complete.go
+================================================
+package ui
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/llm"
+)
+
+const (
+	maxAutocompleteFiles = 3000
+	maxAutocompleteDepth = 8
+	fileIndexCacheTTL    = 3 * time.Second
+	maxInlineImageBytes  = 15 * 1024 * 1024 // safely below 32MB JSONL line cap after base64
+)
+
+var ignoredCompleteDirs = map[string]struct{}{
+	".git":         {},
+	".hg":          {},
+	".svn":         {},
+	"node_modules": {},
+	"vendor":       {},
+	"dist":         {},
+	"build":        {},
+	"target":       {},
+	".next":        {},
+	".cache":       {},
+	"__pycache__":  {},
+	".venv":        {},
+}
+
+var supportedImageMIME = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif":  "image/gif",
+}
+
+// slashCommandsWithArgs lists slash commands that expect an argument after a space.
+var slashCommandsWithArgs = map[string]bool{
+	"model":    true,
+	"thinking": true,
+	"compact":  true,
+	"resume":   true,
+}
+
+type fileIndexCache struct {
+	cwd       string
+	files     []string
+	refreshed time.Time
+}
+
+func (c *fileIndexCache) List(cwd string) []string {
+	if c.cwd == cwd && len(c.files) > 0 && time.Since(c.refreshed) < fileIndexCacheTTL {
+		return c.files
+	}
+	c.cwd = cwd
+	c.files = listWorkspaceFiles(cwd, maxAutocompleteFiles, maxAutocompleteDepth)
+	c.refreshed = time.Now()
+	return c.files
+}
+
+func listWorkspaceFiles(cwd string, maxFiles, maxDepth int) []string {
+	if strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	root := filepath.Clean(cwd)
+	var files []string
+
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path == root {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if _, skip := ignoredCompleteDirs[name]; skip {
+				return filepath.SkipDir
+			}
+			rel, rerr := filepath.Rel(root, path)
+			if rerr == nil && strings.Count(filepath.ToSlash(rel), "/")+1 > maxDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return nil
+		}
+		files = append(files, filepath.ToSlash(rel))
+		if len(files) >= maxFiles {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
+type completionSession struct {
+	active     bool
+	row        int
+	startByte  int // byte offset within logical line `row`
+	endByte    int // byte offset within logical line `row` (updated after each replacement)
+	lastValue  string
+	candidates []string
+	labels     []string // concise display labels for status hint bar
+	index      int      // -1 when only LCP was inserted
+}
+
+func (cs *completionSession) reset() {
+	*cs = completionSession{}
+}
+
+// computeCompletions inspects the text before the cursor on `row` and returns the
+// replaceable byte span [startByte, endByte) on that line along with replacement candidates.
+func computeCompletions(row int, lineBeforeCursor string, files []string) (startByte int, candidates []string, labels []string, addSpaceOnSingle bool) {
+	// 1. Slash command or slash command argument on line 0.
+	if row == 0 && strings.HasPrefix(lineBeforeCursor, "/") {
+		spaceIdx := strings.IndexByte(lineBeforeCursor, ' ')
+		if spaceIdx == -1 {
+			prefix := strings.ToLower(strings.TrimPrefix(lineBeforeCursor, "/"))
+			for _, cmd := range BuiltinCommands {
+				if prefix == "" || strings.HasPrefix(cmd.Name, prefix) {
+					tok := "/" + cmd.Name
+					candidates = append(candidates, tok)
+					labels = append(labels, tok)
+				}
+			}
+			if len(candidates) == 1 {
+				name := strings.TrimPrefix(candidates[0], "/")
+				addSpaceOnSingle = slashCommandsWithArgs[name]
+			}
+			return 0, candidates, labels, addSpaceOnSingle
+		}
+
+		cmdName := strings.ToLower(strings.TrimPrefix(lineBeforeCursor[:spaceIdx], "/"))
+		argStart := spaceIdx + 1
+		for argStart < len(lineBeforeCursor) && lineBeforeCursor[argStart] == ' ' {
+			argStart++
+		}
+		argPrefix := lineBeforeCursor[argStart:]
+		if strings.ContainsRune(argPrefix, ' ') {
+			// Fall through to @file completion for later arguments.
+		} else {
+			lowerPrefix := strings.ToLower(argPrefix)
+			switch cmdName {
+			case "model":
+				for _, m := range llm.DefaultGeminiModels {
+					if lowerPrefix == "" || strings.HasPrefix(strings.ToLower(m.ID), lowerPrefix) {
+						candidates = append(candidates, m.ID)
+						labels = append(labels, m.ID)
+					}
+				}
+				return argStart, candidates, labels, false
+			case "thinking":
+				for _, lvl := range llm.ValidThinkingLevels {
+					s := string(lvl)
+					if lowerPrefix == "" || strings.HasPrefix(s, lowerPrefix) {
+						candidates = append(candidates, s)
+						labels = append(labels, s)
+					}
+				}
+				return argStart, candidates, labels, false
+			}
+		}
+	}
+
+	// 2. @file path completion anywhere in the line.
+	tokStart := len(lineBeforeCursor)
+	for tokStart > 0 {
+		r, size := utf8.DecodeLastRuneInString(lineBeforeCursor[:tokStart])
+		if unicode.IsSpace(r) {
+			break
+		}
+		tokStart -= size
+	}
+	token := lineBeforeCursor[tokStart:]
+	if !strings.HasPrefix(token, "@") {
+		return 0, nil, nil, false
+	}
+
+	query := strings.TrimPrefix(token, "@")
+	query = strings.TrimPrefix(query, `"`)
+	query = strings.ReplaceAll(query, "\\", "/")
+	matched := matchFilePaths(files, query, 24)
+	for _, p := range matched {
+		if strings.ContainsRune(p, ' ') {
+			candidates = append(candidates, `@"`+p+`"`)
+		} else {
+			candidates = append(candidates, "@"+p)
+		}
+		labels = append(labels, p)
+	}
+	return tokStart, candidates, labels, true
+}
+
+func matchFilePaths(files []string, query string, limit int) []string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	type scored struct {
+		path string
+		rank int
+	}
+	var hits []scored
+	for _, p := range files {
+		lp := strings.ToLower(p)
+		base := lp
+		if idx := strings.LastIndexByte(lp, '/'); idx >= 0 {
+			base = lp[idx+1:]
+		}
+		switch {
+		case q == "":
+			hits = append(hits, scored{path: p, rank: 0})
+		case strings.HasPrefix(lp, q):
+			hits = append(hits, scored{path: p, rank: 0})
+		case strings.HasPrefix(base, q):
+			hits = append(hits, scored{path: p, rank: 1})
+		case strings.Contains(lp, q):
+			hits = append(hits, scored{path: p, rank: 2})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].rank != hits[j].rank {
+			return hits[i].rank < hits[j].rank
+		}
+		if len(hits[i].path) != len(hits[j].path) {
+			return len(hits[i].path) < len(hits[j].path)
+		}
+		return hits[i].path < hits[j].path
+	})
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	out := make([]string, len(hits))
+	for i, h := range hits {
+		out[i] = h.path
+	}
+	return out
+}
+
+func longestCommonPrefix(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	prefix := []rune(items[0])
+	for _, s := range items[1:] {
+		rs := []rune(s)
+		n := min(len(prefix), len(rs))
+		i := 0
+		for i < n && prefix[i] == rs[i] {
+			i++
+		}
+		prefix = prefix[:i]
+		if len(prefix) == 0 {
+			return ""
+		}
+	}
+	return string(prefix)
+}
+
+func formatCompletionHints(cs completionSession, maxWidth int) string {
+	if !cs.active || len(cs.labels) == 0 {
+		return ""
+	}
+	header := fmt.Sprintf("Tab (%d/%d): ", max(1, cs.index+1), len(cs.labels))
+	if cs.index < 0 {
+		header = fmt.Sprintf("Tab (%d matches): ", len(cs.labels))
+	}
+	var parts []string
+	start := 0
+	if cs.index >= 4 {
+		start = cs.index - 2
+	}
+	used := len(header)
+	for i := start; i < len(cs.labels); i++ {
+		lbl := cs.labels[i]
+		if i == cs.index {
+			lbl = "[" + lbl + "]"
+		}
+		need := len(lbl)
+		if len(parts) > 0 {
+			need += 2
+		}
+		if maxWidth > 20 && used+need > maxWidth-4 && len(parts) > 0 {
+			parts = append(parts, "...")
+			break
+		}
+		parts = append(parts, lbl)
+		used += need
+	}
+	return header + strings.Join(parts, "  ")
+}
+
+// --- @image.png inline media attachment resolution ---
+
+// buildUserContentWithImages inspects userText for @path references to local image files
+// (.png, .jpg, .jpeg, .webp, .gif) and attaches them as genai.Part.InlineData alongside the text.
+func buildUserContentWithImages(cwd, userText string) (content *genai.Content, labels []string, warnings []string) {
+	parts := []*genai.Part{genai.NewPartFromText(userText)}
+	seen := make(map[string]struct{})
+
+	for _, rawRef := range extractAtFileRefs(userText) {
+		absPath, ok := resolveExistingImagePath(cwd, rawRef)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[absPath]; dup {
+			continue
+		}
+		seen[absPath] = struct{}{}
+
+		ext := strings.ToLower(filepath.Ext(absPath))
+		mimeType, ok := supportedImageMIME[ext]
+		if !ok {
+			continue
+		}
+		info, err := os.Stat(absPath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Size() == 0 {
+			warnings = append(warnings, fmt.Sprintf("Skipped empty image %s", rawRef))
+			continue
+		}
+		if info.Size() > maxInlineImageBytes {
+			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, formatBytesCompact(info.Size())))
+			continue
+		}
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("Failed to read image %s: %v", rawRef, err))
+			continue
+		}
+		parts = append(parts, genai.NewPartFromBytes(data, mimeType))
+		labels = append(labels, fmt.Sprintf("%s (%s, %s)", filepath.Base(absPath), mimeType, formatBytesCompact(int64(len(data)))))
+	}
+
+	return &genai.Content{Role: genai.RoleUser, Parts: parts}, labels, warnings
+}
+
+// extractAtFileRefs finds @path and @"path with spaces" references without matching email addresses.
+func extractAtFileRefs(text string) []string {
+	var refs []string
+	for i := 0; i < len(text); i++ {
+		if text[i] != '@' {
+			continue
+		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:i])
+			if !unicode.IsSpace(prev) && prev != '(' && prev != '[' && prev != '{' && prev != '"' && prev != '\'' {
+				continue
+			}
+		}
+		j := i + 1
+		if j >= len(text) {
+			break
+		}
+		if text[j] == '"' {
+			j++
+			end := strings.IndexByte(text[j:], '"')
+			if end > 0 {
+				refs = append(refs, text[j:j+end])
+				i = j + end
+			}
+			continue
+		}
+		end := j
+		for end < len(text) {
+			r, size := utf8.DecodeRuneInString(text[end:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			end += size
+		}
+		if end > j {
+			refs = append(refs, text[j:end])
+			i = end - 1
+		}
+	}
+	return refs
+}
+
+func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
+	candidates := []string{rawRef}
+	if trimmed := strings.TrimRight(rawRef, ",.;:!?)]}'\""); trimmed != "" && trimmed != rawRef {
+		candidates = append(candidates, trimmed)
+	}
+	for _, c := range candidates {
+		ext := strings.ToLower(filepath.Ext(c))
+		if _, ok := supportedImageMIME[ext]; !ok {
+			continue
+		}
+		p := resolveLocalPath(cwd, c)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func resolveLocalPath(cwd, raw string) string {
+	p := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				p = home
+			} else {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(cwd, p)
+	}
+	return filepath.Clean(p)
+}
+
+func inlineImageLabelsFromContent(c *genai.Content) []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range c.Parts {
+		if p != nil && p.InlineData != nil {
+			mime := p.InlineData.MIMEType
+			if mime == "" {
+				mime = "application/octet-stream"
+			}
+			out = append(out, fmt.Sprintf("image (%s, %s)", mime, formatBytesCompact(int64(len(p.InlineData.Data)))))
+		}
+	}
+	return out
+}
+
+func formatBytesCompact(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1fMB", float64(n)/(1024*1024))
+	case n >= 1024:
+		return fmt.Sprintf("%.1fKB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%dB", n)
 	}
 }
 
@@ -7601,6 +9329,7 @@ type chatItem struct {
 
 	// itemUser / itemAssistant / itemNotice
 	text      string
+	images    []string
 	thought   string
 	streaming bool
 	isError   bool
@@ -7703,15 +9432,18 @@ type tuiModel struct {
 	expandTools  bool
 	followTail   bool
 
-	running       bool
-	runLabel      string
-	runStartedAt  time.Time
-	runErrorShown bool
-	cancelRun     context.CancelFunc
-	runDone       chan struct{}
-	streamCh      chan tea.Msg
-	quitCh        chan struct{}
-	quitOnce      sync.Once
+	running         bool
+	runningPrompt   bool
+	runLabel        string
+	runStartedAt    time.Time
+	runErrorShown   bool
+	cancelRun       context.CancelFunc
+	runDone         chan struct{}
+	streamCh        chan tea.Msg
+	quitCh          chan struct{}
+	quitOnce        sync.Once
+	queuedSteering  []string
+	queuedFollowUps []string
 
 	history    []string
 	historyIdx int
@@ -7720,6 +9452,9 @@ type tuiModel struct {
 	// Collapsed long paste attachments stored in deterministic insertion order.
 	pastes   []pasteEntry
 	pasteSeq int
+
+	fileCache fileIndexCache
+	comp      completionSession
 
 	lastCtrlC     time.Time
 	initialPrompt string
@@ -7819,15 +9554,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickStatus()
 
 	case tea.PasteMsg:
-		if !m.running {
-			m.insertPastedText(msg.Content)
-		}
+		m.insertPastedText(msg.Content)
 		return m, nil
 
 	case tea.ClipboardMsg:
-		if !m.running {
-			m.insertPastedText(msg.Content)
-		}
+		m.insertPastedText(msg.Content)
 		return m, nil
 
 	case flushViewportMsg:
@@ -7863,6 +9594,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runFinishedMsg:
 		m.running = false
+		m.runningPrompt = false
 		m.runLabel = ""
 		m.cancelRun = nil
 		m.runDone = nil
@@ -7879,13 +9611,22 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			if errors.Is(msg.err, context.Canceled) {
 				m.items = append(m.items, chatItem{kind: itemNotice, text: "Cancelled."})
+				m.restoreUnsentQueueOnCancel()
 			} else if !errShown {
 				m.items = append(m.items, chatItem{kind: itemNotice, text: msg.err.Error(), isError: true})
 			}
 		}
+		m.queuedSteering = nil
+		m.rt.ClearSteering()
 		m.stats = m.rt.Stats()
 		m.composer.Focus()
 		m.refreshViewport()
+		if msg.err == nil && len(m.queuedFollowUps) > 0 {
+			next := m.queuedFollowUps[0]
+			m.queuedFollowUps = m.queuedFollowUps[1:]
+			m.followTail = true
+			return m, m.handleUserSubmit(next)
+		}
 		return m, nil
 
 	case tea.MouseWheelMsg:
@@ -7899,12 +9640,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
-	if !m.running {
-		prev := m.composer.Value()
-		m.composer, cmd = m.composer.Update(msg)
-		if m.composer.Value() != prev {
-			m.syncComposerHeight()
-		}
+	prev := m.composer.Value()
+	m.composer, cmd = m.composer.Update(msg)
+	if m.composer.Value() != prev {
+		m.syncComposerHeight()
 	}
 	return m, cmd
 }
@@ -7932,6 +9671,7 @@ func (m *tuiModel) insertPastedText(raw string) {
 	} else {
 		m.composer.InsertString(text)
 	}
+	m.comp.reset()
 	m.syncComposerHeight()
 }
 
@@ -7952,11 +9692,137 @@ func (m *tuiModel) clearComposer() {
 	m.draft = ""
 	m.pastes = nil
 	m.pasteSeq = 0
+	m.comp.reset()
 	m.syncComposerHeight()
 }
 
+func (m *tuiModel) handleTabComplete(reverse bool) {
+	val := m.composer.Value()
+	lines := strings.Split(val, "\n")
+	row := m.composer.Line()
+	if row < 0 || row >= len(lines) {
+		return
+	}
+	line := lines[row]
+	info := m.composer.LineInfo()
+	col := info.StartColumn + info.CharOffset
+	lineRunes := []rune(line)
+	if col < 0 {
+		col = 0
+	}
+	if col > len(lineRunes) {
+		col = len(lineRunes)
+	}
+
+	applyReplacement := func(startByte, endByte int, replacement string) string {
+		if startByte < 0 || endByte < startByte || endByte > len(line) {
+			return val
+		}
+		lines[row] = line[:startByte] + replacement + line[endByte:]
+		newVal := strings.Join(lines, "\n")
+		newCol := utf8.RuneCountInString(line[:startByte]) + utf8.RuneCountInString(replacement)
+
+		m.composer.SetValue(newVal)
+		for m.composer.Line() > row {
+			m.composer.CursorUp()
+		}
+		m.composer.SetCursorColumn(newCol)
+		m.syncComposerHeight()
+		return newVal
+	}
+
+	// Continue cycling an active completion session only if the composer text hasn't changed since last Tab.
+	if m.comp.active && m.comp.row == row && m.comp.lastValue == val &&
+		len(m.comp.candidates) > 0 && m.comp.startByte >= 0 && m.comp.endByte <= len(line) {
+		n := len(m.comp.candidates)
+		if m.comp.index < 0 {
+			if reverse {
+				m.comp.index = n - 1
+			} else {
+				m.comp.index = 0
+			}
+		} else if reverse {
+			m.comp.index = (m.comp.index - 1 + n) % n
+		} else {
+			m.comp.index = (m.comp.index + 1) % n
+		}
+		cand := m.comp.candidates[m.comp.index]
+		oldEnd := m.comp.endByte
+		m.comp.endByte = m.comp.startByte + len(cand)
+		m.comp.lastValue = applyReplacement(m.comp.startByte, oldEnd, cand)
+		return
+	}
+
+	byteEnd := len(string(lineRunes[:col]))
+	lineBefore := line[:byteEnd]
+	var files []string
+	if strings.ContainsRune(lineBefore, '@') {
+		files = m.fileCache.List(m.rt.CWD())
+	}
+	startByte, cands, labels, addSpace := computeCompletions(row, lineBefore, files)
+	if len(cands) == 0 {
+		m.comp.reset()
+		return
+	}
+
+	if len(cands) == 1 {
+		rep := cands[0]
+		if addSpace && (byteEnd >= len(line) || line[byteEnd] != ' ') {
+			rep += " "
+		}
+		m.comp.reset()
+		applyReplacement(startByte, byteEnd, rep)
+		return
+	}
+
+	currentTok := lineBefore[startByte:]
+	lcp := longestCommonPrefix(cands)
+	if !reverse && len(lcp) > len(currentTok) {
+		newVal := applyReplacement(startByte, byteEnd, lcp)
+		m.comp = completionSession{
+			active:     true,
+			row:        row,
+			startByte:  startByte,
+			endByte:    startByte + len(lcp),
+			lastValue:  newVal,
+			candidates: cands,
+			labels:     labels,
+			index:      -1,
+		}
+		return
+	}
+
+	idx := 0
+	if reverse {
+		idx = len(cands) - 1
+	}
+	cand := cands[idx]
+	newVal := applyReplacement(startByte, byteEnd, cand)
+	m.comp = completionSession{
+		active:     true,
+		row:        row,
+		startByte:  startByte,
+		endByte:    startByte + len(cand),
+		lastValue:  newVal,
+		candidates: cands,
+		labels:     labels,
+		index:      idx,
+	}
+}
+
 func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
+	keyStr := msg.String()
+	if keyStr == "tab" || keyStr == "shift+tab" {
+		m.handleTabComplete(keyStr == "shift+tab")
+		return m, nil
+	}
+	if keyStr == "esc" && !m.running && m.comp.active {
+		m.comp.reset()
+		return m, nil
+	}
+	m.comp.reset()
+
+	switch keyStr {
 	case "ctrl+c":
 		if m.running && m.cancelRun != nil {
 			m.cancelRun()
@@ -7986,10 +9852,7 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "alt+v":
-		if !m.running {
-			return m, tea.ReadClipboard
-		}
-		return m, nil
+		return m, tea.ReadClipboard
 
 	case "ctrl+t":
 		m.showThinking = !m.showThinking
@@ -8012,9 +9875,6 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "enter":
-		if m.running {
-			return m, nil
-		}
 		displayRaw := strings.TrimSpace(m.composer.Value())
 		if displayRaw == "" {
 			return m, nil
@@ -8025,11 +9885,15 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.recordHistory(fullPrompt)
+		if m.running {
+			m.enqueueRunningInput(fullPrompt)
+			return m, nil
+		}
 		m.followTail = true
 		return m, m.handleUserSubmit(fullPrompt)
 
 	case "up":
-		if !m.running && m.composer.Line() == 0 && len(m.history) > 0 {
+		if m.composer.Line() == 0 && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.draft = m.composer.Value()
 				m.historyIdx = len(m.history) - 1
@@ -8045,7 +9909,7 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "down":
-		if !m.running && m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
+		if m.historyIdx != -1 && m.composer.Line() == m.composer.LineCount()-1 {
 			if m.historyIdx < len(m.history)-1 {
 				m.historyIdx++
 				m.composer.SetValue(m.history[m.historyIdx])
@@ -8057,13 +9921,6 @@ func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.syncComposerHeight()
 			return m, nil
 		}
-	}
-
-	if m.running {
-		var cmd tea.Cmd
-		m.viewport, cmd = m.viewport.Update(msg)
-		m.followTail = m.viewport.AtBottom()
-		return m, cmd
 	}
 
 	var cmd tea.Cmd
@@ -8123,20 +9980,59 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 	}
 }
 
-func (m *tuiModel) startAsyncRun(label string, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
+func (m *tuiModel) enqueueRunningInput(raw string) {
+	parsed := ParseInput(raw)
+	if parsed.Kind != InputPrompt {
+		m.items = append(m.items, chatItem{
+			kind: itemNotice,
+			text: "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
+		})
+		m.refreshViewport()
+		return
+	}
+	if m.runningPrompt {
+		content, _, warnings := buildUserContentWithImages(m.rt.CWD(), parsed.Raw)
+		for _, w := range warnings {
+			m.items = append(m.items, chatItem{kind: itemNotice, text: w, isError: true})
+		}
+		if len(warnings) > 0 {
+			m.refreshViewport()
+		}
+		m.rt.EnqueueSteering(content)
+		m.queuedSteering = append(m.queuedSteering, parsed.Raw)
+		return
+	}
+	m.queuedFollowUps = append(m.queuedFollowUps, parsed.Raw)
+}
+
+func (m *tuiModel) restoreUnsentQueueOnCancel() {
+	var leftover []string
+	leftover = append(leftover, m.queuedSteering...)
+	leftover = append(leftover, m.queuedFollowUps...)
+	m.queuedSteering = nil
+	m.queuedFollowUps = nil
+	m.rt.ClearSteering()
+	if len(leftover) > 0 && strings.TrimSpace(m.composer.Value()) == "" {
+		m.composer.SetValue(strings.Join(leftover, "\n"))
+		m.composer.CursorEnd()
+		m.syncComposerHeight()
+	}
+}
+
+func (m *tuiModel) startAsyncRun(label string, isPrompt bool, fn func(ctx context.Context, emit func(agent.Event)) error) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan tea.Msg, 128)
 	done := make(chan struct{})
 	quitCh := m.quitCh
 
 	m.running = true
+	m.runningPrompt = isPrompt
 	m.runLabel = label
 	m.runStartedAt = time.Now()
 	m.runErrorShown = false
 	m.cancelRun = cancel
 	m.runDone = done
 	m.streamCh = ch
-	m.composer.Blur()
 
 	sendMsg := func(msg tea.Msg) {
 		if quitCh == nil {
@@ -8179,22 +10075,26 @@ func (m *tuiModel) stopActiveRun() {
 }
 
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
-	m.items = append(m.items, chatItem{kind: itemUser, text: prompt})
+	content, imgLabels, warnings := buildUserContentWithImages(m.rt.CWD(), prompt)
+	for _, w := range warnings {
+		m.items = append(m.items, chatItem{kind: itemNotice, text: w, isError: true})
+	}
+	m.items = append(m.items, chatItem{kind: itemUser, text: prompt, images: imgLabels})
 	m.refreshViewport()
-	return m.startAsyncRun("Thinking...", func(ctx context.Context, emit func(agent.Event)) error {
-		return m.rt.Prompt(ctx, prompt, emit)
+	return m.startAsyncRun("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
+		return m.rt.PromptContent(ctx, content, emit)
 	})
 }
 
 func (m *tuiModel) startBash(command string, excluded bool) tea.Cmd {
-	return m.startAsyncRun("Running shell command...", func(ctx context.Context, emit func(agent.Event)) error {
+	return m.startAsyncRun("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
 		_, err := m.rt.ExecBash(ctx, command, excluded, emit)
 		return err
 	})
 }
 
 func (m *tuiModel) startCompaction(instructions string) tea.Cmd {
-	return m.startAsyncRun("Compacting context...", func(ctx context.Context, emit func(agent.Event)) error {
+	return m.startAsyncRun("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
 		_, err := m.rt.Compact(ctx, instructions, emit)
 		return err
 	})
@@ -8206,6 +10106,27 @@ func (m *tuiModel) ensureStreamingAssistant() *chatItem {
 	}
 	m.items = append(m.items, chatItem{kind: itemAssistant, streaming: true})
 	return &m.items[len(m.items)-1]
+}
+
+func (m *tuiModel) updateRunningToolLabel(latestName string) {
+	active := 0
+	lastActiveName := latestName
+	for i := len(m.items) - 1; i >= 0; i-- {
+		if m.items[i].kind == itemTool && !m.items[i].toolDone {
+			active++
+			if lastActiveName == "" && m.items[i].toolCall != nil {
+				lastActiveName = m.items[i].toolCall.Name
+			}
+		}
+	}
+	switch {
+	case active == 0:
+		m.runLabel = "Thinking..."
+	case active == 1 && lastActiveName != "":
+		m.runLabel = fmt.Sprintf("Running %s...", lastActiveName)
+	default:
+		m.runLabel = fmt.Sprintf("Running %d tools...", active)
+	}
 }
 
 func (m *tuiModel) applyAgentEvent(ev agent.Event) {
@@ -8233,12 +10154,12 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
-			m.runLabel = fmt.Sprintf("Running %s...", ev.FunctionCall.Name)
 			m.items = append(m.items, chatItem{
 				kind:     itemTool,
 				toolKey:  ev.CallKey,
 				toolCall: ev.FunctionCall,
 			})
+			m.updateRunningToolLabel(ev.FunctionCall.Name)
 		}
 
 	case agent.EventToolUpdate:
@@ -8251,7 +10172,6 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		}
 
 	case agent.EventToolEnd:
-		m.runLabel = "Thinking..."
 		for i := len(m.items) - 1; i >= 0; i-- {
 			if m.items[i].kind == itemTool && m.items[i].toolKey == ev.CallKey {
 				m.items[i].toolDone = true
@@ -8269,6 +10189,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 				break
 			}
 		}
+		m.updateRunningToolLabel("")
 
 	case agent.EventBashStart:
 		m.items = append(m.items, chatItem{
@@ -8328,6 +10249,16 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 			})
 		}
 
+	case agent.EventSteeringInjected:
+		if len(m.queuedSteering) > 0 {
+			m.queuedSteering = m.queuedSteering[1:]
+		}
+		txt := llm.ContentText(ev.Content)
+		imgs := inlineImageLabelsFromContent(ev.Content)
+		if txt != "" || len(imgs) > 0 {
+			m.items = append(m.items, chatItem{kind: itemUser, text: txt, images: imgs})
+		}
+
 	case agent.EventError:
 		if ev.Err != nil {
 			m.runErrorShown = true
@@ -8356,7 +10287,7 @@ func (m *tuiModel) loadItemsFromStore() {
 			switch e.Content.Role {
 			case genai.RoleUser:
 				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-					for _, fr := range responses {
+					for respIdx, fr := range responses {
 						idx := -1
 						if fr.ID != "" {
 							if found, ok := toolIndexByID[fr.ID]; ok {
@@ -8376,12 +10307,21 @@ func (m *tuiModel) loadItemsFromStore() {
 							text, isErr := llm.FunctionResponseText(fr)
 							m.items[idx].toolOutput = text
 							m.items[idx].isError = isErr
+							if len(e.ToolDiffs) > 0 {
+								if diff, ok := e.ToolDiffs[fr.ID]; ok && fr.ID != "" {
+									m.items[idx].toolDiff = diff
+								} else if diff, ok := e.ToolDiffs[fmt.Sprintf("#%d", respIdx)]; ok {
+									m.items[idx].toolDiff = diff
+								}
+							}
 							m.items[idx].touch()
 						}
 					}
 				}
-				if text := llm.ContentText(e.Content); text != "" {
-					m.items = append(m.items, chatItem{kind: itemUser, text: text})
+				text := llm.ContentText(e.Content)
+				imgs := inlineImageLabelsFromContent(e.Content)
+				if text != "" || len(imgs) > 0 {
+					m.items = append(m.items, chatItem{kind: itemUser, text: text, images: imgs})
 				}
 
 			case genai.RoleModel:
@@ -8587,8 +10527,15 @@ func (m *tuiModel) renderTranscript() string {
 func (m *tuiModel) renderItem(it chatItem, width int) string {
 	switch it.kind {
 	case itemUser:
-		body := wrapLine(it.text, max(20, width-4))
-		return m.styles.userBlock.Render(m.styles.userLabel.Render("you") + "\n" + body)
+		var sections []string
+		sections = append(sections, m.styles.userLabel.Render("you"))
+		if it.text != "" {
+			sections = append(sections, wrapLine(it.text, max(20, width-4)))
+		}
+		if len(it.images) > 0 {
+			sections = append(sections, m.styles.dim.Render("attached: "+strings.Join(it.images, ", ")))
+		}
+		return m.styles.userBlock.Render(strings.Join(sections, "\n"))
 
 	case itemAssistant:
 		var sections []string
@@ -8724,10 +10671,23 @@ func (m *tuiModel) View() tea.View {
 		// 2. Status / hint line.
 		var statusText string
 		switch {
+		case m.comp.active:
+			statusText = m.styles.dim.Padding(0, 1).Render(formatCompletionHints(m.comp, m.width))
 		case m.running:
 			elapsed := time.Since(m.runStartedAt).Round(time.Second)
+			queuedCount := len(m.queuedSteering) + len(m.queuedFollowUps)
+			queueHint := ""
+			if queuedCount > 0 {
+				var first string
+				if len(m.queuedSteering) > 0 {
+					first = m.queuedSteering[0]
+				} else {
+					first = m.queuedFollowUps[0]
+				}
+				queueHint = fmt.Sprintf("  ·  queued(%d): %q", queuedCount, truncateOneLine(first, 32))
+			}
 			statusText = m.styles.statusLine.Render(
-				fmt.Sprintf("%s %s (%s)  ·  Esc to cancel", m.spinner.View(), m.runLabel, elapsed),
+				fmt.Sprintf("%s %s (%s)%s  ·  Enter to steer · Esc to cancel", m.spinner.View(), m.runLabel, elapsed, queueHint),
 			)
 		case time.Since(m.lastCtrlC) < 2*time.Second:
 			statusText = m.styles.statusLine.Render("Press Ctrl+C again to quit.")
