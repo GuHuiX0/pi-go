@@ -60,12 +60,16 @@ func EstimateContentTokens(c *genai.Content) int {
 		return 0
 	}
 	chars := 0
+	mediaTokens := 0
 	for _, p := range c.Parts {
 		if p == nil {
 			continue
 		}
 		if !p.Thought && p.Text != "" {
 			chars += len(p.Text)
+		}
+		if p.InlineData != nil {
+			mediaTokens += 258
 		}
 		if p.FunctionCall != nil {
 			chars += len(p.FunctionCall.Name)
@@ -80,10 +84,11 @@ func EstimateContentTokens(c *genai.Content) int {
 			}
 		}
 	}
-	if chars == 0 {
-		return 0
+	tokens := mediaTokens
+	if chars > 0 {
+		tokens += (chars + 3) / 4
 	}
-	return (chars + 3) / 4
+	return tokens
 }
 
 // entryModelContextTokens returns the reported context token count for a completed model turn,
@@ -388,6 +393,11 @@ func serializeEntriesForSummary(entries []Entry) string {
 				}
 				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
 					parts = append(parts, "[User]: "+txt)
+				}
+				for _, p := range e.Content.Parts {
+					if p != nil && p.InlineData != nil {
+						parts = append(parts, fmt.Sprintf("[User attached %s]", p.InlineData.MIMEType))
+					}
 				}
 			case genai.RoleModel:
 				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {

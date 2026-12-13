@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"iter"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -523,5 +526,158 @@ func TestTUISteeringQueueWhileRunning(t *testing.T) {
 	}
 	if rt.PendingSteering() != 0 {
 		t.Fatalf("expected runtime steering queue cleared on cancel")
+	}
+}
+
+func TestTUITabAutocompleteSlashAndAtFiles(t *testing.T) {
+	dir := t.TempDir()
+	// Create workspace files + ignored .git directory.
+	for _, rel := range []string{
+		"main.go",
+		"internal/ui/tui.go",
+		"internal/ui/styles.go",
+		"docs/shot 1.png",
+		".git/config",
+	} {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// 1. Unambiguous slash command completion appends trailing space for arg-taking commands.
+	m.composer.SetValue("/mo")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/model " {
+		t.Fatalf("expected '/model ', got %q", m.composer.Value())
+	}
+
+	// 2. Slash argument completion for /thinking.
+	m.composer.SetValue("/thinking hi")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/thinking high" {
+		t.Fatalf("expected '/thinking high', got %q", m.composer.Value())
+	}
+
+	// 3. Ambiguous slash completion (/s -> /sessions, /stats) cycles forward and backward.
+	m.composer.SetValue("/s")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	first := m.composer.Value()
+	if first != "/sessions" {
+		t.Fatalf("expected first /s match '/sessions', got %q", first)
+	}
+	if !m.comp.active || !strings.Contains(m.View().Content, "Tab (1/2)") {
+		t.Fatalf("expected completion hint bar in View")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "/stats" {
+		t.Fatalf("expected second /s match '/stats', got %q", m.composer.Value())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.composer.Value() != "/sessions" {
+		t.Fatalf("expected Shift+Tab to cycle back to '/sessions', got %q", m.composer.Value())
+	}
+
+	// 4. @file completion matches workspace files, skips .git, and quotes paths with spaces.
+	m.composer.SetValue("inspect @internal/ui/")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "inspect @internal/ui/styles.go" && m.composer.Value() != "inspect @internal/ui/tui.go" {
+		t.Fatalf("unexpected @file completion: %q", m.composer.Value())
+	}
+	firstFile := m.composer.Value()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() == firstFile {
+		t.Fatalf("expected second Tab to cycle to other internal/ui file, stayed %q", firstFile)
+	}
+
+	m.composer.SetValue("look at @shot")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != `look at @"docs/shot 1.png" ` {
+		t.Fatalf("expected quoted spaced path completion, got %q", m.composer.Value())
+	}
+
+	// .git files must not be suggested.
+	m.composer.SetValue("@.git")
+	m.composer.CursorEnd()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.composer.Value() != "@.git" {
+		t.Fatalf("expected ignored .git path not to complete, got %q", m.composer.Value())
+	}
+}
+
+func TestBuildUserContentWithImagesInlineData(t *testing.T) {
+	dir := t.TempDir()
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x01, 0x02}
+	if err := os.WriteFile(filepath.Join(dir, "ui.png"), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "my diagram.webp"), []byte("RIFFWEBP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prompt := `Compare @ui.png, @ui.png and @"my diagram.webp" with @main.go (contact dev@ui.png)`
+	content, labels, warnings := buildUserContentWithImages(dir, prompt)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if content.Role != genai.RoleUser {
+		t.Fatalf("expected RoleUser, got %q", content.Role)
+	}
+	// Should have 1 text part + 2 deduplicated image InlineData parts (not main.go, not email).
+	if len(content.Parts) != 3 {
+		t.Fatalf("expected 3 parts (text + 2 images), got %d", len(content.Parts))
+	}
+	if content.Parts[0].Text != prompt {
+		t.Fatalf("text part mismatch: %q", content.Parts[0].Text)
+	}
+	if content.Parts[1].InlineData == nil || content.Parts[1].InlineData.MIMEType != "image/png" || !bytes.Equal(content.Parts[1].InlineData.Data, pngBytes) {
+		t.Fatalf("unexpected png InlineData part: %+v", content.Parts[1].InlineData)
+	}
+	if content.Parts[2].InlineData == nil || content.Parts[2].InlineData.MIMEType != "image/webp" {
+		t.Fatalf("unexpected webp InlineData part: %+v", content.Parts[2].InlineData)
+	}
+	if len(labels) != 2 || !strings.Contains(labels[0], "ui.png") || !strings.Contains(labels[1], "my diagram.webp") {
+		t.Fatalf("unexpected image labels: %v", labels)
+	}
+
+	// Verify TUI renders attached image badge both live and after loading from Store.
+	store := session.NewMemory(dir)
+	if _, err := store.AppendContent(content, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if !strings.Contains(m.viewport.View(), "attached:") || !strings.Contains(m.viewport.View(), "image/png") {
+		t.Fatalf("expected attached image badge in reloaded transcript:\n%s", m.viewport.View())
 	}
 }

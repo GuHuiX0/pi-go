@@ -348,3 +348,16 @@ func TestEncodeCWDCollisionFreeBoundedAndPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestEstimateContentTokensIncludesInlineMedia(t *testing.T) {
+	c := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			genai.NewPartFromText("describe this"),
+			genai.NewPartFromBytes([]byte{1, 2, 3, 4}, "image/png"),
+		},
+	}
+	if got := EstimateContentTokens(c); got < 258 {
+		t.Fatalf("expected InlineData part to contribute at least 258 tokens, got %d", got)
+	}
+}

@@ -55,6 +55,7 @@ type chatItem struct {
 
 	// itemUser / itemAssistant / itemNotice
 	text      string
+	images    []string
 	thought   string
 	streaming bool
 	isError   bool
@@ -177,6 +178,9 @@ type tuiModel struct {
 	// Collapsed long paste attachments stored in deterministic insertion order.
 	pastes   []pasteEntry
 	pasteSeq int
+
+	fileCache fileIndexCache
+	comp      completionSession
 
 	lastCtrlC     time.Time
 	initialPrompt string
@@ -393,6 +397,7 @@ func (m *tuiModel) insertPastedText(raw string) {
 	} else {
 		m.composer.InsertString(text)
 	}
+	m.comp.reset()
 	m.syncComposerHeight()
 }
 
@@ -413,11 +418,137 @@ func (m *tuiModel) clearComposer() {
 	m.draft = ""
 	m.pastes = nil
 	m.pasteSeq = 0
+	m.comp.reset()
 	m.syncComposerHeight()
 }
 
+func (m *tuiModel) handleTabComplete(reverse bool) {
+	val := m.composer.Value()
+	lines := strings.Split(val, "\n")
+	row := m.composer.Line()
+	if row < 0 || row >= len(lines) {
+		return
+	}
+	line := lines[row]
+	info := m.composer.LineInfo()
+	col := info.StartColumn + info.CharOffset
+	lineRunes := []rune(line)
+	if col < 0 {
+		col = 0
+	}
+	if col > len(lineRunes) {
+		col = len(lineRunes)
+	}
+
+	applyReplacement := func(startByte, endByte int, replacement string) string {
+		if startByte < 0 || endByte < startByte || endByte > len(line) {
+			return val
+		}
+		lines[row] = line[:startByte] + replacement + line[endByte:]
+		newVal := strings.Join(lines, "\n")
+		newCol := utf8.RuneCountInString(line[:startByte]) + utf8.RuneCountInString(replacement)
+
+		m.composer.SetValue(newVal)
+		for m.composer.Line() > row {
+			m.composer.CursorUp()
+		}
+		m.composer.SetCursorColumn(newCol)
+		m.syncComposerHeight()
+		return newVal
+	}
+
+	// Continue cycling an active completion session only if the composer text hasn't changed since last Tab.
+	if m.comp.active && m.comp.row == row && m.comp.lastValue == val &&
+		len(m.comp.candidates) > 0 && m.comp.startByte >= 0 && m.comp.endByte <= len(line) {
+		n := len(m.comp.candidates)
+		if m.comp.index < 0 {
+			if reverse {
+				m.comp.index = n - 1
+			} else {
+				m.comp.index = 0
+			}
+		} else if reverse {
+			m.comp.index = (m.comp.index - 1 + n) % n
+		} else {
+			m.comp.index = (m.comp.index + 1) % n
+		}
+		cand := m.comp.candidates[m.comp.index]
+		oldEnd := m.comp.endByte
+		m.comp.endByte = m.comp.startByte + len(cand)
+		m.comp.lastValue = applyReplacement(m.comp.startByte, oldEnd, cand)
+		return
+	}
+
+	byteEnd := len(string(lineRunes[:col]))
+	lineBefore := line[:byteEnd]
+	var files []string
+	if strings.ContainsRune(lineBefore, '@') {
+		files = m.fileCache.List(m.rt.CWD())
+	}
+	startByte, cands, labels, addSpace := computeCompletions(row, lineBefore, files)
+	if len(cands) == 0 {
+		m.comp.reset()
+		return
+	}
+
+	if len(cands) == 1 {
+		rep := cands[0]
+		if addSpace && (byteEnd >= len(line) || line[byteEnd] != ' ') {
+			rep += " "
+		}
+		m.comp.reset()
+		applyReplacement(startByte, byteEnd, rep)
+		return
+	}
+
+	currentTok := lineBefore[startByte:]
+	lcp := longestCommonPrefix(cands)
+	if !reverse && len(lcp) > len(currentTok) {
+		newVal := applyReplacement(startByte, byteEnd, lcp)
+		m.comp = completionSession{
+			active:     true,
+			row:        row,
+			startByte:  startByte,
+			endByte:    startByte + len(lcp),
+			lastValue:  newVal,
+			candidates: cands,
+			labels:     labels,
+			index:      -1,
+		}
+		return
+	}
+
+	idx := 0
+	if reverse {
+		idx = len(cands) - 1
+	}
+	cand := cands[idx]
+	newVal := applyReplacement(startByte, byteEnd, cand)
+	m.comp = completionSession{
+		active:     true,
+		row:        row,
+		startByte:  startByte,
+		endByte:    startByte + len(cand),
+		lastValue:  newVal,
+		candidates: cands,
+		labels:     labels,
+		index:      idx,
+	}
+}
+
 func (m *tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
+	keyStr := msg.String()
+	if keyStr == "tab" || keyStr == "shift+tab" {
+		m.handleTabComplete(keyStr == "shift+tab")
+		return m, nil
+	}
+	if keyStr == "esc" && !m.running && m.comp.active {
+		m.comp.reset()
+		return m, nil
+	}
+	m.comp.reset()
+
+	switch keyStr {
 	case "ctrl+c":
 		if m.running && m.cancelRun != nil {
 			m.cancelRun()
@@ -586,7 +717,14 @@ func (m *tuiModel) enqueueRunningInput(raw string) {
 		return
 	}
 	if m.runningPrompt {
-		m.rt.EnqueueSteeringText(parsed.Raw)
+		content, _, warnings := buildUserContentWithImages(m.rt.CWD(), parsed.Raw)
+		for _, w := range warnings {
+			m.items = append(m.items, chatItem{kind: itemNotice, text: w, isError: true})
+		}
+		if len(warnings) > 0 {
+			m.refreshViewport()
+		}
+		m.rt.EnqueueSteering(content)
 		m.queuedSteering = append(m.queuedSteering, parsed.Raw)
 		return
 	}
@@ -663,10 +801,14 @@ func (m *tuiModel) stopActiveRun() {
 }
 
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
-	m.items = append(m.items, chatItem{kind: itemUser, text: prompt})
+	content, imgLabels, warnings := buildUserContentWithImages(m.rt.CWD(), prompt)
+	for _, w := range warnings {
+		m.items = append(m.items, chatItem{kind: itemNotice, text: w, isError: true})
+	}
+	m.items = append(m.items, chatItem{kind: itemUser, text: prompt, images: imgLabels})
 	m.refreshViewport()
 	return m.startAsyncRun("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
-		return m.rt.Prompt(ctx, prompt, emit)
+		return m.rt.PromptContent(ctx, content, emit)
 	})
 }
 
@@ -837,8 +979,10 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 		if len(m.queuedSteering) > 0 {
 			m.queuedSteering = m.queuedSteering[1:]
 		}
-		if txt := llm.ContentText(ev.Content); txt != "" {
-			m.items = append(m.items, chatItem{kind: itemUser, text: txt})
+		txt := llm.ContentText(ev.Content)
+		imgs := inlineImageLabelsFromContent(ev.Content)
+		if txt != "" || len(imgs) > 0 {
+			m.items = append(m.items, chatItem{kind: itemUser, text: txt, images: imgs})
 		}
 
 	case agent.EventError:
@@ -893,8 +1037,10 @@ func (m *tuiModel) loadItemsFromStore() {
 						}
 					}
 				}
-				if text := llm.ContentText(e.Content); text != "" {
-					m.items = append(m.items, chatItem{kind: itemUser, text: text})
+				text := llm.ContentText(e.Content)
+				imgs := inlineImageLabelsFromContent(e.Content)
+				if text != "" || len(imgs) > 0 {
+					m.items = append(m.items, chatItem{kind: itemUser, text: text, images: imgs})
 				}
 
 			case genai.RoleModel:
@@ -1100,8 +1246,15 @@ func (m *tuiModel) renderTranscript() string {
 func (m *tuiModel) renderItem(it chatItem, width int) string {
 	switch it.kind {
 	case itemUser:
-		body := wrapLine(it.text, max(20, width-4))
-		return m.styles.userBlock.Render(m.styles.userLabel.Render("you") + "\n" + body)
+		var sections []string
+		sections = append(sections, m.styles.userLabel.Render("you"))
+		if it.text != "" {
+			sections = append(sections, wrapLine(it.text, max(20, width-4)))
+		}
+		if len(it.images) > 0 {
+			sections = append(sections, m.styles.dim.Render("attached: "+strings.Join(it.images, ", ")))
+		}
+		return m.styles.userBlock.Render(strings.Join(sections, "\n"))
 
 	case itemAssistant:
 		var sections []string
@@ -1237,6 +1390,8 @@ func (m *tuiModel) View() tea.View {
 		// 2. Status / hint line.
 		var statusText string
 		switch {
+		case m.comp.active:
+			statusText = m.styles.dim.Padding(0, 1).Render(formatCompletionHints(m.comp, m.width))
 		case m.running:
 			elapsed := time.Since(m.runStartedAt).Round(time.Second)
 			queuedCount := len(m.queuedSteering) + len(m.queuedFollowUps)
