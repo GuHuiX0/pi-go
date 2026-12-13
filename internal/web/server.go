@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -24,12 +26,12 @@ import (
 
 const (
 	// DefaultAddr binds exclusively to IPv4 loopback on an ephemeral port so multiple
-	// `pi --web` instances in different directories never collide.
+	// `pi` instances in different directories never collide.
 	DefaultAddr = "127.0.0.1:0"
 
-	tokenCookieName     = "pi_token"
+	tokenCookiePrefix   = "pi_token"
 	maxJSONRequestBytes = 32 << 20 // 32 MiB (accommodates base64-encoded images up to 15 MiB)
-	sseSubscriberBuffer = 256
+	sseSubscriberBuffer = 1024
 	sseKeepalivePeriod  = 20 * time.Second
 )
 
@@ -52,10 +54,11 @@ type UsageDTO struct {
 	TotalTokens   int `json:"totalTokens"`
 }
 
-// StatsDTO mirrors agent.SessionStats for header/footer telemetry.
+// StatsDTO mirrors agent.SessionStats for header/sidebar telemetry.
 type StatsDTO struct {
 	SessionID     string   `json:"sessionId"`
 	SessionPath   string   `json:"sessionPath"`
+	Ephemeral     bool     `json:"ephemeral,omitempty"`
 	CWD           string   `json:"cwd"`
 	Model         string   `json:"model"`
 	ThinkingLevel string   `json:"thinkingLevel"`
@@ -93,7 +96,7 @@ type SnapshotDTO struct {
 	Tools          []string               `json:"tools"`
 }
 
-// SessionSummaryDTO describes a saved session for the WebUI sessions drawer.
+// SessionSummaryDTO describes a saved session for the WebUI sessions sidebar.
 type SessionSummaryDTO struct {
 	ID           string `json:"id"`
 	Path         string `json:"path"`
@@ -120,10 +123,11 @@ type subscriber struct {
 
 // Server serves the embedded WebUI, REST actions, and live SSE event stream over a shared agent.Runtime.
 type Server struct {
-	rt          *agent.Runtime
-	token       string
-	allowedHost string
-	onQuit      func()
+	rt           *agent.Runtime
+	token        string
+	allowedHosts map[string]struct{}
+	cookieName   string
+	onQuit       func()
 
 	fileCache app.FileIndexCache
 	mux       *http.ServeMux
@@ -149,19 +153,22 @@ type Server struct {
 // allowedHost enforces Host/Origin validation against DNS rebinding and CSRF; when empty
 // (e.g. in unit tests), Host/Origin checks still block cross-site requests and require auth.
 func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Server {
+	allowedHosts, cookieName := buildHostPolicy(allowedHost)
 	s := &Server{
-		rt:          rt,
-		token:       token,
-		allowedHost: allowedHost,
-		onQuit:      onQuit,
-		subs:        make(map[*subscriber]struct{}),
-		shutdownCh:  make(chan struct{}),
+		rt:           rt,
+		token:        token,
+		allowedHosts: allowedHosts,
+		cookieName:   cookieName,
+		onQuit:       onQuit,
+		subs:         make(map[*subscriber]struct{}),
+		shutdownCh:   make(chan struct{}),
 	}
 	s.transcript.loadEntries(rt, rt.Store().Entries())
 	s.fileCache.Warmup(rt.CWD())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handleIndex)
+	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
@@ -173,7 +180,37 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	return s
 }
 
+// buildHostPolicy derives the allowed Host headers (exact bound host:port plus localhost:<port>)
+// and a per-port cookie name so multiple concurrent `pi` instances on 127.0.0.1 never overwrite
+// each other's session cookies (RFC 6265 cookies are scoped by host, not port).
+func buildHostPolicy(allowedHost string) (map[string]struct{}, string) {
+	allowedHost = strings.TrimSpace(allowedHost)
+	if allowedHost == "" {
+		return nil, tokenCookiePrefix
+	}
+	hosts := map[string]struct{}{
+		strings.ToLower(allowedHost): {},
+	}
+	cookie := tokenCookiePrefix
+	if _, port, err := net.SplitHostPort(allowedHost); err == nil && port != "" {
+		hosts["localhost:"+port] = struct{}{}
+		cookie = tokenCookiePrefix + "_" + port
+	}
+	return hosts, cookie
+}
+
+// CookieName returns the port-scoped auth cookie name used by this server instance.
+func (s *Server) CookieName() string {
+	return s.cookieName
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			fmt.Fprintf(os.Stderr, "pi-go web panic on %s %s: %v\n%s\n", r.Method, r.URL.Path, rec, debug.Stack())
+			writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		}
+	}()
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -254,7 +291,7 @@ func Run(ctx context.Context, rt *agent.Runtime, opts Options) error {
 	}
 
 	url := fmt.Sprintf("http://%s/?token=%s", boundHost, token)
-	fmt.Printf("pi-go WebUI listening on http://%s\n", boundHost)
+	fmt.Printf("pi-go listening on http://%s\n", boundHost)
 	fmt.Printf("Open: %s\n", url)
 	fmt.Printf("Workspace: %s  (session: %s)\n", filepath.ToSlash(rt.CWD()), rt.Store().ID())
 	fmt.Println("Press Ctrl+C to stop.")
@@ -290,17 +327,17 @@ func Run(ctx context.Context, rt *agent.Runtime, opts Options) error {
 func validateLoopbackAddr(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("invalid --web-addr %q (expected host:port, e.g. 127.0.0.1:0): %w", addr, err)
+		return fmt.Errorf("invalid --addr %q (expected host:port, e.g. 127.0.0.1:0): %w", addr, err)
 	}
 	if host == "" {
-		return fmt.Errorf("refusing --web-addr %q: must bind to a loopback address (127.0.0.1, ::1, or localhost)", addr)
+		return fmt.Errorf("refusing --addr %q: must bind to a loopback address (127.0.0.1, ::1, or localhost)", addr)
 	}
 	if strings.EqualFold(host, "localhost") {
 		return nil
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("refusing non-loopback --web-addr %q: WebUI grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
+		return fmt.Errorf("refusing non-loopback --addr %q: pi-go grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
 	}
 	return nil
 }
@@ -328,17 +365,18 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 			return true
 		}
 	}
-	if c, err := r.Cookie(tokenCookieName); err == nil && s.validToken(c.Value) {
+	if c, err := r.Cookie(s.cookieName); err == nil && s.validToken(c.Value) {
 		return true
 	}
 	return false
 }
 
 func (s *Server) validateHost(r *http.Request) bool {
-	if s.allowedHost == "" {
+	if len(s.allowedHosts) == 0 {
 		return true
 	}
-	return strings.EqualFold(r.Host, s.allowedHost)
+	_, ok := s.allowedHosts[strings.ToLower(strings.TrimSpace(r.Host))]
+	return ok
 }
 
 func (s *Server) validateSameOrigin(r *http.Request) bool {
@@ -348,10 +386,15 @@ func (s *Server) validateSameOrigin(r *http.Request) bool {
 		}
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if s.allowedHost == "" {
+		if len(s.allowedHosts) == 0 {
 			return false
 		}
-		if !strings.EqualFold(origin, "http://"+s.allowedHost) {
+		lower := strings.ToLower(origin)
+		if !strings.HasPrefix(lower, "http://") {
+			return false
+		}
+		originHost := strings.TrimPrefix(lower, "http://")
+		if _, ok := s.allowedHosts[originHost]; !ok {
 			return false
 		}
 	}
@@ -372,7 +415,7 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !s.isAuthenticated(r) {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi --web")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -409,7 +452,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.SetCookie(w, &http.Cookie{
-			Name:     tokenCookieName,
+			Name:     s.cookieName,
 			Value:    s.token,
 			Path:     "/",
 			HttpOnly: true,
@@ -420,12 +463,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.isAuthenticated(r) {
-		http.Error(w, "unauthorized — open the tokenized URL printed by pi --web", http.StatusUnauthorized)
+		http.Error(w, "unauthorized — open the tokenized URL printed by pi", http.StatusUnauthorized)
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(indexHTML)
+}
+
+func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +511,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
+	if _, err := fmt.Fprint(w, "retry: 1000\n\n"); err != nil {
+		return
+	}
 	if !writeSSEFrame(w, flusher, "snapshot", snapBytes) {
 		return
 	}
@@ -627,11 +677,10 @@ func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.transcript.loadEntries(s.rt, s.rt.Store().Entries())
-	s.transcript.appendNotice(
-		fmt.Sprintf("Resumed session %s (model: %s, thinking: %s).", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel()),
-		false,
-	)
 	s.broadcastLocked("snapshot", s.buildSnapshotLocked())
+	s.broadcastLocked("toast", map[string]any{
+		"message": fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel()),
+	})
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -700,9 +749,9 @@ func (s *Server) submitLocked(raw string, uploads []app.ImageUpload) (quit bool,
 
 	if s.running {
 		if parsed.Kind != app.InputPrompt {
-			if item := s.transcript.appendNotice("Wait for the active run to finish (or press Esc) before running /commands or !bash.", false); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
+			s.broadcastLocked("toast", map[string]any{
+				"message": "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
+			})
 			return false, "busy"
 		}
 		if s.runningPrompt {
@@ -737,10 +786,10 @@ func (s *Server) submitLocked(raw string, uploads []app.ImageUpload) (quit bool,
 			return false, "compacting"
 		case app.ActionReloadHistory:
 			s.transcript.loadEntries(s.rt, s.rt.Store().Entries())
-			if outcome.Notice != "" {
-				s.transcript.appendNotice(outcome.Notice, false)
-			}
 			s.broadcastLocked("snapshot", s.buildSnapshotLocked())
+			if outcome.Notice != "" {
+				s.broadcastLocked("toast", map[string]any{"message": outcome.Notice})
+			}
 			return false, "reloaded"
 		default:
 			if outcome.Err != nil {
@@ -1073,6 +1122,7 @@ func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
 	return StatsDTO{
 		SessionID:     st.SessionID,
 		SessionPath:   st.SessionPath,
+		Ephemeral:     st.SessionPath == "",
 		CWD:           filepath.ToSlash(st.CWD),
 		Model:         st.Model,
 		ThinkingLevel: string(st.ThinkingLevel),

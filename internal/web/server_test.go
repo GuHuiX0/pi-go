@@ -124,12 +124,15 @@ func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
 	}
 	var authCookie *http.Cookie
 	for _, c := range resp.Cookies() {
-		if c.Name == tokenCookieName {
+		if c.Name == srv.CookieName() {
 			authCookie = c
 		}
 	}
 	if authCookie == nil || !authCookie.HttpOnly || authCookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("expected HttpOnly SameSite=Strict auth cookie, got %+v", authCookie)
+		t.Fatalf("expected HttpOnly SameSite=Strict auth cookie %q, got %+v", srv.CookieName(), authCookie)
+	}
+	if !strings.HasPrefix(srv.CookieName(), tokenCookiePrefix+"_") {
+		t.Fatalf("expected port-scoped cookie name to isolate concurrent instances, got %q", srv.CookieName())
 	}
 
 	// 4. Subsequent GET / with cookie serves embedded index.html with security headers.
@@ -149,8 +152,8 @@ func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
 		t.Fatalf("missing security headers on /: %v", resp.Header)
 	}
 
-	// 5. DNS rebinding Host mismatch rejected.
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/files", nil)
+	// 5. DNS rebinding Host mismatch rejected, while localhost:<same-port> is accepted.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/ping", nil)
 	req.Host = "evil.rebind.local:1234"
 	req.Header.Set("Authorization", "Bearer "+secret)
 	resp, err = noRedirect.Do(req)
@@ -160,6 +163,20 @@ func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for mismatched Host, got %d", resp.StatusCode)
+	}
+
+	_, port, _ := strings.Cut(host, ":")
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/ping", nil)
+	req.Host = "localhost:" + port
+	req.Header.Set("Origin", "http://localhost:"+port)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for localhost:%s Host/Origin, got %d", port, resp.StatusCode)
 	}
 
 	// 6. Cross-origin Origin header rejected.
@@ -629,7 +646,33 @@ func TestWebSteeringCancelSlashConfigAndFiles(t *testing.T) {
 		t.Fatalf("expected switch back to %s, got code=%d id=%s", origID, resp.StatusCode, rt.Store().ID())
 	}
 
-	// 5. /quit triggers shutdown callback.
+	// 5. /new leaves snapshot items empty and emits a separate toast SSE event (no F5 toast replay).
+	resp, res = postJSON("/api/input", map[string]any{"text": "/new"})
+	if resp.StatusCode != http.StatusOK || res["status"] != "reloaded" {
+		t.Fatalf("expected /new reloaded, got code=%d res=%+v", resp.StatusCode, res)
+	}
+	gotEmptySnap := false
+	gotToast := false
+	toastDeadline := time.After(3 * time.Second)
+	for !(gotEmptySnap && gotToast) {
+		select {
+		case <-toastDeadline:
+			t.Fatalf("expected empty snapshot + toast on /new (snap=%v toast=%v)", gotEmptySnap, gotToast)
+		case f := <-ch:
+			if f.Event == "snapshot" {
+				var snap SnapshotDTO
+				_ = json.Unmarshal([]byte(f.Data), &snap)
+				if len(snap.Items) == 0 {
+					gotEmptySnap = true
+				}
+			}
+			if f.Event == "toast" && strings.Contains(f.Data, "Started fresh session") {
+				gotToast = true
+			}
+		}
+	}
+
+	// 6. /quit triggers shutdown callback.
 	resp, res = postJSON("/api/input", map[string]any{"text": "/quit"})
 	if resp.StatusCode != http.StatusOK || res["quit"] != true {
 		t.Fatalf("expected quit=true on /quit, got code=%d res=%+v", resp.StatusCode, res)
@@ -642,5 +685,29 @@ func TestWebSteeringCancelSlashConfigAndFiles(t *testing.T) {
 		default:
 			time.Sleep(10 * time.Millisecond)
 		}
+	}
+}
+
+func TestWebPanicRecovery(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	srv := NewServer(rt, "tok", "", nil)
+	defer srv.Stop()
+	srv.mux.HandleFunc("GET /panic-test", func(w http.ResponseWriter, r *http.Request) {
+		panic("boom")
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/panic-test", nil)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 after recovered panic, got %d", rec.Code)
 	}
 }
