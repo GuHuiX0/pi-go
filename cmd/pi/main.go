@@ -13,11 +13,10 @@ import (
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
 	"pi-go/internal/tool"
-	"pi-go/internal/ui"
 	"pi-go/internal/web"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -41,8 +40,7 @@ func run(args []string) error {
 		shellFlag      string
 		maxTurnsFlag   int
 		noCompactFlag  bool
-		webFlag        bool
-		webAddrFlag    string
+		addrFlag       string
 		noOpenFlag     bool
 		listModelsFlag bool
 		versionFlag    bool
@@ -66,15 +64,14 @@ func run(args []string) error {
 	fs.StringVar(&shellFlag, "shell", "", "Path to bash executable (default: auto-detected or PI_SHELL)")
 	fs.IntVar(&maxTurnsFlag, "max-turns", agent.DefaultMaxTurns, "Maximum model/tool turns per prompt (0 = unlimited)")
 	fs.BoolVar(&noCompactFlag, "no-compaction", false, "Disable automatic context compaction")
-	fs.BoolVar(&webFlag, "web", false, "Launch local WebUI (HTTP + SSE) instead of terminal TUI")
-	fs.StringVar(&webAddrFlag, "web-addr", web.DefaultAddr, "Loopback listen address for --web")
-	fs.BoolVar(&noOpenFlag, "no-open", false, "Do not auto-open browser when running with --web")
+	fs.StringVar(&addrFlag, "addr", web.DefaultAddr, "Loopback HTTP listen address for WebUI")
+	fs.BoolVar(&noOpenFlag, "no-open", false, "Do not auto-open browser on launch")
 	fs.BoolVar(&listModelsFlag, "list-models", false, "List curated Gemini models and exit")
 	fs.BoolVar(&versionFlag, "version", false, "Print version and exit")
 	fs.BoolVar(&versionFlag, "v", false, "Shorthand for --version")
 
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "pi-go %s — minimal Go coding agent for Gemini\n\n", version)
+		fmt.Fprintf(os.Stderr, "pi-go %s — minimal Go coding agent for Gemini (WebUI)\n\n", version)
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  pi [flags] [initial prompt...]")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
@@ -165,17 +162,13 @@ func run(args []string) error {
 	})
 
 	rt.WarmupShellEnv()
-	initialPrompt := strings.Join(fs.Args(), " ")
-	if webFlag {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return web.Run(ctx, rt, web.Options{
-			Addr:          webAddrFlag,
-			InitialPrompt: initialPrompt,
-			NoOpen:        noOpenFlag,
-		})
-	}
-	return ui.RunTUI(rt, initialPrompt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return web.Run(ctx, rt, web.Options{
+		Addr:          addrFlag,
+		InitialPrompt: strings.Join(fs.Args(), " "),
+		NoOpen:        noOpenFlag,
+	})
 }
 
 func openSessionStore(cwd, sessionDir string, noSession, cont bool, sessionRef string) (*session.Store, error) {
