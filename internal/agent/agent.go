@@ -124,8 +124,10 @@ type Runtime struct {
 	store              *session.Store
 	cwd                string
 	sessionDir         string
-	shellPath          string
-	shellEnvOnce       sync.Once
+	resolvedShell      tool.ResolvedShell
+	resolvedShellErr   error
+	shellProbeOnce     sync.Once
+	shellEnvDone       chan struct{}
 	shellEnv           tool.ShellEnv
 	model              string
 	thinking           llm.ThinkingLevel
@@ -171,13 +173,29 @@ func NewRuntime(cfg Config) *Runtime {
 		thinking = view.ThinkingLevel
 	}
 
+	var (
+		resolvedShell    tool.ResolvedShell
+		resolvedShellErr error
+	)
+	if t, ok := toolsReg.Get("bash"); ok {
+		if bt, ok := t.(*tool.BashTool); ok {
+			resolvedShell, resolvedShellErr = bt.ResolvedShell()
+		} else {
+			resolvedShell, resolvedShellErr = tool.ResolveBashShell(cfg.ShellPath)
+		}
+	} else {
+		resolvedShell, resolvedShellErr = tool.ResolveBashShell(cfg.ShellPath)
+	}
+
 	rt := &Runtime{
 		stream:             cfg.Stream,
 		tools:              toolsReg,
 		store:              store,
 		cwd:                cfg.CWD,
 		sessionDir:         cfg.SessionDir,
-		shellPath:          cfg.ShellPath,
+		resolvedShell:      resolvedShell,
+		resolvedShellErr:   resolvedShellErr,
+		shellEnvDone:       make(chan struct{}),
 		model:              model,
 		thinking:           thinking,
 		customPrompt:       cfg.CustomPrompt,
@@ -189,7 +207,7 @@ func NewRuntime(cfg Config) *Runtime {
 	}
 	if cfg.ShellEnv != nil {
 		rt.shellEnv = *cfg.ShellEnv
-		rt.shellEnvOnce.Do(func() {})
+		rt.shellProbeOnce.Do(func() { close(rt.shellEnvDone) })
 	}
 	return rt
 }
@@ -347,12 +365,25 @@ func (r *Runtime) Stats() SessionStats {
 	}
 }
 
-func (r *Runtime) resolvedShellEnv() tool.ShellEnv {
-	r.shellEnvOnce.Do(func() {
-		if _, hasBash := r.tools.Get("bash"); hasBash {
-			r.shellEnv = tool.ProbeShellEnv(r.cwd, r.shellPath)
+// WarmupShellEnv starts the one-time rg/git shell availability probe asynchronously
+// so the first prompt does not pay cold-start latency. Safe to call multiple times.
+func (r *Runtime) WarmupShellEnv() {
+	r.shellProbeOnce.Do(func() {
+		if _, hasBash := r.tools.Get("bash"); !hasBash || r.resolvedShellErr != nil {
+			close(r.shellEnvDone)
+			return
 		}
+		shell := r.resolvedShell
+		go func() {
+			defer close(r.shellEnvDone)
+			r.shellEnv = tool.ProbeShellEnvResolved(shell)
+		}()
 	})
+}
+
+func (r *Runtime) resolvedShellEnv() tool.ShellEnv {
+	r.WarmupShellEnv()
+	<-r.shellEnvDone
 	return r.shellEnv
 }
 
@@ -693,7 +724,11 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 
 	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
 
-	out, err := tool.RunBash(ctx, r.cwd, r.shellPath, command, 0, func(chunk string) {
+	if r.resolvedShellErr != nil {
+		send(Event{Kind: EventBashEnd, Command: command, Err: r.resolvedShellErr})
+		return session.BashRecord{}, r.resolvedShellErr
+	}
+	out, err := tool.RunBashResolved(ctx, r.cwd, r.resolvedShell, command, 0, func(chunk string) {
 		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
 	})
 	if err != nil {

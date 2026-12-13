@@ -797,3 +797,27 @@ func TestMaxTurnsReturnsTypedErrorAndSupportsUnlimited(t *testing.T) {
 		t.Fatalf("UnlimitedTurns prompt failed: %v", err)
 	}
 }
+
+func TestWarmupShellEnvRunsAsynchronouslyAndPopulatesPrompt(t *testing.T) {
+	dir := t.TempDir()
+	rt := NewRuntime(Config{
+		Stream: func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+			return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+		},
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	rt.WarmupShellEnv()
+	rt.WarmupShellEnv() // idempotent
+
+	sys := rt.SystemPrompt()
+	if !strings.Contains(sys, "<environment>") {
+		t.Fatalf("expected <environment> section in system prompt")
+	}
+	if !strings.Contains(sys, "shell_tools:") && !strings.Contains(sys, "missing_shell_tools:") {
+		t.Fatalf("expected warmed shell probe results in system prompt:\n%s", sys)
+	}
+}

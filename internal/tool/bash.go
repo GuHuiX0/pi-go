@@ -38,6 +38,13 @@ type BashOutput struct {
 	Duration       time.Duration
 }
 
+// ResolvedShell holds a pre-resolved bash binary and command-passing strategy.
+type ResolvedShell struct {
+	Path      string
+	Args      []string
+	Transport string
+}
+
 // ShellEnv reports CLI tool availability probed once in the resolved bash shell.
 type ShellEnv struct {
 	ShellPath string
@@ -49,41 +56,61 @@ type ShellEnv struct {
 var shellEnvCache sync.Map // resolved shell path -> ShellEnv
 
 // ProbeShellEnv checks once per resolved shell path whether rg and git are available.
-func ProbeShellEnv(cwd, customShell string) ShellEnv {
-	shell, _, _, err := resolveBashShell(customShell)
+func ProbeShellEnv(_ string, customShell string) ShellEnv {
+	shell, err := ResolveBashShell(customShell)
 	if err != nil {
 		return ShellEnv{}
 	}
-	if cached, ok := shellEnvCache.Load(shell); ok {
+	return ProbeShellEnvResolved(shell)
+}
+
+// ProbeShellEnvResolved checks once per resolved shell path whether rg and git are available.
+func ProbeShellEnvResolved(shell ResolvedShell) ShellEnv {
+	if shell.Path == "" {
+		return ShellEnv{}
+	}
+	if cached, ok := shellEnvCache.Load(shell.Path); ok {
 		return cached.(ShellEnv)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	out, err := RunBash(ctx, cwd, shell, `command -v rg >/dev/null 2>&1 && echo RG=1; command -v git >/dev/null 2>&1 && echo GIT=1; true`, 0, nil)
+	// Run without pinning a specific workspace cwd so background probes never lock temp directories on Windows.
+	out, err := RunBashResolved(ctx, "", shell, `command -v rg >/dev/null 2>&1 && echo RG=1; command -v git >/dev/null 2>&1 && echo GIT=1; true`, 0, nil)
 	if err != nil || out.TimedOut || out.Cancelled {
-		return ShellEnv{ShellPath: shell}
+		return ShellEnv{ShellPath: shell.Path}
 	}
 	env := ShellEnv{
-		ShellPath: shell,
+		ShellPath: shell.Path,
 		HasRG:     strings.Contains(out.Output, "RG=1"),
 		HasGit:    strings.Contains(out.Output, "GIT=1"),
 		Probed:    true,
 	}
-	shellEnvCache.Store(shell, env)
+	shellEnvCache.Store(shell.Path, env)
 	return env
 }
 
 // BashTool executes shell commands via bash.
 type BashTool struct {
-	cwd       string
-	shellPath string
+	cwd        string
+	resolved   ResolvedShell
+	resolveErr error
 }
 
-// NewBashTool creates a BashTool anchored at cwd.
+// NewBashTool creates a BashTool anchored at cwd, resolving the bash binary once.
 func NewBashTool(cwd string, shellPath string) *BashTool {
-	return &BashTool{cwd: cwd, shellPath: shellPath}
+	resolved, err := ResolveBashShell(shellPath)
+	return &BashTool{
+		cwd:        cwd,
+		resolved:   resolved,
+		resolveErr: err,
+	}
+}
+
+// ResolvedShell returns the shell binary resolved when the BashTool was constructed.
+func (t *BashTool) ResolvedShell() (ResolvedShell, error) {
+	return t.resolved, t.resolveErr
 }
 
 func (t *BashTool) Name() string { return "bash" }
@@ -141,7 +168,11 @@ func (t *BashTool) Execute(ctx context.Context, rawArgs json.RawMessage, onUpdat
 		timeout = time.Duration(*args.Timeout) * time.Second
 	}
 
-	out, err := RunBash(ctx, t.cwd, t.shellPath, args.Command, timeout, onUpdate)
+	if t.resolveErr != nil {
+		return Result{}, t.resolveErr
+	}
+
+	out, err := RunBashResolved(ctx, t.cwd, t.resolved, args.Command, timeout, onUpdate)
 	if err != nil {
 		return Result{}, err
 	}
@@ -182,8 +213,7 @@ func (t *BashTool) Execute(ctx context.Context, rawArgs json.RawMessage, onUpdat
 	return Result{Output: text, Meta: meta}, nil
 }
 
-// RunBash executes a shell command and streams combined stdout/stderr updates.
-// Shared between the bash tool and interactive !cmd / !!cmd shell escapes.
+// RunBash resolves the shell and executes a command, streaming combined stdout/stderr updates.
 func RunBash(
 	ctx context.Context,
 	cwd string,
@@ -192,9 +222,25 @@ func RunBash(
 	timeout time.Duration,
 	onUpdate func(string),
 ) (BashOutput, error) {
-	shell, args, transport, err := resolveBashShell(customShell)
+	shell, err := ResolveBashShell(customShell)
 	if err != nil {
 		return BashOutput{}, err
+	}
+	return RunBashResolved(ctx, cwd, shell, command, timeout, onUpdate)
+}
+
+// RunBashResolved executes a shell command with a pre-resolved shell without per-command Stat/LookPath calls.
+// Shared between the bash tool and interactive !cmd / !!cmd shell escapes.
+func RunBashResolved(
+	ctx context.Context,
+	cwd string,
+	shell ResolvedShell,
+	command string,
+	timeout time.Duration,
+	onUpdate func(string),
+) (BashOutput, error) {
+	if shell.Path == "" {
+		return BashOutput{}, errors.New("resolved shell path is empty")
 	}
 
 	runCtx := ctx
@@ -204,13 +250,15 @@ func RunBash(
 		defer cancel()
 	}
 
-	cmdArgs := append([]string{}, args...)
-	if transport == "argv" {
+	cmdArgs := append([]string{}, shell.Args...)
+	if shell.Transport == "argv" {
 		cmdArgs = append(cmdArgs, command)
 	}
 
-	cmd := exec.CommandContext(runCtx, shell, cmdArgs...)
-	cmd.Dir = cwd
+	cmd := exec.CommandContext(runCtx, shell.Path, cmdArgs...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
 	configureShellProcess(cmd)
 	cmd.Cancel = func() error {
 		return killProcessTree(cmd)
@@ -218,12 +266,12 @@ func RunBash(
 	cmd.WaitDelay = bashWaitDelay
 
 	env := os.Environ()
-	if transport == "env" {
+	if shell.Transport == "env" {
 		env = append(env, bashCommandEnvVar+"="+command)
 	}
 	cmd.Env = env
 
-	if transport == "stdin" {
+	if shell.Transport == "stdin" {
 		cmd.Stdin = strings.NewReader(command + "\n")
 	}
 
@@ -242,7 +290,7 @@ func RunBash(
 				Duration:  time.Since(start),
 			}, nil
 		}
-		return BashOutput{}, fmt.Errorf("start bash (%s): %w", shell, err)
+		return BashOutput{}, fmt.Errorf("start bash (%s): %w", shell.Path, err)
 	}
 
 	waitErr := cmd.Wait()
@@ -287,14 +335,14 @@ func RunBash(
 	return res, nil
 }
 
-// resolveBashShell finds a working bash binary across Windows (preferring Git Bash) and Unix.
-func resolveBashShell(custom string) (shell string, args []string, transport string, err error) {
+// ResolveBashShell finds a working bash binary across Windows (preferring Git Bash) and Unix.
+func ResolveBashShell(custom string) (ResolvedShell, error) {
 	if custom == "" {
 		custom = strings.TrimSpace(os.Getenv("PI_SHELL"))
 	}
 	if custom != "" {
 		if _, statErr := os.Stat(custom); statErr != nil {
-			return "", nil, "", fmt.Errorf("custom shell not found: %s", custom)
+			return ResolvedShell{}, fmt.Errorf("custom shell not found: %s", custom)
 		}
 		return shellConfigForPath(custom)
 	}
@@ -329,38 +377,38 @@ func resolveBashShell(custom string) (shell string, args []string, transport str
 			return shellConfigForPath(bashPath)
 		}
 
-		return "", nil, "", errors.New("no bash shell found; install Git for Windows or set PI_SHELL")
+		return ResolvedShell{}, errors.New("no bash shell found; install Git for Windows or set PI_SHELL")
 	}
 
 	// Unix: prefer /bin/bash, then bash on PATH, then /bin/sh.
 	if _, statErr := os.Stat("/bin/bash"); statErr == nil {
-		return "/bin/bash", []string{"-c"}, "argv", nil
+		return ResolvedShell{Path: "/bin/bash", Args: []string{"-c"}, Transport: "argv"}, nil
 	}
 	if bashPath, lookErr := exec.LookPath("bash"); lookErr == nil {
-		return bashPath, []string{"-c"}, "argv", nil
+		return ResolvedShell{Path: bashPath, Args: []string{"-c"}, Transport: "argv"}, nil
 	}
-	return "/bin/sh", []string{"-c"}, "argv", nil
+	return ResolvedShell{Path: "/bin/sh", Args: []string{"-c"}, Transport: "argv"}, nil
 }
 
-func shellConfigForPath(path string) (string, []string, string, error) {
+func shellConfigForPath(path string) (ResolvedShell, error) {
 	if runtime.GOOS != "windows" {
-		return path, []string{"-c"}, "argv", nil
+		return ResolvedShell{Path: path, Args: []string{"-c"}, Transport: "argv"}, nil
 	}
 	lower := strings.ToLower(filepath.Clean(path))
 	// Legacy WSL launcher in System32 reads command from stdin cleanly.
 	if strings.HasSuffix(lower, `\system32\bash.exe`) || strings.HasSuffix(lower, `\sysnative\bash.exe`) {
-		return path, []string{"-s"}, "stdin", nil
+		return ResolvedShell{Path: path, Args: []string{"-s"}, Transport: "stdin"}, nil
 	}
 	// WindowsApps WSL alias does not pass Windows env vars; use argv.
 	if strings.Contains(lower, `\windowsapps\`) {
-		return path, []string{"-c"}, "argv", nil
+		return ResolvedShell{Path: path, Args: []string{"-c"}, Transport: "argv"}, nil
 	}
 	// Git Bash / MSYS2 / Cygwin: pass command via env var to avoid Cygwin's ~8KB argv/newline bug.
 	base := strings.ToLower(filepath.Base(lower))
 	if base == "bash.exe" || base == "bash" {
-		return path, []string{"-c", windowsEnvCommandRunner}, "env", nil
+		return ResolvedShell{Path: path, Args: []string{"-c", windowsEnvCommandRunner}, Transport: "env"}, nil
 	}
-	return path, []string{"-c"}, "argv", nil
+	return ResolvedShell{Path: path, Args: []string{"-c"}, Transport: "argv"}, nil
 }
 
 // streamingBuffer keeps a bounded rolling tail in RAM, streams full output to a temp file

@@ -155,6 +155,7 @@ func run(args []string) error {
 		NoSession:          noSessionFlag,
 	})
 
+	rt.WarmupShellEnv()
 	return ui.RunTUI(rt, strings.Join(fs.Args(), " "))
 }
 
