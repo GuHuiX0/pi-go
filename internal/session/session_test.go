@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"google.golang.org/genai"
@@ -624,5 +625,149 @@ func TestForEachEntryAndListSessionsSummaryCache(t *testing.T) {
 	list2, err := ListSessions(dir, sessDir)
 	if err != nil || len(list2) != 1 || list2[0].MessageCount != 3 {
 		t.Fatalf("expected cache invalidation on append (3 msgs), got %+v (err=%v)", list2, err)
+	}
+}
+
+func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	s, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
+	m1, _ := s.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = s.AppendContent(genai.NewContentFromParts([]*genai.Part{
+		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "c1", Name: "edit"}, "ok", nil),
+	}, genai.RoleUser), "", "", nil)
+	u2, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
+	_, _ = s.AppendContent(genai.NewContentFromText("reply two", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+	_, _ = s.AppendContent(llm.UserContent("turn three"), "", "", nil)
+	_, _ = s.AppendContent(genai.NewContentFromText("reply three", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	// 1. ForkAt(m1.ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
+	branchAfterTool, restored, err := s.ForkAt(m1.ID, CutAfter, sessDir)
+	if err != nil {
+		t.Fatalf("ForkAt CutAfter failed: %v", err)
+	}
+	if restored != "" {
+		t.Fatalf("expected empty restoredText for CutAfter, got %q", restored)
+	}
+	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1.ID {
+		t.Fatalf("unexpected branch parent metadata: parent=%q from=%q", branchAfterTool.ParentID(), branchAfterTool.BranchFromID())
+	}
+	if len(branchAfterTool.Entries()) != 3 {
+		t.Fatalf("expected 3 entries (u1 + m1 + toolResp) in branch, got %d", len(branchAfterTool.Entries()))
+	}
+	reopenedBranch, err := Open(branchAfterTool.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1.ID {
+		t.Fatalf("branch header metadata lost on reopen: parent=%q from=%q", reopenedBranch.ParentID(), reopenedBranch.BranchFromID())
+	}
+
+	// 2. ForkAt(u2.ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
+	branchBeforeU2, restoredU2, err := s.ForkAt(u2.ID, CutBefore, sessDir)
+	if err != nil {
+		t.Fatalf("ForkAt CutBefore failed: %v", err)
+	}
+	if restoredU2 != "turn two" || len(branchBeforeU2.Entries()) != 3 {
+		t.Fatalf("unexpected CutBefore fork: restored=%q len=%d", restoredU2, len(branchBeforeU2.Entries()))
+	}
+
+	// 3. InspectRewind and RewindTo on original session detect side effects accurately.
+	isMut := func(c *genai.FunctionCall) bool { return c != nil && c.Name != "read" }
+	prevU2, err := s.InspectRewind(u2.ID, CutBefore, isMut)
+	if err != nil || prevU2.RemovedEntries != 4 || prevU2.HadSideEffects || prevU2.RestoredText != "turn two" {
+		t.Fatalf("unexpected InspectRewind(u2): %+v err=%v", prevU2, err)
+	}
+	prevU1, err := s.InspectRewind(u1.ID, CutBefore, isMut)
+	if err != nil || prevU1.RemovedEntries != 7 || !prevU1.HadSideEffects {
+		t.Fatalf("expected HadSideEffects=true when rewinding past edit tool, got %+v err=%v", prevU1, err)
+	}
+
+	rw, err := s.RewindTo(u2.ID, CutBefore, isMut)
+	if err != nil || rw.RemovedEntries != 4 || rw.RestoredText != "turn two" {
+		t.Fatalf("unexpected RewindTo(u2): %+v err=%v", rw, err)
+	}
+	reopenedOrig, err := Open(s.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopenedOrig.Entries()) != 3 {
+		t.Fatalf("expected 3 entries after rewind on disk, got %d", len(reopenedOrig.Entries()))
+	}
+}
+
+func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	sA, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sA.AppendContent(llm.UserContent("alpha kubernetes config"), "", "", nil)
+	statBefore, err := os.Stat(sA.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	sB, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sB.AppendContent(llm.UserContent("beta postgres schema"), "", "", nil)
+	bashEntry, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
+
+	// Rename & pin older session A without modifying its JSONL file ModTime.
+	title := "K8s Setup"
+	pin := true
+	if _, err := UpdateSessionMeta(dir, sessDir, sA.ID(), &title, &pin); err != nil {
+		t.Fatal(err)
+	}
+	statAfter, err := os.Stat(sA.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !statAfter.ModTime().Equal(statBefore.ModTime()) {
+		t.Fatalf("expected meta.json rename/pin not to alter JSONL ModTime")
+	}
+
+	// ListSessions sorts pinned session A ahead of newer session B.
+	list, err := ListSessions(dir, sessDir)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 sessions, got %+v err=%v", list, err)
+	}
+	if list[0].ID != sA.ID() || !list[0].Pinned || list[0].Title != "K8s Setup" {
+		t.Fatalf("expected pinned renamed session A first, got %+v", list[0])
+	}
+
+	// Cross-session search finds bash output by EntryID and custom title match.
+	hits, err := SearchSessions(context.Background(), dir, sessDir, "unique_needle_42", 10)
+	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntry.ID {
+		t.Fatalf("unexpected bash search hits: %+v err=%v", hits, err)
+	}
+	titleHits, err := SearchSessions(context.Background(), dir, sessDir, "k8s setup", 10)
+	if err != nil || len(titleHits) != 1 || titleHits[0].Summary.ID != sA.ID() {
+		t.Fatalf("unexpected title search hits: %+v err=%v", titleHits, err)
+	}
+
+	// DeleteSession removes B from disk and list.
+	deletedID, err := DeleteSession(dir, sessDir, sB.ID())
+	if err != nil || deletedID != sB.ID() {
+		t.Fatalf("DeleteSession failed: id=%q err=%v", deletedID, err)
+	}
+	afterDel, err := ListSessions(dir, sessDir)
+	if err != nil || len(afterDel) != 1 || afterDel[0].ID != sA.ID() {
+		t.Fatalf("expected only session A after delete, got %+v err=%v", afterDel, err)
 	}
 }

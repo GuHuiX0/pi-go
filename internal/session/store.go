@@ -88,27 +88,33 @@ type ConfigRecord struct {
 
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
-	Type       EntryType         `json:"type"`
-	Version    int               `json:"version,omitempty"`
-	ID         string            `json:"id"`
-	CWD        string            `json:"cwd,omitempty"`
-	Timestamp  time.Time         `json:"timestamp"`
-	Content    *genai.Content    `json:"content,omitempty"`
-	Model      string            `json:"model,omitempty"`
-	StopReason string            `json:"stop_reason,omitempty"`
-	Usage      *llm.Usage        `json:"usage,omitempty"`
-	ToolDiffs  map[string]string `json:"tool_diffs,omitempty"`
-	BlobRefs   map[int]BlobRef   `json:"blob_refs,omitempty"`
-	Bash       *BashRecord       `json:"bash,omitempty"`
-	Compaction *CompactionRecord `json:"compaction,omitempty"`
-	Config     *ConfigRecord     `json:"config,omitempty"`
+	Type         EntryType         `json:"type"`
+	Version      int               `json:"version,omitempty"`
+	ID           string            `json:"id"`
+	CWD          string            `json:"cwd,omitempty"`
+	ParentID     string            `json:"parent_id,omitempty"`
+	BranchFromID string            `json:"branch_from_id,omitempty"`
+	Timestamp    time.Time         `json:"timestamp"`
+	Content      *genai.Content    `json:"content,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	StopReason   string            `json:"stop_reason,omitempty"`
+	Usage        *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
+	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
+	Bash         *BashRecord       `json:"bash,omitempty"`
+	Compaction   *CompactionRecord `json:"compaction,omitempty"`
+	Config       *ConfigRecord     `json:"config,omitempty"`
 }
 
-// SessionSummary provides metadata for listing and resuming saved sessions.
+// SessionSummary provides metadata for listing, searching, and managing saved sessions.
 type SessionSummary struct {
 	ID           string
 	Path         string
 	CWD          string
+	Title        string
+	Pinned       bool
+	ParentID     string
+	BranchFromID string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
@@ -121,9 +127,26 @@ type SessionSummary struct {
 type StoreStats struct {
 	SessionID     string
 	SessionPath   string
+	ParentID      string
+	BranchFromID  string
 	ContextTokens int
 	TotalUsage    llm.Usage
 	EntryCount    int
+}
+
+// CutMode specifies whether a rewind or branch cuts before or after the target entry.
+type CutMode string
+
+const (
+	CutBefore CutMode = "before"
+	CutAfter  CutMode = "after"
+)
+
+// RewindResult reports the outcome of rewinding a session to an earlier entry.
+type RewindResult struct {
+	RemovedEntries int
+	RestoredText   string
+	HadSideEffects bool
 }
 
 // ContextView is the reconstructed native Gemini conversation state built from session entries.
@@ -141,6 +164,8 @@ type Store struct {
 	mu                sync.RWMutex
 	id                string
 	cwd               string
+	parentID          string
+	branchFromID      string
 	filePath          string // empty when in-memory (--no-session)
 	headerSaved       bool
 	createdAt         time.Time
@@ -208,6 +233,8 @@ func Open(path string) (*Store, error) {
 		if e.Type == EntryHeader {
 			s.id = e.ID
 			s.cwd = e.CWD
+			s.parentID = e.ParentID
+			s.branchFromID = e.BranchFromID
 			s.createdAt = e.Timestamp
 			continue
 		}
@@ -223,9 +250,23 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
-func (s *Store) CWD() string      { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
-func (s *Store) FilePath() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+func (s *Store) ID() string           { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
+func (s *Store) CWD() string          { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
+func (s *Store) FilePath() string     { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+func (s *Store) ParentID() string     { s.mu.RLock(); defer s.mu.RUnlock(); return s.parentID }
+func (s *Store) BranchFromID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.branchFromID }
+
+func (s *Store) headerEntryLocked() Entry {
+	return Entry{
+		Type:         EntryHeader,
+		Version:      SessionVersion,
+		ID:           s.id,
+		CWD:          s.cwd,
+		ParentID:     s.parentID,
+		BranchFromID: s.branchFromID,
+		Timestamp:    s.createdAt,
+	}
+}
 
 // Stats returns an O(1) snapshot of running token and entry counters.
 func (s *Store) Stats() StoreStats {
@@ -234,6 +275,8 @@ func (s *Store) Stats() StoreStats {
 	return StoreStats{
 		SessionID:     s.id,
 		SessionPath:   s.filePath,
+		ParentID:      s.parentID,
+		BranchFromID:  s.branchFromID,
 		ContextTokens: s.contextTokens,
 		TotalUsage:    s.totalUsage,
 		EntryCount:    len(s.entries),
@@ -347,16 +390,37 @@ func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason
 	})
 }
 
-// Fork clones the current session's history into a brand-new independent session (leaving the original untouched).
+// Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
 func (s *Store) Fork(sessionDir string) (*Store, error) {
+	forked, _, err := s.ForkAt("", CutAfter, sessionDir)
+	return forked, err
+}
+
+// ForkAt clones the session up to entryID into a brand-new independent branch session, recording
+// ParentID and BranchFromID in the new session header while leaving the original session untouched.
+// When entryID is empty, the entire session history is cloned.
+func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store, string, error) {
 	s.mu.RLock()
 	cwd := s.cwd
+	parentID := s.id
 	srcPath := s.filePath
 	persistent := srcPath != ""
 	origDir := filepath.Dir(srcPath)
-	cloned := make([]Entry, len(s.entries))
-	for i, e := range s.entries {
-		cloned[i] = cloneEntry(e)
+
+	cutIdx := len(s.entries)
+	var restoredText string
+	if strings.TrimSpace(entryID) != "" {
+		idx, err := findEntryIndex(s.entries, entryID)
+		if err != nil {
+			s.mu.RUnlock()
+			return nil, "", err
+		}
+		cutIdx, restoredText = computeCutPoint(s.entries, idx, mode)
+	}
+
+	cloned := make([]Entry, cutIdx)
+	for i := 0; i < cutIdx; i++ {
+		cloned[i] = cloneEntry(s.entries[i])
 	}
 	s.mu.RUnlock()
 
@@ -365,6 +429,8 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked := &Store{
 		id:                id,
 		cwd:               cwd,
+		parentID:          parentID,
+		branchFromID:      strings.TrimSpace(entryID),
 		createdAt:         now,
 		entries:           cloned,
 		lastCompactionIdx: -1,
@@ -372,84 +438,166 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked.recomputeStatsLocked()
 
 	if !persistent {
-		return forked, nil
+		return forked, restoredText, nil
 	}
 
 	dir := origDir
 	if strings.TrimSpace(sessionDir) != "" {
 		resolved, err := ResolveSessionDir(cwd, sessionDir)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		dir = resolved
 	} else if dir == "" || dir == "." {
 		resolved, err := ResolveSessionDir(cwd, "")
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		dir = resolved
 	}
 
 	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
 	forked.filePath = filepath.Join(dir, filename)
-	hdr := Entry{
-		Type:      EntryHeader,
-		Version:   SessionVersion,
-		ID:        forked.id,
-		CWD:       forked.cwd,
-		Timestamp: forked.createdAt,
-	}
-	if err := writeSessionFile(srcPath, forked.filePath, hdr, forked.entries); err != nil {
-		return nil, err
+	if err := writeSessionFile(srcPath, forked.filePath, forked.headerEntryLocked(), forked.entries); err != nil {
+		return nil, "", err
 	}
 	forked.headerSaved = true
-	return forked, nil
+	return forked, restoredText, nil
 }
 
 // UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
 // model/tool entries from the session, atomically rewriting the JSONL file if persisted.
 func (s *Store) UndoLastTurn() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cutIdx := -1
+	s.mu.RLock()
+	targetID := ""
 	for i := len(s.entries) - 1; i >= 0; i-- {
 		e := s.entries[i]
 		switch e.Type {
 		case EntryCompaction, EntryBash:
-			cutIdx = i
+			targetID = e.ID
 		case EntryContent:
 			if e.Content != nil && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
-				cutIdx = i
+				targetID = e.ID
 			}
 		}
-		if cutIdx >= 0 {
+		if targetID != "" {
 			break
 		}
 	}
-	if cutIdx < 0 {
+	s.mu.RUnlock()
+
+	if targetID == "" {
 		return 0, errors.New("nothing to undo")
 	}
+	res, err := s.RewindTo(targetID, CutBefore, nil)
+	if err != nil {
+		return 0, err
+	}
+	return res.RemovedEntries, nil
+}
 
-	removed := len(s.entries) - cutIdx
+// RewindTo truncates the session before or after entryID and atomically rewrites the JSONL file.
+// Conversation history is rewound only; disk edits performed by previous tools are never reverted.
+func (s *Store) RewindTo(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx, err := findEntryIndex(s.entries, entryID)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
+	if cutIdx >= len(s.entries) {
+		return RewindResult{}, nil
+	}
+
+	removedSlice := s.entries[cutIdx:]
+	hadSideEffects := entriesHaveSideEffects(removedSlice, isMutatingCall)
 	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
 
 	if s.filePath != "" && s.headerSaved {
-		hdr := Entry{
-			Type:      EntryHeader,
-			Version:   SessionVersion,
-			ID:        s.id,
-			CWD:       s.cwd,
-			Timestamp: s.createdAt,
-		}
-		if err := writeSessionFile(s.filePath, s.filePath, hdr, remaining); err != nil {
-			return 0, err
+		if err := writeSessionFile(s.filePath, s.filePath, s.headerEntryLocked(), remaining); err != nil {
+			return RewindResult{}, err
 		}
 	}
 
 	s.entries = remaining
 	s.recomputeStatsLocked()
-	return removed, nil
+	return RewindResult{
+		RemovedEntries: len(removedSlice),
+		RestoredText:   restoredText,
+		HadSideEffects: hadSideEffects,
+	}, nil
+}
+
+// InspectRewind previews how many entries would be removed and whether any discarded turns
+// executed mutating tools or bash commands, without modifying the session.
+func (s *Store) InspectRewind(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	idx, err := findEntryIndex(s.entries, entryID)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
+	if cutIdx >= len(s.entries) {
+		return RewindResult{}, nil
+	}
+	removedSlice := s.entries[cutIdx:]
+	return RewindResult{
+		RemovedEntries: len(removedSlice),
+		RestoredText:   restoredText,
+		HadSideEffects: entriesHaveSideEffects(removedSlice, isMutatingCall),
+	}, nil
+}
+
+func findEntryIndex(entries []Entry, entryID string) (int, error) {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" {
+		return -1, errors.New("entry ID is required")
+	}
+	for i, e := range entries {
+		if e.ID == entryID {
+			return i, nil
+		}
+	}
+	return -1, fmt.Errorf("entry %q not found in session", entryID)
+}
+
+func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, restoredText string) {
+	target := entries[targetIdx]
+	if mode == CutBefore {
+		if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(target.Content) {
+			restoredText = llm.ContentText(target.Content)
+		}
+		return targetIdx, restoredText
+	}
+	// CutAfter keeps the target entry; if it is a model turn with function calls, keep its
+	// immediately following FunctionResponse entry so tool call/response pairs remain valid.
+	endIdx := targetIdx + 1
+	if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleModel && len(llm.ContentFunctionCalls(target.Content)) > 0 {
+		if endIdx < len(entries) && entries[endIdx].Type == EntryContent && entries[endIdx].Content != nil && llm.IsFunctionResponseContent(entries[endIdx].Content) {
+			endIdx++
+		}
+	}
+	return endIdx, ""
+}
+
+func entriesHaveSideEffects(entries []Entry, isMutatingCall func(*genai.FunctionCall) bool) bool {
+	for _, e := range entries {
+		if e.Type == EntryBash {
+			return true
+		}
+		if e.Type == EntryContent && e.Content != nil {
+			for _, call := range llm.ContentFunctionCalls(e.Content) {
+				if isMutatingCall == nil || isMutatingCall(call) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error {
@@ -577,13 +725,7 @@ func (s *Store) persistLocked(e Entry) error {
 	defer f.Close()
 
 	if !s.headerSaved {
-		hdr := Entry{
-			Type:      EntryHeader,
-			Version:   SessionVersion,
-			ID:        s.id,
-			CWD:       s.cwd,
-			Timestamp: s.createdAt,
-		}
+		hdr := s.headerEntryLocked()
 		b, err := json.Marshal(hdr)
 		if err != nil {
 			return err

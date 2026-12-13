@@ -75,6 +75,7 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
 	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session", HasArgs: true},
+	{Name: "rename", Usage: "/rename <title>", Description: "Set or clear custom title for current session", HasArgs: true},
 	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
 	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
 }
@@ -220,6 +221,30 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 			Notice: fmt.Sprintf("Resumed session %s (model: %s, thinking: %s).", rt.Store().ID(), rt.Model(), rt.ThinkingLevel()),
 		}
 
+	case "rename":
+		if rt.Store().FilePath() == "" {
+			return CommandOutcome{Err: fmt.Errorf("cannot rename an ephemeral (--no-session) session")}
+		}
+		if args == "" {
+			meta := session.GetSessionMeta(rt.CWD(), rt.SessionDir(), rt.Store().ID())
+			if meta.Title != "" {
+				return CommandOutcome{Notice: fmt.Sprintf("Current title: %s\nUsage: /rename <new title> (or /rename - to clear)", meta.Title)}
+			}
+			return CommandOutcome{Notice: "Usage: /rename <title> (or /rename - to clear)"}
+		}
+		title := args
+		if title == "-" {
+			title = ""
+		}
+		updated, err := session.UpdateSessionMeta(rt.CWD(), rt.SessionDir(), rt.Store().ID(), &title, nil)
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if updated.Title == "" {
+			return CommandOutcome{Notice: "Cleared custom session title."}
+		}
+		return CommandOutcome{Notice: fmt.Sprintf("Renamed session to %q.", updated.Title)}
+
 	case "stats":
 		st := rt.Stats()
 		pct := 0.0
@@ -294,6 +319,7 @@ func formatHelpText() string {
 	sb.WriteString("  Tab                                    Autocomplete /commands and @file paths\n")
 	sb.WriteString("  @image.png / Ctrl+V / Drag-Drop        Attach images (png/jpg/webp/gif) to prompt\n")
 	sb.WriteString("  Up / Down (at input start/end)         Browse prompt history\n")
+	sb.WriteString("  Ctrl+F                                 Search inside current transcript\n")
 	sb.WriteString("  Ctrl+B                                 Toggle sessions sidebar\n")
 	sb.WriteString("  Esc                                    Abort active generation or command\n")
 	return strings.TrimRight(sb.String(), "\n")

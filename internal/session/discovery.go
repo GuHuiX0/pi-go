@@ -221,6 +221,10 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		return nil, err
 	}
 
+	metaMu.Lock()
+	metaMap := loadMetaFile(dir)
+	metaMu.Unlock()
+
 	var out []SessionSummary
 	for _, de := range dirEntries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
@@ -231,23 +235,33 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, getCachedSummary(fullPath, info.Size(), info.ModTime()))
+		sum := getCachedSummary(fullPath, info.Size(), info.ModTime())
+		if m, ok := metaMap[sum.ID]; ok {
+			sum.Title = m.Title
+			sum.Pinned = m.Pinned
+		}
+		out = append(out, sum)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
 	return out, nil
 }
 
 type summaryLine struct {
-	Type      EntryType       `json:"type"`
-	ID        string          `json:"id"`
-	CWD       string          `json:"cwd"`
-	Timestamp time.Time       `json:"timestamp"`
-	Model     string          `json:"model"`
-	Config    *ConfigRecord   `json:"config"`
-	Content   json.RawMessage `json:"content"`
+	Type         EntryType       `json:"type"`
+	ID           string          `json:"id"`
+	CWD          string          `json:"cwd"`
+	ParentID     string          `json:"parent_id"`
+	BranchFromID string          `json:"branch_from_id"`
+	Timestamp    time.Time       `json:"timestamp"`
+	Model        string          `json:"model"`
+	Config       *ConfigRecord   `json:"config"`
+	Content      json.RawMessage `json:"content"`
 }
 
 func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
@@ -261,6 +275,8 @@ func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
 			sum.ID = e.ID
 		}
 		sum.CWD = e.CWD
+		sum.ParentID = e.ParentID
+		sum.BranchFromID = e.BranchFromID
 		sum.CreatedAt = e.Timestamp
 	case EntryConfig:
 		if e.Config != nil && e.Config.Model != "" {

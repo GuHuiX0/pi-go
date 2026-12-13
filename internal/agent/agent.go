@@ -62,6 +62,7 @@ const (
 // Event carries incremental updates from the agent loop to the UI.
 type Event struct {
 	Kind               EventKind
+	EntryID            string
 	Delta              string
 	CallKey            string
 	FunctionCall       *genai.FunctionCall
@@ -107,6 +108,8 @@ type Config struct {
 type SessionStats struct {
 	SessionID     string
 	SessionPath   string
+	ParentID      string
+	BranchFromID  string
 	CWD           string
 	Model         string
 	ThinkingLevel llm.ThinkingLevel
@@ -341,21 +344,28 @@ func (r *Runtime) SwitchSession(path string) error {
 
 // ForkSession clones the active session into a new independent session and switches to it.
 func (r *Runtime) ForkSession() (oldID, newID string, err error) {
+	oldID, newID, _, err = r.ForkAt("", session.CutAfter)
+	return oldID, newID, err
+}
+
+// ForkAt branches the active session at entryID into a brand-new independent session and switches to it.
+func (r *Runtime) ForkAt(entryID string, mode session.CutMode) (oldID, newID, restoredText string, err error) {
 	r.mu.RLock()
 	store := r.store
 	sessionDir := r.sessionDir
 	r.mu.RUnlock()
 
 	oldID = store.ID()
-	forked, err := store.Fork(sessionDir)
+	forked, restoredText, err := store.ForkAt(entryID, mode, sessionDir)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	r.mu.Lock()
 	r.store = forked
 	r.mu.Unlock()
+	r.syncConfigFromStore(forked)
 	r.ClearSteering()
-	return oldID, forked.ID(), nil
+	return oldID, forked.ID(), restoredText, nil
 }
 
 // UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
@@ -366,6 +376,35 @@ func (r *Runtime) UndoLastTurn() (int, error) {
 		return 0, err
 	}
 	r.ClearSteering()
+	r.syncConfigFromStore(store)
+	return removed, nil
+}
+
+// InspectRewind previews the effect of rewinding to entryID without modifying the session.
+func (r *Runtime) InspectRewind(entryID string, mode session.CutMode) (session.RewindResult, error) {
+	return r.Store().InspectRewind(entryID, mode, r.isMutatingCall)
+}
+
+// RewindTo truncates the active session before or after entryID and syncs runtime config.
+func (r *Runtime) RewindTo(entryID string, mode session.CutMode) (session.RewindResult, error) {
+	store := r.Store()
+	res, err := store.RewindTo(entryID, mode, r.isMutatingCall)
+	if err != nil {
+		return session.RewindResult{}, err
+	}
+	r.ClearSteering()
+	r.syncConfigFromStore(store)
+	return res, nil
+}
+
+func (r *Runtime) isMutatingCall(call *genai.FunctionCall) bool {
+	if call == nil {
+		return false
+	}
+	return !r.IsReadOnlyTool(call.Name)
+}
+
+func (r *Runtime) syncConfigFromStore(store *session.Store) {
 	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
 	if savedModel != "" {
@@ -375,7 +414,6 @@ func (r *Runtime) UndoLastTurn() (int, error) {
 		r.thinking = savedThinking
 	}
 	r.mu.Unlock()
-	return removed, nil
 }
 
 // Stats returns live token/session metadata for status indicators.
@@ -392,6 +430,8 @@ func (r *Runtime) Stats() SessionStats {
 	return SessionStats{
 		SessionID:     st.SessionID,
 		SessionPath:   st.SessionPath,
+		ParentID:      st.ParentID,
+		BranchFromID:  st.BranchFromID,
 		CWD:           r.cwd,
 		Model:         model,
 		ThinkingLevel: thinking,
@@ -495,12 +535,13 @@ func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, 
 		return false, nil
 	}
 	for _, sc := range queued {
-		if _, perr := store.AppendContent(sc, "", "", nil); perr != nil {
+		entry, perr := store.AppendContent(sc, "", "", nil)
+		if perr != nil {
 			perr = fmt.Errorf("persist steering message: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return false, perr
 		}
-		send(Event{Kind: EventSteeringInjected, Content: llm.CloneContent(sc)})
+		send(Event{Kind: EventSteeringInjected, EntryID: entry.ID, Content: llm.CloneContent(sc)})
 	}
 	return true, nil
 }
@@ -524,13 +565,14 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 	}
 
 	store := r.Store()
-	if _, err := store.AppendContent(content, "", "", nil); err != nil {
+	userEntry, err := store.AppendContent(content, "", "", nil)
+	if err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
 	}
 
-	send(Event{Kind: EventTurnStart})
+	send(Event{Kind: EventTurnStart, EntryID: userEntry.ID})
 	defer send(Event{Kind: EventTurnEnd})
 
 	overflowRetried := false
@@ -585,8 +627,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 				}
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
-				_, _ = store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, Content: partial})
+				entry, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -595,12 +637,13 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		}
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
-			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
+			modelEntry, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+			if perr != nil {
 				perr = fmt.Errorf("persist model turn: %w", perr)
 				send(Event{Kind: EventError, Err: perr})
 				return perr
 			}
-			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, Content: turnRes.Content})
 		}
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
@@ -782,11 +825,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		ExcludeFromContext: excludeFromContext,
 	}
 	store := r.Store()
-	if _, perr := store.AppendBash(rec); perr != nil {
+	bashEntry, perr := store.AppendBash(rec)
+	if perr != nil {
 		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
 		return rec, perr
 	}
-	send(Event{Kind: EventBashEnd, Bash: &rec})
+	send(Event{Kind: EventBashEnd, EntryID: bashEntry.ID, Bash: &rec})
 	return rec, nil
 }
 
@@ -831,10 +875,11 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
 	}
-	if _, perr := store.AppendCompaction(rec); perr != nil {
+	compEntry, perr := store.AppendCompaction(rec)
+	if perr != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
 		return session.CompactionRecord{}, perr
 	}
-	send(Event{Kind: EventCompactionEnd, Reason: reason, Compaction: &rec})
+	send(Event{Kind: EventCompactionEnd, EntryID: compEntry.ID, Reason: reason, Compaction: &rec})
 	return rec, nil
 }
