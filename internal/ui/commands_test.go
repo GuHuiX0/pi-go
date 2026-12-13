@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"google.golang.org/genai"
@@ -745,5 +746,141 @@ func TestResumeRestoresEditDiffAndForkUndoCommands(t *testing.T) {
 	afterUndo := m.viewport.View()
 	if strings.Contains(afterUndo, "second prompt") || !strings.Contains(afterUndo, "+1 newLine") {
 		t.Fatalf("expected /undo to remove only the second turn while keeping first diff:\n%s", afterUndo)
+	}
+}
+
+func TestTUISteeringNeverLostOnCleanFinishOrAPIError(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	// 1. Clean finish while steering is still queued -> promoted to follow-up and submitted immediately.
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.runningPrompt = true
+
+	m.composer.SetValue("late steering message")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queuedSteering) != 1 {
+		t.Fatalf("expected 1 queued steering message, got %d", len(m.queuedSteering))
+	}
+
+	_, cmd := m.Update(runFinishedMsg{err: nil})
+	defer m.stopActiveRun()
+	if cmd == nil || !m.running {
+		t.Fatalf("expected leftover steering to launch immediately as next prompt (running=%v cmd=%v)", m.running, cmd != nil)
+	}
+	if len(m.queuedSteering) != 0 || len(m.queuedFollowUps) != 0 {
+		t.Fatalf("expected queues drained after promoting steering: steer=%d follow=%d", len(m.queuedSteering), len(m.queuedFollowUps))
+	}
+	foundPromoted := false
+	for _, it := range m.items {
+		if it.kind == itemUser && it.text == "late steering message" {
+			foundPromoted = true
+		}
+	}
+	if !foundPromoted {
+		t.Fatalf("expected promoted steering message appended as user turn")
+	}
+
+	// 2. API error with queued steering + existing composer draft -> both preserved in composer.
+	m2 := newTUIModel(rt, "")
+	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m2.running = true
+	m2.runningPrompt = true
+	m2.composer.SetValue("queued before error")
+	m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m2.composer.SetValue("half typed draft")
+
+	m2.Update(runFinishedMsg{err: errors.New("api 503 unavailable")})
+	if m2.running {
+		t.Fatalf("expected running=false after API error")
+	}
+	wantComposer := "queued before error\nhalf typed draft"
+	if m2.composer.Value() != wantComposer {
+		t.Fatalf("expected queued steering + draft restored to composer:\ngot:  %q\nwant: %q", m2.composer.Value(), wantComposer)
+	}
+	if rt.PendingSteering() != 0 {
+		t.Fatalf("expected runtime steering queue cleared after error")
+	}
+}
+
+func TestTUISpinnerTickAnimatesQuietToolCardInViewport(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+
+	call := &genai.FunctionCall{ID: "quiet1", Name: "bash", Args: map[string]any{"command": "sleep 10"}}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "quiet1", FunctionCall: call}})
+
+	// Simulate elapsed time beyond viewportRedrawInterval so spinner tick triggers immediate redraw.
+	before := m.viewport.View()
+	frameBefore := m.spinner.View()
+	m.lastRefreshAt = time.Now().Add(-200 * time.Millisecond)
+
+	tick := m.spinner.Tick()
+	if _, ok := tick.(spinner.TickMsg); !ok {
+		t.Fatalf("expected spinner.TickMsg, got %T", tick)
+	}
+	m.Update(tick)
+
+	frameAfter := m.spinner.View()
+	after := m.viewport.View()
+	if frameBefore == frameAfter {
+		t.Fatalf("expected spinner frame to advance on TickMsg")
+	}
+	if before == after || !strings.Contains(after, frameAfter) {
+		t.Fatalf("expected quiet running tool card in viewport to animate to frame %q:\nbefore:\n%s\nafter:\n%s", frameAfter, before, after)
+	}
+}
+
+func TestTUIMaxTurnsShowsNonErrorContinueNotice(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.running = true
+	m.runningPrompt = true
+	m.composer.SetValue("keep going after pause")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+
+	m.Update(runFinishedMsg{err: &agent.MaxTurnsError{Turns: 64}})
+	if len(m.items) == 0 {
+		t.Fatalf("expected continue notice item")
+	}
+	last := m.items[len(m.items)-1]
+	if last.kind != itemNotice || last.isError {
+		t.Fatalf("expected non-error notice for MaxTurnsError, got kind=%v isError=%v text=%q", last.kind, last.isError, last.text)
+	}
+	if !strings.Contains(last.text, "64") || !strings.Contains(last.text, "continue") {
+		t.Fatalf("unexpected max-turns notice text: %q", last.text)
+	}
+	if m.composer.Value() != "keep going after pause" {
+		t.Fatalf("expected queued steering restored to composer on max-turns pause, got %q", m.composer.Value())
 	}
 }
