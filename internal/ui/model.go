@@ -162,6 +162,7 @@ func newTUIModel(rt *agent.Runtime, initialPrompt string) *tuiModel {
 }
 
 func (m *tuiModel) Init() tea.Cmd {
+	m.fileCache.Warmup(m.rt.CWD())
 	cmds := []tea.Cmd{textarea.Blink}
 	if m.initialPrompt != "" {
 		prompt := m.initialPrompt
@@ -463,7 +464,7 @@ func (m *tuiModel) handleTabComplete(reverse bool) {
 
 	byteEnd := len(string(lineRunes[:col]))
 	lineBefore := line[:byteEnd]
-	var files []string
+	var files []indexedFile
 	if strings.ContainsRune(lineBefore, '@') {
 		files = m.fileCache.List(m.rt.CWD())
 	}

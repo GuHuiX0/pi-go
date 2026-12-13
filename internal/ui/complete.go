@@ -1,11 +1,16 @@
 package ui
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io/fs"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -42,28 +47,164 @@ var slashCommandsWithArgs = map[string]bool{
 	"resume":   true,
 }
 
-type fileIndexCache struct {
-	cwd       string
-	files     []string
-	refreshed time.Time
+type indexedFile struct {
+	path      string
+	lower     string
+	lowerBase string
 }
 
-func (c *fileIndexCache) List(cwd string) []string {
-	if c.cwd == cwd && len(c.files) > 0 && time.Since(c.refreshed) < fileIndexCacheTTL {
-		return c.files
+func makeIndexedFile(slashPath string) indexedFile {
+	lp := strings.ToLower(slashPath)
+	base := lp
+	if idx := strings.LastIndexByte(lp, '/'); idx >= 0 {
+		base = lp[idx+1:]
 	}
-	c.cwd = cwd
-	c.files = listWorkspaceFiles(cwd, maxAutocompleteFiles, maxAutocompleteDepth)
-	c.refreshed = time.Now()
-	return c.files
+	return indexedFile{
+		path:      slashPath,
+		lower:     lp,
+		lowerBase: base,
+	}
 }
 
-func listWorkspaceFiles(cwd string, maxFiles, maxDepth int) []string {
+type fileIndexCache struct {
+	mu         sync.Mutex
+	cwd        string
+	files      []indexedFile
+	refreshed  time.Time
+	refreshing bool
+}
+
+// Warmup triggers a non-blocking background refresh so the first Tab press is instant.
+func (c *fileIndexCache) Warmup(cwd string) {
+	if strings.TrimSpace(cwd) == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.refreshing || (c.cwd == cwd && len(c.files) > 0 && time.Since(c.refreshed) < fileIndexCacheTTL) {
+		c.mu.Unlock()
+		return
+	}
+	c.refreshing = true
+	c.mu.Unlock()
+
+	go c.refreshAsync(cwd)
+}
+
+// List returns cached workspace files, refreshing stale entries asynchronously in the background
+// (stale-while-revalidate) and scanning synchronously only on a completely cold cache.
+func (c *fileIndexCache) List(cwd string) []indexedFile {
+	if strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	c.mu.Lock()
+	if c.cwd == cwd && len(c.files) > 0 {
+		files := c.files
+		stale := time.Since(c.refreshed) >= fileIndexCacheTTL
+		if stale && !c.refreshing {
+			c.refreshing = true
+			go c.refreshAsync(cwd)
+		}
+		c.mu.Unlock()
+		return files
+	}
+	c.mu.Unlock()
+
+	files := listWorkspaceFiles(cwd, maxAutocompleteFiles, maxAutocompleteDepth)
+	c.mu.Lock()
+	c.cwd = cwd
+	c.files = files
+	c.refreshed = time.Now()
+	c.mu.Unlock()
+	return files
+}
+
+func (c *fileIndexCache) refreshAsync(cwd string) {
+	files := listWorkspaceFiles(cwd, maxAutocompleteFiles, maxAutocompleteDepth)
+	c.mu.Lock()
+	c.cwd = cwd
+	c.files = files
+	c.refreshed = time.Now()
+	c.refreshing = false
+	c.mu.Unlock()
+}
+
+func listWorkspaceFiles(cwd string, maxFiles, maxDepth int) []indexedFile {
 	if strings.TrimSpace(cwd) == "" {
 		return nil
 	}
 	root := filepath.Clean(cwd)
-	var files []string
+	if gitFiles, ok := listGitWorkspaceFiles(root, maxFiles, maxDepth); ok {
+		return gitFiles
+	}
+	return walkWorkspaceFiles(root, maxFiles, maxDepth)
+}
+
+func hasGitRoot(dir string) bool {
+	cur := dir
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// listGitWorkspaceFiles uses `git ls-files -z --cached --others --exclude-standard`
+// so @file completion respects .gitignore cleanly without manual ignore parsing.
+func listGitWorkspaceFiles(root string, maxFiles, maxDepth int) ([]indexedFile, bool) {
+	if !hasGitRoot(root) {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+
+	rawPaths := bytes.Split(out, []byte{0})
+	seen := make(map[string]struct{}, min(len(rawPaths), maxFiles))
+	paths := make([]string, 0, min(len(rawPaths), maxFiles))
+	for _, rp := range rawPaths {
+		if len(rp) == 0 {
+			continue
+		}
+		p := strings.TrimPrefix(filepath.ToSlash(string(rp)), "./")
+		if p == "" {
+			continue
+		}
+		if maxDepth > 0 && strings.Count(p, "/")+1 > maxDepth {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+		if len(paths) >= maxFiles {
+			break
+		}
+	}
+	sort.Strings(paths)
+	indexed := make([]indexedFile, len(paths))
+	for i, p := range paths {
+		indexed[i] = makeIndexedFile(p)
+	}
+	return indexed, true
+}
+
+func walkWorkspaceFiles(root string, maxFiles, maxDepth int) []indexedFile {
+	rootPrefix := root
+	if !strings.HasSuffix(rootPrefix, string(filepath.Separator)) {
+		rootPrefix += string(filepath.Separator)
+	}
+	var paths []string
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -72,29 +213,29 @@ func listWorkspaceFiles(cwd string, maxFiles, maxDepth int) []string {
 		if path == root {
 			return nil
 		}
-		name := d.Name()
+		rel := strings.TrimPrefix(path, rootPrefix)
+		slashRel := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if _, skip := ignoredCompleteDirs[name]; skip {
+			if _, skip := ignoredCompleteDirs[d.Name()]; skip {
 				return filepath.SkipDir
 			}
-			rel, rerr := filepath.Rel(root, path)
-			if rerr == nil && strings.Count(filepath.ToSlash(rel), "/")+1 > maxDepth {
+			if strings.Count(slashRel, "/")+1 > maxDepth {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr != nil {
-			return nil
-		}
-		files = append(files, filepath.ToSlash(rel))
-		if len(files) >= maxFiles {
+		paths = append(paths, slashRel)
+		if len(paths) >= maxFiles {
 			return fs.SkipAll
 		}
 		return nil
 	})
-	sort.Strings(files)
-	return files
+	sort.Strings(paths)
+	indexed := make([]indexedFile, len(paths))
+	for i, p := range paths {
+		indexed[i] = makeIndexedFile(p)
+	}
+	return indexed
 }
 
 type completionSession struct {
@@ -114,7 +255,7 @@ func (cs *completionSession) reset() {
 
 // computeCompletions inspects the text before the cursor on `row` and returns the
 // replaceable byte span [startByte, endByte) on that line along with replacement candidates.
-func computeCompletions(row int, lineBeforeCursor string, files []string) (startByte int, candidates []string, labels []string, addSpaceOnSingle bool) {
+func computeCompletions(row int, lineBeforeCursor string, files []indexedFile) (startByte int, candidates []string, labels []string, addSpaceOnSingle bool) {
 	// 1. Slash command or slash command argument on line 0.
 	if row == 0 && strings.HasPrefix(lineBeforeCursor, "/") {
 		spaceIdx := strings.IndexByte(lineBeforeCursor, ' ')
@@ -193,28 +334,23 @@ func computeCompletions(row int, lineBeforeCursor string, files []string) (start
 	return tokStart, candidates, labels, true
 }
 
-func matchFilePaths(files []string, query string, limit int) []string {
+func matchFilePaths(files []indexedFile, query string, limit int) []string {
 	q := strings.ToLower(strings.TrimSpace(query))
 	type scored struct {
 		path string
 		rank int
 	}
 	var hits []scored
-	for _, p := range files {
-		lp := strings.ToLower(p)
-		base := lp
-		if idx := strings.LastIndexByte(lp, '/'); idx >= 0 {
-			base = lp[idx+1:]
-		}
+	for _, f := range files {
 		switch {
 		case q == "":
-			hits = append(hits, scored{path: p, rank: 0})
-		case strings.HasPrefix(lp, q):
-			hits = append(hits, scored{path: p, rank: 0})
-		case strings.HasPrefix(base, q):
-			hits = append(hits, scored{path: p, rank: 1})
-		case strings.Contains(lp, q):
-			hits = append(hits, scored{path: p, rank: 2})
+			hits = append(hits, scored{path: f.path, rank: 0})
+		case strings.HasPrefix(f.lower, q):
+			hits = append(hits, scored{path: f.path, rank: 0})
+		case strings.HasPrefix(f.lowerBase, q):
+			hits = append(hits, scored{path: f.path, rank: 1})
+		case strings.Contains(f.lower, q):
+			hits = append(hits, scored{path: f.path, rank: 2})
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool {

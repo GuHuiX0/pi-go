@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -957,5 +958,43 @@ func TestTUIErrorToolOutputCollapsesUntilExpandToggle(t *testing.T) {
 	expanded := m.viewport.View()
 	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "FAIL-LINE-A") {
 		t.Fatalf("expected Ctrl+O to expand failed tool output:\n%s", expanded)
+	}
+}
+
+func TestGitIgnoreAwareFileAutocomplete(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available on PATH")
+	}
+	dir := t.TempDir()
+	initCmd := exec.Command("git", "-C", dir, "init", "-q")
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, string(out))
+	}
+
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gitignore", "*.secret\nignored_dir/\n")
+	write("keep.go", "package keep\n")
+	write("leak.secret", "hidden\n")
+	write("ignored_dir/noise.txt", "hidden\n")
+
+	files := listWorkspaceFiles(dir, maxAutocompleteFiles, maxAutocompleteDepth)
+	names := make(map[string]bool, len(files))
+	for _, f := range files {
+		names[f.path] = true
+	}
+	if !names["keep.go"] {
+		t.Fatalf("expected keep.go in git workspace index, got %+v", names)
+	}
+	if names["leak.secret"] || names["ignored_dir/noise.txt"] {
+		t.Fatalf("expected .gitignore files excluded from autocomplete index, got %+v", names)
 	}
 }
