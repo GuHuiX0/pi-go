@@ -1120,3 +1120,266 @@ func TestWebBashToolPreservesFullMultilineCommand(t *testing.T) {
 		t.Fatalf("bash-ml-1 tool item not found in snapshot: %+v", snap.Items)
 	}
 }
+
+func TestFormatToolMeta(t *testing.T) {
+	cases := []struct {
+		name string
+		meta map[string]any
+		want string
+	}{
+		{
+			name: "bash failed truncated",
+			meta: map[string]any{"exit_code": 2, "duration": "1.25s", "truncated": true},
+			want: "exit 2 · 1.25s · truncated",
+		},
+		{
+			name: "bash ok",
+			meta: map[string]any{"exit_code": 0, "duration": "42ms"},
+			want: "42ms",
+		},
+		{
+			name: "edit single",
+			meta: map[string]any{"edits": 1, "path": "foo.go"},
+			want: "1 edit",
+		},
+		{
+			name: "edit multiple",
+			meta: map[string]any{"edits": 3},
+			want: "3 edits",
+		},
+		{
+			name: "write lines and bytes",
+			meta: map[string]any{"lines": 40, "bytes": 1024},
+			want: "40 lines · 1.0KB",
+		},
+		{
+			name: "read lines truncated",
+			meta: map[string]any{"total_lines": 500, "file_size": int64(20480), "truncated": true},
+			want: "500 lines · truncated",
+		},
+		{
+			name: "empty",
+			meta: nil,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatToolMeta(tc.meta); got != tc.want {
+				t.Fatalf("formatToolMeta(%v) = %q, want %q", tc.meta, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWebBatchAMetadataAndConstraints(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("alpha\nbeta\ngamma\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var callNum atomic.Int32
+	fakeStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		n := callNum.Add(1)
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if n == 1 {
+				// First model turn calls the read-only read tool.
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{FunctionCall: &genai.FunctionCall{
+									ID:   "read-1",
+									Name: "read",
+									Args: map[string]any{"path": "sample.txt"},
+								}},
+							},
+						},
+						FinishReason: genai.FinishReasonStop,
+					}},
+				}, nil)
+				return
+			}
+			// Second model turn stops due to max output tokens ("length").
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content:      genai.NewContentFromText("partial response truncated by limit", genai.RoleModel),
+					FinishReason: genai.FinishReasonMaxTokens,
+				}},
+			}, nil)
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u0, err := store.AppendContent(llm.UserContent("older turn"), "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.AppendCompaction(session.CompactionRecord{
+		Summary:      "Summary of earlier work.",
+		FirstKeptID:  u0.ID,
+		TokensBefore: 12345,
+		Reason:       "auto",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     fakeStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-3-pro-preview",
+	})
+
+	const tok = "ba-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	// 1. Initial snapshot exposes model thinking metadata + persisted compaction reason & FirstKeptID.
+	snapFrame := waitFrame(t, ch, 3*time.Second)
+	var snap SnapshotDTO
+	if err := json.Unmarshal([]byte(snapFrame.Data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var sawPro, sawFlash bool
+	for _, m := range snap.Models {
+		if m.ID == "gemini-3-pro-preview" {
+			sawPro = true
+			if m.ThinkingStyle != "level" || m.AllowDisable {
+				t.Fatalf("unexpected gemini-3-pro-preview constraints: %+v", m)
+			}
+		}
+		if m.ID == "gemini-2.5-flash" {
+			sawFlash = true
+			if m.ThinkingStyle != "budget" || !m.AllowDisable {
+				t.Fatalf("unexpected gemini-2.5-flash constraints: %+v", m)
+			}
+		}
+	}
+	if !sawPro || !sawFlash {
+		t.Fatalf("expected curated Pro and Flash models in snapshot, got %+v", snap.Models)
+	}
+	foundComp := false
+	for _, it := range snap.Items {
+		if it.Kind == "compaction" {
+			foundComp = true
+			if it.CompactFirstKeptID != u0.ID || it.CompactReason != "auto" {
+				t.Fatalf("expected compaction firstKeptId=%q reason=auto, got %+v", u0.ID, it)
+			}
+		}
+	}
+	if !foundComp {
+		t.Fatalf("compaction item missing from initial snapshot: %+v", snap.Items)
+	}
+
+	// 2. Run a prompt that invokes read tool and ends with FinishReasonMaxTokens ("length").
+	body, _ := json.Marshal(map[string]any{"text": "read sample.txt"})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/input", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Origin", "http://"+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/input, got %d", resp.StatusCode)
+	}
+
+	var gotToolMeta string
+	var gotToolReadOnly bool
+	var gotStopReason string
+	started := false
+	idle := false
+	deadline := time.After(5 * time.Second)
+	for !(gotToolMeta != "" && gotStopReason == "length" && idle) {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for Batch A SSE events (meta=%q stopReason=%q idle=%v)", gotToolMeta, gotStopReason, idle)
+		case f := <-ch:
+			switch f.Event {
+			case "tool_end":
+				var te struct {
+					Item ViewItem `json:"item"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &te)
+				if te.Item.ToolName == "read" {
+					gotToolMeta = te.Item.ToolMeta
+					gotToolReadOnly = te.Item.ToolReadOnly
+				}
+			case "assistant_end":
+				var ae struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &ae)
+				if ae.StopReason != "" {
+					gotStopReason = ae.StopReason
+				}
+			case "run_state":
+				var rs RunStateDTO
+				_ = json.Unmarshal([]byte(f.Data), &rs)
+				if rs.Running {
+					started = true
+				} else if started {
+					idle = true
+				}
+			}
+		}
+	}
+	if !gotToolReadOnly || !strings.Contains(gotToolMeta, "lines") {
+		t.Fatalf("expected read tool meta with lines and readOnly=true, got readOnly=%v meta=%q", gotToolReadOnly, gotToolMeta)
+	}
+
+	// 3. Reconnecting SSE replays persisted StopReason=="length" in snapshot.
+	ch2, closeStream2 := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream2()
+	snap2Frame := waitFrame(t, ch2, 3*time.Second)
+	var snap2 SnapshotDTO
+	if err := json.Unmarshal([]byte(snap2Frame.Data), &snap2); err != nil {
+		t.Fatal(err)
+	}
+	sawTruncReplay := false
+	for _, it := range snap2.Items {
+		if it.Kind == "assistant" && it.StopReason == "length" {
+			sawTruncReplay = true
+		}
+	}
+	if !sawTruncReplay {
+		t.Fatalf("expected StopReason=length in reconnected snapshot, got %+v", snap2.Items)
+	}
+
+	// 4. GET /api/sessions exposes Model and CreatedAt on SessionSummaryDTO.
+	sReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions", nil)
+	sReq.Header.Set("Authorization", "Bearer "+tok)
+	sResp, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sBody struct {
+		Sessions []SessionSummaryDTO `json:"sessions"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&sBody)
+	sResp.Body.Close()
+	if len(sBody.Sessions) == 0 || sBody.Sessions[0].Model != "gemini-3-pro-preview" || sBody.Sessions[0].CreatedAt == "" {
+		t.Fatalf("expected Model and CreatedAt in /api/sessions, got %+v", sBody.Sessions)
+	}
+}

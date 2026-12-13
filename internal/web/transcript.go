@@ -8,6 +8,7 @@ import (
 
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
+	"pi-go/internal/fsutil"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
 )
@@ -20,17 +21,19 @@ type ViewItem struct {
 	Kind            string `json:"kind"` // user, assistant, tool, bash, compaction, notice
 
 	// user / assistant / notice
-	Text      string   `json:"text,omitempty"`
-	Images    []string `json:"images,omitempty"`
-	Thought   string   `json:"thought,omitempty"`
-	Streaming bool     `json:"streaming,omitempty"`
-	IsError   bool     `json:"isError,omitempty"`
+	Text       string   `json:"text,omitempty"`
+	Images     []string `json:"images,omitempty"`
+	Thought    string   `json:"thought,omitempty"`
+	StopReason string   `json:"stopReason,omitempty"`
+	Streaming  bool     `json:"streaming,omitempty"`
+	IsError    bool     `json:"isError,omitempty"`
 
 	// tool
 	ToolKey      string `json:"toolKey,omitempty"`
 	ToolName     string `json:"toolName,omitempty"`
 	ToolArg      string `json:"toolArg,omitempty"`
 	ToolCmd      string `json:"toolCmd,omitempty"`
+	ToolMeta     string `json:"toolMeta,omitempty"`
 	ToolOutput   string `json:"toolOutput,omitempty"`
 	ToolDiff     string `json:"toolDiff,omitempty"`
 	ToolDone     bool   `json:"toolDone,omitempty"`
@@ -47,10 +50,12 @@ type ViewItem struct {
 	BashSpill     string `json:"bashSpill,omitempty"`
 
 	// compaction
-	CompactSummary string   `json:"compactSummary,omitempty"`
-	CompactBefore  int      `json:"compactBefore,omitempty"`
-	CompactRead    []string `json:"compactRead,omitempty"`
-	CompactMod     []string `json:"compactMod,omitempty"`
+	CompactSummary     string   `json:"compactSummary,omitempty"`
+	CompactBefore      int      `json:"compactBefore,omitempty"`
+	CompactFirstKeptID string   `json:"compactFirstKeptId,omitempty"`
+	CompactReason      string   `json:"compactReason,omitempty"`
+	CompactRead        []string `json:"compactRead,omitempty"`
+	CompactMod         []string `json:"compactMod,omitempty"`
 }
 
 type liveItem struct {
@@ -189,17 +194,18 @@ func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) appendAssistant(entryID, thought, text string) {
+func (t *webTranscript) appendAssistant(entryID, thought, text, stopReason string) {
 	if thought == "" && text == "" {
 		return
 	}
 	t.items = append(t.items, liveItem{
 		item: ViewItem{
-			ID:      t.nextID(),
-			EntryID: entryID,
-			Kind:    "assistant",
-			Thought: thought,
-			Text:    text,
+			ID:         t.nextID(),
+			EntryID:    entryID,
+			Kind:       "assistant",
+			Thought:    thought,
+			Text:       text,
+			StopReason: stopReason,
 		},
 	})
 }
@@ -218,11 +224,14 @@ func (t *webTranscript) ensureStreamingAssistant() (*liveItem, bool) {
 	return &t.items[len(t.items)-1], true
 }
 
-func (t *webTranscript) finishStreamingAssistant(entryID string) string {
+func (t *webTranscript) finishStreamingAssistant(entryID, stopReason string) string {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "assistant" && t.items[i].item.Streaming {
 			if entryID != "" {
 				t.items[i].item.EntryID = entryID
+			}
+			if stopReason != "" {
+				t.items[i].item.StopReason = stopReason
 			}
 			t.items[i].finishStreaming()
 			return t.items[i].item.ID
@@ -300,7 +309,7 @@ func (t *webTranscript) updateTool(key, output string) (string, bool) {
 	return t.items[idx].item.ID, true
 }
 
-func (t *webTranscript) finishToolByIndex(idx int, output, diff string, isErr bool) *ViewItem {
+func (t *webTranscript) finishToolByIndex(idx int, output, diff, meta string, isErr bool) *ViewItem {
 	if idx < 0 || idx >= len(t.items) {
 		return nil
 	}
@@ -312,6 +321,9 @@ func (t *webTranscript) finishToolByIndex(idx int, output, diff string, isErr bo
 	if diff != "" {
 		it.ToolDiff = diff
 	}
+	if meta != "" {
+		it.ToolMeta = meta
+	}
 	if isErr {
 		it.IsError = true
 	}
@@ -319,7 +331,7 @@ func (t *webTranscript) finishToolByIndex(idx int, output, diff string, isErr bo
 	return it
 }
 
-func (t *webTranscript) finishTool(key, output, diff string, err error) *ViewItem {
+func (t *webTranscript) finishTool(key, output, diff string, meta map[string]any, err error) *ViewItem {
 	idx := t.lookupToolIndex(key)
 	if idx < 0 {
 		return nil
@@ -328,7 +340,54 @@ func (t *webTranscript) finishTool(key, output, diff string, err error) *ViewIte
 	if isErr && output == "" && t.items[idx].item.ToolOutput == "" {
 		output = err.Error()
 	}
-	return t.finishToolByIndex(idx, output, diff, isErr)
+	return t.finishToolByIndex(idx, output, diff, formatToolMeta(meta), isErr)
+}
+
+func formatToolMeta(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	var parts []string
+	if code, ok := metaInt(meta["exit_code"]); ok && code != 0 {
+		parts = append(parts, fmt.Sprintf("exit %d", code))
+	}
+	if dur, ok := meta["duration"].(string); ok && strings.TrimSpace(dur) != "" {
+		parts = append(parts, strings.TrimSpace(dur))
+	}
+	if edits, ok := metaInt(meta["edits"]); ok && edits > 0 {
+		if edits == 1 {
+			parts = append(parts, "1 edit")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d edits", edits))
+		}
+	}
+	if lines, ok := metaInt(meta["lines"]); ok && lines > 0 {
+		parts = append(parts, fmt.Sprintf("%d lines", lines))
+	} else if totalLines, ok := metaInt(meta["total_lines"]); ok && totalLines > 0 {
+		parts = append(parts, fmt.Sprintf("%d lines", totalLines))
+	}
+	if nBytes, ok := metaInt(meta["bytes"]); ok && nBytes > 0 {
+		parts = append(parts, fsutil.FormatSize(nBytes))
+	} else if sz, ok := metaInt(meta["file_size"]); ok && sz > 0 && len(parts) == 0 {
+		parts = append(parts, fsutil.FormatSize(sz))
+	}
+	if trunc, ok := meta["truncated"].(bool); ok && trunc {
+		parts = append(parts, "truncated")
+	}
+	return strings.Join(parts, " · ")
+}
+
+func metaInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs map[string]string) {
@@ -362,7 +421,7 @@ func (t *webTranscript) applyToolResponses(respEntryID string, responses []*gena
 				diff = d
 			}
 		}
-		t.finishToolByIndex(idx, text, diff, isErr)
+		t.finishToolByIndex(idx, text, diff, "", isErr)
 	}
 }
 
@@ -412,18 +471,23 @@ func (t *webTranscript) finishBash(entryID string, rec *session.BashRecord, err 
 	return nil
 }
 
-func (t *webTranscript) appendCompaction(entryID string, rec *session.CompactionRecord) *ViewItem {
+func (t *webTranscript) appendCompaction(entryID, reason string, rec *session.CompactionRecord) *ViewItem {
 	if rec == nil {
 		return nil
 	}
+	if reason == "" {
+		reason = rec.Reason
+	}
 	item := ViewItem{
-		ID:             t.nextID(),
-		EntryID:        entryID,
-		Kind:           "compaction",
-		CompactSummary: rec.Summary,
-		CompactBefore:  rec.TokensBefore,
-		CompactRead:    append([]string(nil), rec.ReadFiles...),
-		CompactMod:     append([]string(nil), rec.ModifiedFiles...),
+		ID:                 t.nextID(),
+		EntryID:            entryID,
+		Kind:               "compaction",
+		CompactSummary:     rec.Summary,
+		CompactBefore:      rec.TokensBefore,
+		CompactFirstKeptID: rec.FirstKeptID,
+		CompactReason:      reason,
+		CompactRead:        append([]string(nil), rec.ReadFiles...),
+		CompactMod:         append([]string(nil), rec.ModifiedFiles...),
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
@@ -466,7 +530,7 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 			}
 			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
 		case genai.RoleModel:
-			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
+			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content), e.StopReason)
 			for _, call := range llm.ContentFunctionCalls(e.Content) {
 				t.startTool(rt, e.ID, call.ID, call, false)
 			}
@@ -477,7 +541,7 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 			t.finishBash(e.ID, e.Bash, nil)
 		}
 	case session.EntryCompaction:
-		t.appendCompaction(e.ID, e.Compaction)
+		t.appendCompaction(e.ID, "", e.Compaction)
 	}
 }
 

@@ -178,10 +178,12 @@
   function closeModal() {
     state.modalOpen = false;
     el.modalBackdrop.classList.add('is-hidden');
+    el.modalBackdrop.querySelector('.modal-input')?.remove();
     el.modalActions.innerHTML = '';
   }
 
-  function openModal({ title, body, warn, buttons }) {
+  function openModal({ title, body, warn, input, buttons }) {
+    el.modalBackdrop.querySelector('.modal-input')?.remove();
     el.modalTitle.textContent = title || '';
     el.modalBody.textContent = body || '';
     if (warn) {
@@ -190,6 +192,26 @@
     } else {
       el.modalWarn.classList.add('is-hidden');
     }
+
+    let inputEl = null;
+    if (input) {
+      inputEl = document.createElement('input');
+      inputEl.type = 'text';
+      inputEl.className = 'modal-input';
+      inputEl.value = input.value || '';
+      inputEl.placeholder = input.placeholder || '';
+      inputEl.autocomplete = 'off';
+      inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const val = inputEl.value;
+          closeModal();
+          if (input.onSubmit) input.onSubmit(val);
+        }
+      });
+      el.modalActions.before(inputEl);
+    }
+
     el.modalActions.innerHTML = '';
     for (const b of buttons || []) {
       const btn = document.createElement('button');
@@ -197,13 +219,18 @@
       btn.className = 'm-btn' + (b.variant ? ' ' + b.variant : '');
       btn.textContent = b.label;
       btn.addEventListener('click', () => {
+        const val = inputEl ? inputEl.value : undefined;
         closeModal();
-        if (b.onClick) b.onClick();
+        if (b.onClick) b.onClick(val);
       });
       el.modalActions.appendChild(btn);
     }
     state.modalOpen = true;
     el.modalBackdrop.classList.remove('is-hidden');
+    if (inputEl) {
+      inputEl.focus();
+      inputEl.select();
+    }
   }
 
   el.modalBackdrop.addEventListener('click', (e) => {
@@ -603,6 +630,25 @@
     }
   }
 
+  function syncAssistantTruncBadge(wrap, item, refs) {
+    const truncated = !item.streaming && item.stopReason === 'length';
+    if (truncated) {
+      if (!refs.truncBadge) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'trunc-badge';
+        btn.textContent = 'Output truncated (max tokens) · Click to continue';
+        btn.title = 'Fill "continue" in composer to resume';
+        btn.addEventListener('click', () => setComposerDraft('continue'));
+        wrap.appendChild(btn);
+        refs.truncBadge = btn;
+      }
+    } else if (refs.truncBadge) {
+      refs.truncBadge.remove();
+      refs.truncBadge = null;
+    }
+  }
+
   function createCard(item) {
     if (item.text) item.text = item.text.replace(/\r\n/g, '\n');
     const wrap = document.createElement('div');
@@ -645,6 +691,7 @@
       syncAssistantThought(item, refs);
       flushIncrementalMarkdown(item, refs);
       refs.caret.classList.toggle('is-hidden', !item.streaming);
+      syncAssistantTruncBadge(wrap, item, refs);
     } else if (item.kind === 'tool') {
       populateToolCard(wrap, item, refs);
     } else if (item.kind === 'bash') {
@@ -656,7 +703,8 @@
       if (item.compactRead?.length) meta.push(`Read: ${item.compactRead.join(', ')}`);
       const head = document.createElement('div');
       head.className = 'compact-head';
-      head.textContent = `Context compacted · ~${fmtTokens(item.compactBefore)} tokens`;
+      const reasonTag = item.compactReason ? ` (${item.compactReason})` : '';
+      head.textContent = `Context compacted${reasonTag} · ~${fmtTokens(item.compactBefore)} tokens`;
       wrap.appendChild(head);
       if (meta.length) {
         const mDiv = document.createElement('div');
@@ -734,12 +782,21 @@
         : `<span class="st-ok">✓</span>`;
 
     const details = document.createElement('details');
-    details.className = 'box-card' + (item.isError ? ' err-card' : '');
+    details.className = 'box-card' + (item.isError ? ' err-card' : '') + (item.toolReadOnly ? ' ro-card' : '');
     details.open = shouldOpen;
+    let metaText = 'running';
+    if (item.toolDone) {
+      const mp = [];
+      if (item.toolDiff) mp.push('diff');
+      else if (item.isError && (!item.toolMeta || !item.toolMeta.startsWith('exit '))) mp.push('error');
+      if (item.toolMeta) mp.push(item.toolMeta);
+      metaText = mp.join(' · ');
+    }
+    const roTag = item.toolReadOnly ? `<span class="ro-tag" title="Read-only tool">ro</span>` : '';
     details.innerHTML =
       `<summary>${ICON_CHEV}${statusHtml}<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
       `<span class="tool-arg" title="${escHtml(item.toolCmd || item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
-      `<span class="meta-tag">${item.toolDiff ? 'diff' : item.toolDone ? (item.isError ? 'error' : '') : 'running'}</span></summary>`;
+      `${roTag}<span class="meta-tag">${escHtml(metaText)}</span></summary>`;
 
     const body = document.createElement('div');
     body.className = 'box-body';
@@ -843,7 +900,42 @@
     const rec = createCard(item);
     state.items.set(item.id, rec);
     el.transcript.appendChild(rec.node);
+    if (item.kind === 'compaction') applyCompactedStyling();
     scrollToBottom(false);
+  }
+
+  function applyCompactedStyling() {
+    const all = allTranscriptItems();
+    let lastCompactIdx = -1;
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i].kind === 'compaction') {
+        lastCompactIdx = i;
+        break;
+      }
+    }
+    if (lastCompactIdx < 0) {
+      for (const rec of state.items.values()) {
+        rec.node.classList.remove('is-compacted');
+      }
+      return;
+    }
+    const comp = all[lastCompactIdx];
+    let boundaryIdx = lastCompactIdx;
+    if (comp.compactFirstKeptId) {
+      const keptIdx = all.findIndex(
+        (it) => it.entryId === comp.compactFirstKeptId || it.responseEntryId === comp.compactFirstKeptId
+      );
+      if (keptIdx >= 0 && keptIdx < lastCompactIdx) {
+        boundaryIdx = keptIdx;
+      }
+    }
+    const compactedIds = new Set();
+    for (let i = 0; i < boundaryIdx; i++) {
+      compactedIds.add(all[i].id);
+    }
+    for (const [id, rec] of state.items) {
+      rec.node.classList.toggle('is-compacted', compactedIds.has(id));
+    }
   }
 
   function scheduleAssistantFlush(id) {
@@ -871,6 +963,55 @@
 
   // --- Stats, RunState & Snapshot ---
 
+  function lookupModelInfo(modelId) {
+    const id = String(modelId || '').trim();
+    const found = state.models.find((m) => m.id.toLowerCase() === id.toLowerCase());
+    if (found) return found;
+    const lower = id.toLowerCase();
+    let thinkingStyle = 'budget';
+    if (lower.includes('gemini-3') || lower.includes('gemini-4')) thinkingStyle = 'level';
+    else if (lower.includes('gemini-2.0') || lower.includes('gemini-1.5')) thinkingStyle = 'none';
+    return {
+      id,
+      description: 'Custom Gemini model',
+      contextWindow: 1048576,
+      thinkingStyle,
+      allowDisable: !lower.includes('pro'),
+    };
+  }
+
+  function syncThinkingOptions(modelId) {
+    const info = lookupModelInfo(modelId);
+    el.modelSelect.title = info.description
+      ? `${info.description} · ${fmtTokens(info.contextWindow)} ctx`
+      : (modelId || 'Gemini model');
+
+    const noThinking = info.thinkingStyle === 'none';
+    for (const opt of el.thinkingSelect.options) {
+      opt.disabled = false;
+      if (opt.value === 'off' && !info.allowDisable && !noThinking) {
+        opt.disabled = true;
+        opt.textContent = 'think:off (n/a)';
+      } else if (opt.value === 'minimal' && info.thinkingStyle === 'level' && !info.allowDisable) {
+        opt.textContent = 'think:minimal (→low)';
+      } else {
+        opt.textContent = `think:${opt.value}`;
+      }
+    }
+    el.thinkingSelect.disabled = Boolean(state.runState.running) || noThinking;
+    el.thinkingSelect.title = noThinking
+      ? 'Thinking config is not used by this model'
+      : (!info.allowDisable ? 'Thinking effort (Pro models cannot fully disable thinking)' : 'Thinking effort');
+  }
+
+  function shortModel(model) {
+    if (!model) return '';
+    return String(model)
+      .replace(/^models\//i, '')
+      .replace(/^gemini-/i, '')
+      .replace(/-preview$/i, '');
+  }
+
   function applyStats(st) {
     if (!st) return;
     state.stats = st;
@@ -879,6 +1020,13 @@
     el.tbSess.textContent = st.ephemeral
       ? 'ephemeral'
       : (st.sessionId ? `#${st.sessionId}` : '');
+    if (!st.ephemeral && st.sessionPath) {
+      el.tbSess.classList.add('copyable');
+      el.tbSess.title = `${st.sessionPath} (${st.entryCount || 0} entries) — click to copy path`;
+    } else {
+      el.tbSess.classList.remove('copyable');
+      el.tbSess.title = st.ephemeral ? 'Ephemeral session (not saved to disk)' : '';
+    }
     if (st.parentId) {
       el.tbParent.textContent = `↳ #${st.parentId}`;
       el.tbParent.title = `Branched from session ${st.parentId} — click to open parent`;
@@ -896,10 +1044,27 @@
     el.ctxChip.title = `Context: ${fmtTokens(st.contextTokens)} / ${fmtTokens(st.contextWindow)} (${pctNum.toFixed(1)}%)`;
 
     const u = st.totalUsage || {};
-    el.sbUsage.textContent = `${fmtTokens(u.totalTokens)} tok · in ${fmtTokens(u.inputTokens)} · out ${fmtTokens(u.outputTokens)}`;
+    const usageParts = [
+      `${fmtTokens(u.totalTokens)} tok`,
+      `in ${fmtTokens(u.inputTokens)}`,
+      `out ${fmtTokens(u.outputTokens)}`,
+    ];
+    if (u.thoughtTokens > 0) usageParts.push(`th ${fmtTokens(u.thoughtTokens)}`);
+    if (u.cachedTokens > 0) {
+      const cachePct = u.inputTokens > 0 ? Math.round((u.cachedTokens * 100) / u.inputTokens) : 0;
+      usageParts.push(cachePct > 0 ? `cache ${cachePct}%` : `cache ${fmtTokens(u.cachedTokens)}`);
+    }
+    el.sbUsage.textContent = usageParts.join(' · ');
+    el.sbUsage.title =
+      `Total: ${(u.totalTokens || 0).toLocaleString()}\n` +
+      `Input: ${(u.inputTokens || 0).toLocaleString()}` +
+      (u.cachedTokens > 0 ? ` (${(u.cachedTokens || 0).toLocaleString()} cached)` : '') + '\n' +
+      `Output: ${(u.outputTokens || 0).toLocaleString()}` +
+      (u.thoughtTokens > 0 ? `\nThoughts: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
 
     syncSelectValue(el.modelSelect, st.model);
     syncSelectValue(el.thinkingSelect, st.thinkingLevel);
+    syncThinkingOptions(st.model);
   }
 
   function syncSelectValue(sel, val) {
@@ -908,7 +1073,9 @@
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = val;
-      sel.appendChild(opt);
+      const customOpt = sel.querySelector('option[value="__custom__"]');
+      if (customOpt) sel.insertBefore(opt, customOpt);
+      else sel.appendChild(opt);
     }
     sel.value = val;
   }
@@ -944,13 +1111,15 @@
 
     el.runBanner.classList.toggle('show', busy);
     el.modelSelect.disabled = busy;
-    el.thinkingSelect.disabled = busy;
+    el.thinkingSelect.disabled = busy || lookupModelInfo(state.stats?.model).thinkingStyle === 'none';
     el.btnUndo.disabled = busy;
     el.btnFork.disabled = busy;
     el.btnCompact.disabled = busy;
     el.btnNew.disabled = busy;
     el.composer.placeholder = busy
-      ? 'Steer while running (Enter to queue, Esc to stop)...'
+      ? (state.runState.runningPrompt
+        ? 'Steer while running (Enter to steer, Esc to stop)...'
+        : 'Queue follow-up message (runs after current task)...')
       : 'Ask anything, /help, !cmd, @file...';
     renderRunBannerText();
     syncRunTimer(busy);
@@ -1013,6 +1182,7 @@
       el.transcript.prepend(frag);
     }
     renderOlderBanner();
+    applyCompactedStyling();
 
     el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
   }
@@ -1023,9 +1193,14 @@
     state.commands = snap.commands || [];
     state.tools = snap.tools || [];
 
-    el.modelSelect.innerHTML = state.models
-      .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.id)}</option>`)
-      .join('');
+    el.modelSelect.innerHTML =
+      state.models
+        .map((m) => {
+          const tip = `${m.description || m.id} (${fmtTokens(m.contextWindow)} ctx)`;
+          return `<option value="${escHtml(m.id)}" title="${escHtml(tip)}">${escHtml(m.id)}</option>`;
+        })
+        .join('') +
+      `<option value="__custom__">Custom model ID...</option>`;
     el.thinkingSelect.innerHTML = state.thinkingLevels
       .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
       .join('');
@@ -1059,6 +1234,7 @@
         frag.appendChild(rec.node);
       }
       el.transcript.appendChild(frag);
+      applyCompactedStyling();
       scrollToBottom(true);
     }
 
@@ -1108,6 +1284,7 @@
       el.transcript.prepend(frag);
     }
     renderOlderBanner();
+    applyCompactedStyling();
     el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
     return state.items.get(itemId) || null;
   }
@@ -1395,7 +1572,16 @@
     sub.className = 'sess-sub';
     const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
     const dateShort = (s.updatedAt || '').slice(5);
-    sub.innerHTML = `<span>${escHtml(s.id)}</span><span>${escHtml(dateShort)} · ${count}</span>`;
+    const modelTag = shortModel(s.model);
+    const leftText = modelTag ? `${s.id} · ${modelTag}` : s.id;
+    sub.innerHTML = `<span class="sess-sub-left">${escHtml(leftText)}</span><span class="sess-sub-right">${escHtml(dateShort)} · ${count}</span>`;
+
+    const tipLines = [s.title || s.preview || s.id];
+    if (s.model) tipLines.push(`Model: ${s.model}`);
+    if (s.createdAt) tipLines.push(`Created: ${s.createdAt}`);
+    if (s.updatedAt) tipLines.push(`Updated: ${s.updatedAt}`);
+    if (s.path) tipLines.push(s.path);
+    row.title = tipLines.join('\n');
 
     row.append(head, sub);
     row.addEventListener('click', async () => {
@@ -1470,6 +1656,7 @@
       list = list.filter((s) =>
         (s.title || '').toLowerCase().includes(q) ||
         (s.preview || '').toLowerCase().includes(q) ||
+        (s.model || '').toLowerCase().includes(q) ||
         (s.id || '').toLowerCase().includes(q)
       );
     }
@@ -1525,6 +1712,12 @@
     el.sbSearch.focus();
   });
 
+  el.tbSess.addEventListener('click', () => {
+    const p = state.stats?.sessionPath;
+    if (!p || state.stats?.ephemeral) return;
+    navigator.clipboard?.writeText(p).then(() => showToast('Copied session path'));
+  });
+
   el.tbParent.addEventListener('click', async () => {
     const pid = state.stats?.parentId;
     if (!pid || state.runState.running) return;
@@ -1574,6 +1767,7 @@
 
   async function submitInput(rawText, pendingImgs) {
     try {
+      let data;
       if (pendingImgs && pendingImgs.length > 0) {
         const fd = new FormData();
         fd.append('text', rawText);
@@ -1585,15 +1779,15 @@
           credentials: 'same-origin',
           body: fd,
         });
-        const data = await res.json().catch(() => ({}));
+        data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       } else {
-        await apiPost('/api/input', { text: rawText });
+        data = await apiPost('/api/input', { text: rawText });
       }
-      return true;
+      return { ok: true, status: data?.status || 'ok' };
     } catch (err) {
       showToast(err.message);
-      return false;
+      return { ok: false, status: 'error' };
     }
   }
 
@@ -1676,16 +1870,18 @@
       scheduleAssistantFlush(id);
     });
     es.addEventListener('assistant_end', (e) => {
-      const { id, entryId } = JSON.parse(e.data);
+      const { id, entryId, stopReason } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.streaming = false;
       if (entryId) rec.item.entryId = entryId;
+      if (stopReason) rec.item.stopReason = stopReason;
       rec.refs.dirtyThought = false;
       rec.refs.dirtyText = false;
       syncAssistantThought(rec.item, rec.refs);
       flushIncrementalMarkdown(rec.item, rec.refs);
       if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
+      syncAssistantTruncBadge(rec.node, rec.item, rec.refs);
       attachCardActions(rec.node, rec.item);
       scrollToBottom(false);
     });
@@ -1774,15 +1970,42 @@
 
   // --- Controls ---
 
-  el.modelSelect.addEventListener('change', async () => {
-    const prev = state.stats?.model;
+  async function switchToModel(modelId, prev) {
+    const id = String(modelId || '').trim();
+    if (!id) {
+      if (prev) syncSelectValue(el.modelSelect, prev);
+      return;
+    }
     try {
-      await apiPost('/api/config', { model: el.modelSelect.value });
-      showToast(`Model: ${el.modelSelect.value}`);
+      await apiPost('/api/config', { model: id });
+      showToast(`Model: ${id}`);
     } catch (err) {
       if (prev) syncSelectValue(el.modelSelect, prev);
       showToast(err.message);
     }
+  }
+
+  el.modelSelect.addEventListener('change', async () => {
+    const prev = state.stats?.model;
+    const chosen = el.modelSelect.value;
+    if (chosen === '__custom__') {
+      if (prev) syncSelectValue(el.modelSelect, prev);
+      openModal({
+        title: 'Custom Gemini model',
+        body: 'Enter any Gemini model ID (e.g. gemini-2.5-pro-preview-06-05 or a fine-tuned model ID).',
+        input: {
+          value: prev || '',
+          placeholder: 'gemini-...',
+          onSubmit: (val) => switchToModel(val, prev),
+        },
+        buttons: [
+          { label: 'Cancel' },
+          { label: 'Switch', variant: 'primary', onClick: (val) => switchToModel(val, prev) },
+        ],
+      });
+      return;
+    }
+    await switchToModel(chosen, prev);
   });
   el.thinkingSelect.addEventListener('change', async () => {
     const prev = state.stats?.thinkingLevel;
@@ -1947,7 +2170,12 @@
         const q = before.slice(1).toLowerCase();
         const items = state.commands
           .filter((c) => !q || c.name.startsWith(q))
-          .map((c) => ({ label: '/' + c.name, desc: c.description, insert: '/' + c.name, addSpace: Boolean(c.hasArgs) }));
+          .map((c) => ({
+            label: c.usage || ('/' + c.name),
+            desc: c.description,
+            insert: '/' + c.name,
+            addSpace: Boolean(c.hasArgs),
+          }));
         state.ac = { open: items.length > 0, items, selected: 0, start: 0, end: pos };
         renderAC();
         return;
@@ -1961,7 +2189,12 @@
         if (cmd === 'model') {
           items = state.models
             .filter((m) => !q || m.id.toLowerCase().includes(q))
-            .map((m) => ({ label: m.id, desc: m.description, insert: m.id, addSpace: false }));
+            .map((m) => ({
+              label: m.id,
+              desc: m.contextWindow ? `${m.description} (${fmtTokens(m.contextWindow)})` : m.description,
+              insert: m.id,
+              addSpace: false,
+            }));
         } else if (cmd === 'thinking') {
           items = state.thinkingLevels
             .filter((l) => !q || l.startsWith(q))
@@ -2016,7 +2249,9 @@
   function updateSendBtn() {
     const hasContent = Boolean(el.composer.value.trim() || state.pendingImages.length);
     el.sendBtn.classList.toggle('muted', !hasContent);
-    el.sendBtn.title = state.runState.running ? 'Queue steering (Enter)' : 'Send (Enter)';
+    el.sendBtn.title = state.runState.running
+      ? (state.runState.runningPrompt ? 'Queue steering (Enter)' : 'Queue follow-up (Enter)')
+      : 'Send (Enter)';
   }
 
   async function doSend() {
@@ -2037,15 +2272,16 @@
     updateSendBtn();
     state.followTail = true;
 
-    const ok = await submitInput(text, savedImgs);
+    const res = await submitInput(text, savedImgs);
     state.submitting = false;
-    if (!ok) {
-      // Restore composer draft + attachments (keeping ObjectURLs alive) on transient errors.
+    if (!res.ok || res.status === 'busy') {
+      // Restore composer draft + attachments (keeping ObjectURLs alive) on errors or busy rejection.
       el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
       state.pendingImages = [...savedImgs, ...state.pendingImages];
       renderPendingImages();
       autoSizeComposer();
       updateSendBtn();
+      el.composer.focus();
       return;
     }
     revokeImages(savedImgs);

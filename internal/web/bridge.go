@@ -230,8 +230,12 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		}
 
 	case agent.EventAssistantEnd:
-		if id := s.transcript.finishStreamingAssistant(ev.EntryID); id != "" {
-			s.broadcastLocked("assistant_end", map[string]any{"id": id, "entryId": ev.EntryID})
+		if id := s.transcript.finishStreamingAssistant(ev.EntryID, ev.StopReason); id != "" {
+			s.broadcastLocked("assistant_end", map[string]any{
+				"id":         id,
+				"entryId":    ev.EntryID,
+				"stopReason": ev.StopReason,
+			})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 
@@ -251,11 +255,13 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 
 	case agent.EventToolEnd:
 		var output, diff string
+		var meta map[string]any
 		if ev.ToolResult != nil {
 			output = ev.ToolResult.Output
 			diff = ev.ToolResult.Diff
+			meta = ev.ToolResult.Meta
 		}
-		if item := s.transcript.finishTool(ev.CallKey, output, diff, ev.Err); item != nil {
+		if item := s.transcript.finishTool(ev.CallKey, output, diff, meta, ev.Err); item != nil {
 			s.broadcastLocked("tool_end", map[string]any{"item": *item})
 		}
 		s.runLabel = s.transcript.activeToolsSummary("")
@@ -290,7 +296,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 			if item := s.transcript.appendNotice("Compaction failed: "+ev.Err.Error(), true); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
-		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Compaction); item != nil {
+		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Reason, ev.Compaction); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
@@ -323,7 +329,7 @@ func (s *Server) finishRunLocked(err error) {
 	errShown := s.runErrorShown
 	s.runErrorShown = false
 
-	if id := s.transcript.finishStreamingAssistant(""); id != "" {
+	if id := s.transcript.finishStreamingAssistant("", ""); id != "" {
 		s.broadcastLocked("assistant_end", map[string]any{"id": id})
 	}
 	s.rt.ClearSteering()
@@ -434,10 +440,16 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
 func (s *Server) buildSnapshotLocked() SnapshotDTO {
 	models := make([]ModelDTO, len(llm.DefaultGeminiModels))
 	for i, m := range llm.DefaultGeminiModels {
+		style := "budget"
+		if m.ThinkingStyle == llm.ThinkingStyleLevel {
+			style = "level"
+		}
 		models[i] = ModelDTO{
 			ID:            m.ID,
 			Description:   m.Description,
 			ContextWindow: m.ContextWindow,
+			ThinkingStyle: style,
+			AllowDisable:  m.AllowDisable,
 		}
 	}
 	levels := make([]string, len(llm.ValidThinkingLevels))

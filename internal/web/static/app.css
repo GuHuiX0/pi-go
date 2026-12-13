@@ -309,10 +309,21 @@ aside.sidebar.collapsed {
 .sess-sub {
   display: flex;
   justify-content: space-between;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   font-size: 11px;
   color: var(--text-muted);
   font-family: var(--mono);
+}
+.sess-sub-left {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.sess-sub-right {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .search-group {
   display: flex;
@@ -383,10 +394,9 @@ aside.sidebar.collapsed {
 .sb-usage {
   font-family: var(--mono);
   font-size: 11px;
+  line-height: 1.45;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-word;
 }
 
 /* Icon buttons */
@@ -470,6 +480,16 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
   font-size: 11.5px;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+.tb-sess.copyable {
+  cursor: pointer;
+  border-radius: 5px;
+  padding: 1px 5px;
+  transition: background 0.12s, color 0.12s;
+}
+.tb-sess.copyable:hover {
+  background: var(--surface-hover);
+  color: var(--text);
 }
 .parent-pill {
   border: 1px solid var(--border);
@@ -704,6 +724,14 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
   outline-offset: 4px;
   border-radius: 12px;
 }
+.is-compacted {
+  opacity: 0.46;
+  transition: opacity 0.15s ease;
+}
+.is-compacted:hover,
+.is-compacted:focus-within {
+  opacity: 0.94;
+}
 .card-actions {
   position: absolute;
   top: -12px;
@@ -927,6 +955,25 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
   margin-top: 2px;
   animation: pulse-caret 1s ease-in-out infinite;
 }
+.trunc-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--amber);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.trunc-badge:hover {
+  background: rgba(251, 191, 36, 0.15);
+  border-color: var(--amber);
+}
 @keyframes pulse-caret {
   0%, 100% { opacity: 0.25; transform: scale(0.85); }
   50% { opacity: 0.9; transform: scale(1); }
@@ -965,6 +1012,16 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
 .st-err { color: var(--red); }
 .st-run { color: var(--amber); }
 .tool-name { color: var(--text); font-weight: 600; flex-shrink: 0; }
+details.box-card.ro-card > summary .tool-name { color: var(--text-secondary); font-weight: 500; }
+.ro-tag {
+  font-size: 10px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
 .bash-tag { color: var(--amber); font-weight: 600; flex-shrink: 0; }
 .tool-arg {
   color: var(--text-secondary);
@@ -1334,6 +1391,10 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
   background: var(--surface-elevated);
   color: var(--text);
 }
+.ac-item > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .ac-desc {
   font-family: var(--sans);
   color: var(--text-muted);
@@ -1386,6 +1447,19 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
   font-size: 12px;
   line-height: 1.45;
 }
+.modal-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+.modal-input:focus { border-color: var(--focus); }
 .modal-actions {
   display: flex;
   justify-content: flex-end;

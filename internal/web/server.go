@@ -79,6 +79,8 @@ type ModelDTO struct {
 	ID            string `json:"id"`
 	Description   string `json:"description"`
 	ContextWindow int    `json:"contextWindow"`
+	ThinkingStyle string `json:"thinkingStyle,omitempty"`
+	AllowDisable  bool   `json:"allowDisable"`
 }
 
 // RunStateDTO describes active generation/tool execution and steering queues.
@@ -110,6 +112,8 @@ type SessionSummaryDTO struct {
 	Pinned       bool   `json:"pinned,omitempty"`
 	ParentID     string `json:"parentId,omitempty"`
 	BranchFromID string `json:"branchFromId,omitempty"`
+	Model        string `json:"model,omitempty"`
+	CreatedAt    string `json:"createdAt,omitempty"`
 	UpdatedAt    string `json:"updatedAt"`
 	MessageCount int    `json:"messageCount"`
 	FileSize     int64  `json:"fileSize"`
@@ -741,6 +745,10 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryDTO {
+	createdAt := ""
+	if !item.CreatedAt.IsZero() {
+		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
+	}
 	return SessionSummaryDTO{
 		ID:           item.ID,
 		Path:         item.Path,
@@ -748,6 +756,8 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
 		Pinned:       item.Pinned,
 		ParentID:     item.ParentID,
 		BranchFromID: item.BranchFromID,
+		Model:        item.Model,
+		CreatedAt:    createdAt,
 		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
 		MessageCount: item.MessageCount,
 		FileSize:     item.FileSize,

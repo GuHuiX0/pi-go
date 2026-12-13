@@ -63,6 +63,7 @@ const (
 type Event struct {
 	Kind               EventKind
 	EntryID            string
+	StopReason         string
 	Delta              string
 	CallKey            string
 	FunctionCall       *genai.FunctionCall
@@ -628,7 +629,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
 				entry, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, Content: partial})
+				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, StopReason: turnRes.StopReason, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -643,7 +644,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 				send(Event{Kind: EventError, Err: perr})
 				return perr
 			}
-			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, Content: turnRes.Content})
+			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, StopReason: turnRes.StopReason, Content: turnRes.Content})
 		}
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
@@ -875,6 +876,7 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
 	}
+	rec.Reason = reason
 	compEntry, perr := store.AppendCompaction(rec)
 	if perr != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})

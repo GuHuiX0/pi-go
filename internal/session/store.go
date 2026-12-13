@@ -76,6 +76,7 @@ type CompactionRecord struct {
 	Summary       string   `json:"summary"`
 	FirstKeptID   string   `json:"first_kept_id,omitempty"`
 	TokensBefore  int      `json:"tokens_before"`
+	Reason        string   `json:"reason,omitempty"`
 	ReadFiles     []string `json:"read_files,omitempty"`
 	ModifiedFiles []string `json:"modified_files,omitempty"`
 }
