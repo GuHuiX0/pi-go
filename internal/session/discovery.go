@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/genai"
@@ -22,7 +23,43 @@ import (
 const (
 	sessionSummaryFullScanMaxBytes = 128 * 1024
 	sessionSummarySampleBytes      = 64 * 1024
+	maxSummaryCacheEntries         = 512
 )
+
+type cachedSessionSummary struct {
+	size        int64
+	modTimeNano int64
+	summary     SessionSummary
+}
+
+var (
+	summaryCacheMu sync.RWMutex
+	summaryCache   = make(map[string]cachedSessionSummary)
+)
+
+func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary {
+	modNano := modTime.UnixNano()
+	summaryCacheMu.RLock()
+	if hit, ok := summaryCache[path]; ok && hit.size == size && hit.modTimeNano == modNano {
+		summaryCacheMu.RUnlock()
+		return hit.summary
+	}
+	summaryCacheMu.RUnlock()
+
+	sum := summarizeSessionFile(path, size, modTime)
+
+	summaryCacheMu.Lock()
+	if len(summaryCache) >= maxSummaryCacheEntries {
+		clear(summaryCache)
+	}
+	summaryCache[path] = cachedSessionSummary{
+		size:        size,
+		modTimeNano: modNano,
+		summary:     sum,
+	}
+	summaryCacheMu.Unlock()
+	return sum
+}
 
 // DefaultSessionsRoot returns ~/.pi-go/sessions.
 func DefaultSessionsRoot() (string, error) {
@@ -194,7 +231,7 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, summarizeSessionFile(fullPath, info.Size(), info.ModTime()))
+		out = append(out, getCachedSummary(fullPath, info.Size(), info.ModTime()))
 	}
 
 	sort.Slice(out, func(i, j int) bool {

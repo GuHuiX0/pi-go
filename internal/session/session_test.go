@@ -578,3 +578,51 @@ func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
 		t.Fatalf("expected missing attachment placeholder, got %+v", p1)
 	}
 }
+
+func TestForEachEntryAndListSessionsSummaryCache(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	s, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendContent(llm.UserContent("first prompt"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendContent(genai.NewContentFromText("first reply", genai.RoleModel), "gemini-2.5-pro", "stop", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ForEachEntry visits all entries in order and respects early stop.
+	var visited []EntryType
+	s.ForEachEntry(func(e Entry) bool {
+		visited = append(visited, e.Type)
+		return true
+	})
+	if len(visited) != 2 || visited[0] != EntryContent || visited[1] != EntryContent {
+		t.Fatalf("unexpected ForEachEntry visit sequence: %v", visited)
+	}
+	count := 0
+	s.ForEachEntry(func(e Entry) bool {
+		count++
+		return false
+	})
+	if count != 1 {
+		t.Fatalf("expected ForEachEntry early stop at 1, got %d", count)
+	}
+
+	// Verify ListSessions populates cache and refreshes automatically when the file grows.
+	list1, err := ListSessions(dir, sessDir)
+	if err != nil || len(list1) != 1 || list1[0].MessageCount != 2 || list1[0].Preview != "first prompt" {
+		t.Fatalf("unexpected first ListSessions result: %+v (err=%v)", list1, err)
+	}
+
+	if _, err := s.AppendContent(llm.UserContent("second prompt"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	list2, err := ListSessions(dir, sessDir)
+	if err != nil || len(list2) != 1 || list2[0].MessageCount != 3 {
+		t.Fatalf("expected cache invalidation on append (3 msgs), got %+v (err=%v)", list2, err)
+	}
+}

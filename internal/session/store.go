@@ -250,6 +250,22 @@ func (s *Store) Entries() []Entry {
 	return cp
 }
 
+// ForEachEntry visits each stored entry in order under a read lock without deep-cloning.
+// Callers must treat the visited Entry and its nested pointers as strictly read-only
+// and must not call back into mutating Store methods during iteration.
+func (s *Store) ForEachEntry(fn func(Entry) bool) {
+	if fn == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.entries {
+		if !fn(e) {
+			return
+		}
+	}
+}
+
 func cloneEntry(e Entry) Entry {
 	cp := e
 	if e.Content != nil {
