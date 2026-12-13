@@ -22,9 +22,9 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             JSONL store, /fork, /undo, single-copy API context view
+│   ├── store.go             JSONL store, /fork, /undo, ForEachEntry, single-copy API context view
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
-│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, head/tail session summaries
+│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached head/tail session summaries
 │   └── compaction.go        Zero-alloc token estimation, turn-safe cut points, file tracking, checkpointing
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
@@ -34,11 +34,12 @@ internal/
 │   ├── attachments.go       @image.{png,jpg,webp,gif} + uploaded image InlineData builder
 │   └── fileindex.go         .gitignore-aware stale-while-revalidate workspace file index
 └── web/                     Layer 6: Local HTTP/SSE server & embedded minimalist WebUI
-    ├── server.go            Loopback-only HTTP/SSE server, per-port token cookie, Host/Origin checks, panic recovery
-    ├── transcript.go        Atomic live/replay snapshot builder for SSE tabs & reloads
+    ├── server.go            Loopback-only HTTP/SSE server, per-port token cookie, multipart input, strict CSP
+    ├── bridge.go            Lock-lean run orchestration, SSE broadcast, steering & draft/image restore
+    ├── transcript.go        Atomic live/replay snapshot builder with interrupted-tool detection
     ├── browser.go           Cross-platform default browser launcher
-    ├── embed.go             go:embed static/index.html
-    └── static/index.html    Single-file Light/Dark WebUI (SSE streaming, Markdown tables, diffs, Ctrl+V images, @file)
+    ├── embed.go             go:embed static/*
+    └── static/              Zero-build frontend (index.html, app.css, app.js: O(1) streaming MD, lazy DOM, windowed history)
 ```
 
 ## Quick Start
