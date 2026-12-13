@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 )
@@ -298,5 +299,90 @@ func TestIsContextOverflowChecksAPIErrorFirst(t *testing.T) {
 	// Non-APIError fallback still matches plain error text.
 	if !IsContextOverflow(errors.New("request payload size exceeds limit")) {
 		t.Fatalf("expected plain overflow error string fallback to match")
+	}
+}
+
+func TestCollectPreDeltaTransientRetryAndBuilderFlushOnError(t *testing.T) {
+	origSleep := collectSleep
+	origBase := collectBaseDelay
+	collectSleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	collectBaseDelay = time.Millisecond
+	defer func() {
+		collectSleep = origSleep
+		collectBaseDelay = origBase
+	}()
+
+	// 1. Transient 503 and 429 before any delta is emitted -> retries and succeeds cleanly.
+	attempts := 0
+	mockRetryOK := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		attempts++
+		cur := attempts
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			switch cur {
+			case 1:
+				yield(nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE", Message: "overloaded"})
+			case 2:
+				yield(nil, genai.APIError{Code: http.StatusTooManyRequests, Status: "RESOURCE_EXHAUSTED", Message: "rate limit"})
+			default:
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("recovered", genai.RoleModel),
+					}},
+				}, nil)
+			}
+		}
+	}
+	res, err := Collect(context.Background(), mockRetryOK, "gemini-2.5-pro", nil, nil, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("expected transient pre-delta errors to retry and succeed, got %v", err)
+	}
+	if attempts != 3 || ContentText(res.Content) != "recovered" {
+		t.Fatalf("unexpected retry result: attempts=%d text=%q", attempts, ContentText(res.Content))
+	}
+
+	// 2. Transient 503 AFTER a text delta has been emitted -> MUST NOT retry (avoids duplicate deltas),
+	// and strings.Builder MUST flush partial text into res.Content before returning.
+	attempts2 := 0
+	mockMidStreamFail := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		attempts2++
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content: genai.NewContentFromText("partial-", genai.RoleModel),
+				}},
+			}, nil)
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content: genai.NewContentFromText("reply", genai.RoleModel),
+				}},
+			}, nil)
+			yield(nil, genai.APIError{Code: http.StatusServiceUnavailable, Status: "UNAVAILABLE", Message: "drop"})
+		}
+	}
+	res2, err2 := Collect(context.Background(), mockMidStreamFail, "gemini-2.5-pro", nil, nil, StreamCallbacks{})
+	if err2 == nil {
+		t.Fatalf("expected mid-stream 503 to return error")
+	}
+	if attempts2 != 1 {
+		t.Fatalf("must not retry after partial delta was emitted, got %d attempts", attempts2)
+	}
+	if ContentText(res2.Content) != "partial-reply" {
+		t.Fatalf("expected strings.Builder flushed on mid-stream error, got %q", ContentText(res2.Content))
+	}
+
+	// 3. Non-transient 400 error -> no retry.
+	attempts3 := 0
+	mockBadReq := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		attempts3++
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			yield(nil, genai.APIError{Code: http.StatusBadRequest, Status: "INVALID_ARGUMENT", Message: "bad request"})
+		}
+	}
+	if _, err := Collect(context.Background(), mockBadReq, "gemini-2.5-pro", nil, nil, StreamCallbacks{}); err == nil {
+		t.Fatalf("expected 400 error")
+	}
+	if attempts3 != 1 {
+		t.Fatalf("expected no retry on 400, got %d attempts", attempts3)
 	}
 }

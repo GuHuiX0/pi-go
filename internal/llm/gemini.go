@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"math/rand/v2"
 	"net/http"
 	"strings"
+	"time"
 
 	"google.golang.org/genai"
 )
@@ -89,8 +91,15 @@ type StreamCallbacks struct {
 	OnUsage   func(usage Usage)
 }
 
+var (
+	collectMaxRetries = 3
+	collectBaseDelay  = 500 * time.Millisecond
+	collectSleep      = sleepWithContext
+)
+
 // Collect consumes a Gemini GenerateContentStream, emits live deltas, and assembles a single
 // native *genai.Content with all parts and ThoughtSignatures preserved verbatim.
+// Transient API errors (429/502/503/504) before any delta is emitted are retried with jittered backoff.
 func Collect(
 	ctx context.Context,
 	stream StreamFunc,
@@ -99,39 +108,75 @@ func Collect(
 	cfg *genai.GenerateContentConfig,
 	cb StreamCallbacks,
 ) (TurnResult, error) {
+	for attempt := 0; ; attempt++ {
+		res, emitted, err := collectOnce(ctx, stream, model, contents, cfg, cb)
+		if err == nil || emitted || ctx.Err() != nil || attempt >= collectMaxRetries || !isTransientAPIError(err) {
+			return res, err
+		}
+		if serr := collectSleep(ctx, jitteredBackoff(collectBaseDelay, attempt)); serr != nil {
+			res.StopReason = "aborted"
+			return res, serr
+		}
+	}
+}
+
+func collectOnce(
+	ctx context.Context,
+	stream StreamFunc,
+	model string,
+	contents []*genai.Content,
+	cfg *genai.GenerateContentConfig,
+	cb StreamCallbacks,
+) (TurnResult, bool, error) {
 	res := TurnResult{
 		Content: &genai.Content{Role: genai.RoleModel},
 	}
+
+	var (
+		activePart *genai.Part
+		activeBuf  strings.Builder
+		emitted    bool
+	)
+	flushPart := func() {
+		if activePart != nil {
+			activePart.Text = activeBuf.String()
+			activeBuf.Reset()
+			activePart = nil
+		}
+	}
+	defer flushPart()
 
 	appendTextLike := func(thought bool, text string, sig []byte) {
 		if text == "" && len(sig) == 0 {
 			return
 		}
-		if n := len(res.Content.Parts); n > 0 {
-			last := res.Content.Parts[n-1]
-			if last.FunctionCall == nil && last.FunctionResponse == nil &&
-				last.Thought == thought && len(last.ThoughtSignature) == 0 {
-				last.Text += text
-				if len(sig) > 0 {
-					last.ThoughtSignature = append([]byte(nil), sig...)
-				}
-				return
+		emitted = true
+		if activePart != nil && activePart.Thought == thought && len(activePart.ThoughtSignature) == 0 {
+			activeBuf.WriteString(text)
+			if len(sig) > 0 {
+				activePart.ThoughtSignature = append([]byte(nil), sig...)
+				flushPart()
 			}
+			return
 		}
-		p := &genai.Part{Text: text, Thought: thought}
+		flushPart()
+		p := &genai.Part{Thought: thought}
+		res.Content.Parts = append(res.Content.Parts, p)
+		activePart = p
+		activeBuf.WriteString(text)
 		if len(sig) > 0 {
 			p.ThoughtSignature = append([]byte(nil), sig...)
+			flushPart()
 		}
-		res.Content.Parts = append(res.Content.Parts, p)
 	}
 
 	for chunk, err := range stream(ctx, model, contents, cfg) {
 		if err != nil {
 			if ctx.Err() != nil {
 				res.StopReason = "aborted"
-				return res, ctx.Err()
+				return res, emitted, ctx.Err()
 			}
-			return res, err
+			return res, emitted, err
 		}
 		if chunk == nil {
 			continue
@@ -167,6 +212,8 @@ func Collect(
 				continue
 			}
 			if p.FunctionCall != nil {
+				flushPart()
+				emitted = true
 				partCopy := &genai.Part{FunctionCall: cloneFunctionCall(p.FunctionCall)}
 				if len(p.ThoughtSignature) > 0 {
 					partCopy.ThoughtSignature = append([]byte(nil), p.ThoughtSignature...)
@@ -192,9 +239,54 @@ func Collect(
 
 	if ctx.Err() != nil {
 		res.StopReason = "aborted"
-		return res, ctx.Err()
+		return res, emitted, ctx.Err()
 	}
-	return res, nil
+	return res, emitted, nil
+}
+
+func isTransientAPIError(err error) bool {
+	apiErr, ok := asAPIError(err)
+	if !ok {
+		return false
+	}
+	switch apiErr.Code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	case 0:
+		return apiErr.Status == "UNAVAILABLE" || apiErr.Status == "RESOURCE_EXHAUSTED"
+	default:
+		return false
+	}
+}
+
+func jitteredBackoff(base time.Duration, attempt int) time.Duration {
+	delay := base << attempt
+	if delay > 10*time.Second {
+		delay = 10 * time.Second
+	}
+	// Apply 50%..100% jitter to avoid synchronized retry storms.
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func normalizeFinishReason(r genai.FinishReason) string {
