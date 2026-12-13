@@ -27,6 +27,8 @@ Directory structure:
     │   │   ├── blobs.go
     │   │   ├── compaction.go
     │   │   ├── discovery.go
+    │   │   ├── meta.go
+    │   │   ├── search.go
     │   │   ├── session_test.go
     │   │   └── store.go
     │   ├── tool/
@@ -92,9 +94,11 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             JSONL store, /fork, /undo, ForEachEntry, single-copy API context view
+│   ├── store.go             JSONL store, RewindTo, ForkAt (with ParentID lineage), ForEachEntry
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
-│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached head/tail session summaries
+│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached session summaries
+│   ├── meta.go              Lightweight meta.json for session rename, pin, and delete
+│   ├── search.go            Context-cancellable streaming full-text search across saved sessions
 │   └── compaction.go        Zero-alloc token estimation, turn-safe cut points, file tracking, checkpointing
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
@@ -148,6 +152,7 @@ go build -o pi.exe ./cmd/pi
 - `/undo` — remove the most recent turn from session history
 - `/clear` or `/new` — start a fresh session
 - `/sessions` / `/resume <index|id>` — list and switch between saved sessions
+- `/rename <title>` — set or clear a custom title for the active session
 - `/stats` — show context window usage, cumulative tokens, and session file path
 - `/quit` — stop the local server and exit
 - `!<command>` — run a bash command and include its output in the LLM context
@@ -158,7 +163,9 @@ go build -o pi.exe ./cmd/pi
 - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
-- `Ctrl+B` — toggle sessions sidebar; top-right sun/moon icon switches Light / Dark theme
+- `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
+- `Ctrl+B` — toggle sessions sidebar (search, rename, pin, delete); top-right sun/moon icon switches Light / Dark theme
+- Hover any user, assistant, bash, or compaction card to **Edit & Rewind** or **Branch** a new independent session from that turn
 - `Esc` — cancel active generation or shell command
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
@@ -464,6 +471,7 @@ const (
 // Event carries incremental updates from the agent loop to the UI.
 type Event struct {
 	Kind               EventKind
+	EntryID            string
 	Delta              string
 	CallKey            string
 	FunctionCall       *genai.FunctionCall
@@ -509,6 +517,8 @@ type Config struct {
 type SessionStats struct {
 	SessionID     string
 	SessionPath   string
+	ParentID      string
+	BranchFromID  string
 	CWD           string
 	Model         string
 	ThinkingLevel llm.ThinkingLevel
@@ -743,21 +753,28 @@ func (r *Runtime) SwitchSession(path string) error {
 
 // ForkSession clones the active session into a new independent session and switches to it.
 func (r *Runtime) ForkSession() (oldID, newID string, err error) {
+	oldID, newID, _, err = r.ForkAt("", session.CutAfter)
+	return oldID, newID, err
+}
+
+// ForkAt branches the active session at entryID into a brand-new independent session and switches to it.
+func (r *Runtime) ForkAt(entryID string, mode session.CutMode) (oldID, newID, restoredText string, err error) {
 	r.mu.RLock()
 	store := r.store
 	sessionDir := r.sessionDir
 	r.mu.RUnlock()
 
 	oldID = store.ID()
-	forked, err := store.Fork(sessionDir)
+	forked, restoredText, err := store.ForkAt(entryID, mode, sessionDir)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	r.mu.Lock()
 	r.store = forked
 	r.mu.Unlock()
+	r.syncConfigFromStore(forked)
 	r.ClearSteering()
-	return oldID, forked.ID(), nil
+	return oldID, forked.ID(), restoredText, nil
 }
 
 // UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
@@ -768,6 +785,35 @@ func (r *Runtime) UndoLastTurn() (int, error) {
 		return 0, err
 	}
 	r.ClearSteering()
+	r.syncConfigFromStore(store)
+	return removed, nil
+}
+
+// InspectRewind previews the effect of rewinding to entryID without modifying the session.
+func (r *Runtime) InspectRewind(entryID string, mode session.CutMode) (session.RewindResult, error) {
+	return r.Store().InspectRewind(entryID, mode, r.isMutatingCall)
+}
+
+// RewindTo truncates the active session before or after entryID and syncs runtime config.
+func (r *Runtime) RewindTo(entryID string, mode session.CutMode) (session.RewindResult, error) {
+	store := r.Store()
+	res, err := store.RewindTo(entryID, mode, r.isMutatingCall)
+	if err != nil {
+		return session.RewindResult{}, err
+	}
+	r.ClearSteering()
+	r.syncConfigFromStore(store)
+	return res, nil
+}
+
+func (r *Runtime) isMutatingCall(call *genai.FunctionCall) bool {
+	if call == nil {
+		return false
+	}
+	return !r.IsReadOnlyTool(call.Name)
+}
+
+func (r *Runtime) syncConfigFromStore(store *session.Store) {
 	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
 	if savedModel != "" {
@@ -777,7 +823,6 @@ func (r *Runtime) UndoLastTurn() (int, error) {
 		r.thinking = savedThinking
 	}
 	r.mu.Unlock()
-	return removed, nil
 }
 
 // Stats returns live token/session metadata for status indicators.
@@ -794,6 +839,8 @@ func (r *Runtime) Stats() SessionStats {
 	return SessionStats{
 		SessionID:     st.SessionID,
 		SessionPath:   st.SessionPath,
+		ParentID:      st.ParentID,
+		BranchFromID:  st.BranchFromID,
 		CWD:           r.cwd,
 		Model:         model,
 		ThinkingLevel: thinking,
@@ -897,12 +944,13 @@ func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, 
 		return false, nil
 	}
 	for _, sc := range queued {
-		if _, perr := store.AppendContent(sc, "", "", nil); perr != nil {
+		entry, perr := store.AppendContent(sc, "", "", nil)
+		if perr != nil {
 			perr = fmt.Errorf("persist steering message: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return false, perr
 		}
-		send(Event{Kind: EventSteeringInjected, Content: llm.CloneContent(sc)})
+		send(Event{Kind: EventSteeringInjected, EntryID: entry.ID, Content: llm.CloneContent(sc)})
 	}
 	return true, nil
 }
@@ -926,13 +974,14 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 	}
 
 	store := r.Store()
-	if _, err := store.AppendContent(content, "", "", nil); err != nil {
+	userEntry, err := store.AppendContent(content, "", "", nil)
+	if err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
 	}
 
-	send(Event{Kind: EventTurnStart})
+	send(Event{Kind: EventTurnStart, EntryID: userEntry.ID})
 	defer send(Event{Kind: EventTurnEnd})
 
 	overflowRetried := false
@@ -987,8 +1036,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 				}
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
-				_, _ = store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, Content: partial})
+				entry, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -997,12 +1046,13 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		}
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
-			if _, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage); perr != nil {
+			modelEntry, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+			if perr != nil {
 				perr = fmt.Errorf("persist model turn: %w", perr)
 				send(Event{Kind: EventError, Err: perr})
 				return perr
 			}
-			send(Event{Kind: EventAssistantEnd, Content: turnRes.Content})
+			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, Content: turnRes.Content})
 		}
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
@@ -1184,11 +1234,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		ExcludeFromContext: excludeFromContext,
 	}
 	store := r.Store()
-	if _, perr := store.AppendBash(rec); perr != nil {
+	bashEntry, perr := store.AppendBash(rec)
+	if perr != nil {
 		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
 		return rec, perr
 	}
-	send(Event{Kind: EventBashEnd, Bash: &rec})
+	send(Event{Kind: EventBashEnd, EntryID: bashEntry.ID, Bash: &rec})
 	return rec, nil
 }
 
@@ -1233,11 +1284,12 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
 	}
-	if _, perr := store.AppendCompaction(rec); perr != nil {
+	compEntry, perr := store.AppendCompaction(rec)
+	if perr != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
 		return session.CompactionRecord{}, perr
 	}
-	send(Event{Kind: EventCompactionEnd, Reason: reason, Compaction: &rec})
+	send(Event{Kind: EventCompactionEnd, EntryID: compEntry.ID, Reason: reason, Compaction: &rec})
 	return rec, nil
 }
 
@@ -2740,6 +2792,7 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
 	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session", HasArgs: true},
+	{Name: "rename", Usage: "/rename <title>", Description: "Set or clear custom title for current session", HasArgs: true},
 	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
 	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
 }
@@ -2885,6 +2938,30 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 			Notice: fmt.Sprintf("Resumed session %s (model: %s, thinking: %s).", rt.Store().ID(), rt.Model(), rt.ThinkingLevel()),
 		}
 
+	case "rename":
+		if rt.Store().FilePath() == "" {
+			return CommandOutcome{Err: fmt.Errorf("cannot rename an ephemeral (--no-session) session")}
+		}
+		if args == "" {
+			meta := session.GetSessionMeta(rt.CWD(), rt.SessionDir(), rt.Store().ID())
+			if meta.Title != "" {
+				return CommandOutcome{Notice: fmt.Sprintf("Current title: %s\nUsage: /rename <new title> (or /rename - to clear)", meta.Title)}
+			}
+			return CommandOutcome{Notice: "Usage: /rename <title> (or /rename - to clear)"}
+		}
+		title := args
+		if title == "-" {
+			title = ""
+		}
+		updated, err := session.UpdateSessionMeta(rt.CWD(), rt.SessionDir(), rt.Store().ID(), &title, nil)
+		if err != nil {
+			return CommandOutcome{Err: err}
+		}
+		if updated.Title == "" {
+			return CommandOutcome{Notice: "Cleared custom session title."}
+		}
+		return CommandOutcome{Notice: fmt.Sprintf("Renamed session to %q.", updated.Title)}
+
 	case "stats":
 		st := rt.Stats()
 		pct := 0.0
@@ -2959,6 +3036,7 @@ func formatHelpText() string {
 	sb.WriteString("  Tab                                    Autocomplete /commands and @file paths\n")
 	sb.WriteString("  @image.png / Ctrl+V / Drag-Drop        Attach images (png/jpg/webp/gif) to prompt\n")
 	sb.WriteString("  Up / Down (at input start/end)         Browse prompt history\n")
+	sb.WriteString("  Ctrl+F                                 Search inside current transcript\n")
 	sb.WriteString("  Ctrl+B                                 Toggle sessions sidebar\n")
 	sb.WriteString("  Esc                                    Abort active generation or command\n")
 	return strings.TrimRight(sb.String(), "\n")
@@ -5878,6 +5956,10 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		return nil, err
 	}
 
+	metaMu.Lock()
+	metaMap := loadMetaFile(dir)
+	metaMu.Unlock()
+
 	var out []SessionSummary
 	for _, de := range dirEntries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
@@ -5888,23 +5970,33 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		if err != nil {
 			continue
 		}
-		out = append(out, getCachedSummary(fullPath, info.Size(), info.ModTime()))
+		sum := getCachedSummary(fullPath, info.Size(), info.ModTime())
+		if m, ok := metaMap[sum.ID]; ok {
+			sum.Title = m.Title
+			sum.Pinned = m.Pinned
+		}
+		out = append(out, sum)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
 	return out, nil
 }
 
 type summaryLine struct {
-	Type      EntryType       `json:"type"`
-	ID        string          `json:"id"`
-	CWD       string          `json:"cwd"`
-	Timestamp time.Time       `json:"timestamp"`
-	Model     string          `json:"model"`
-	Config    *ConfigRecord   `json:"config"`
-	Content   json.RawMessage `json:"content"`
+	Type         EntryType       `json:"type"`
+	ID           string          `json:"id"`
+	CWD          string          `json:"cwd"`
+	ParentID     string          `json:"parent_id"`
+	BranchFromID string          `json:"branch_from_id"`
+	Timestamp    time.Time       `json:"timestamp"`
+	Model        string          `json:"model"`
+	Config       *ConfigRecord   `json:"config"`
+	Content      json.RawMessage `json:"content"`
 }
 
 func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
@@ -5918,6 +6010,8 @@ func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
 			sum.ID = e.ID
 		}
 		sum.CWD = e.CWD
+		sum.ParentID = e.ParentID
+		sum.BranchFromID = e.BranchFromID
 		sum.CreatedAt = e.Timestamp
 	case EntryConfig:
 		if e.Config != nil && e.Config.Model != "" {
@@ -6000,6 +6094,423 @@ func summarizeSessionFile(path string, fileSize int64, modTime time.Time) Sessio
 }
 
 ================================================
+FILE: internal/session/meta.go
+================================================
+package session
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"pi-go/internal/fsutil"
+)
+
+const (
+	metaFileName  = "meta.json"
+	maxTitleRunes = 120
+)
+
+// SessionMeta stores mutable UI metadata (custom title, pinned state) outside append-only
+// JSONL transcripts so renaming or pinning never rewrites session logs or alters ModTime.
+type SessionMeta struct {
+	Title  string `json:"title,omitempty"`
+	Pinned bool   `json:"pinned,omitempty"`
+}
+
+var metaMu sync.Mutex
+
+func loadMetaFile(dir string) map[string]SessionMeta {
+	path := filepath.Join(dir, metaFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return make(map[string]SessionMeta)
+	}
+	out := make(map[string]SessionMeta)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return make(map[string]SessionMeta)
+	}
+	return out
+}
+
+func saveMetaFile(dir string, meta map[string]SessionMeta) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, metaFileName)
+	encoded, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return fsutil.AtomicWrite(path, 0o600, ".pi-meta-*", func(w io.Writer) error {
+		_, werr := w.Write(encoded)
+		return werr
+	})
+}
+
+// GetSessionMeta returns saved title/pinned metadata for sessionID.
+func GetSessionMeta(cwd, sessionDir, sessionID string) SessionMeta {
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
+		return SessionMeta{}
+	}
+	metaMu.Lock()
+	defer metaMu.Unlock()
+	return loadMetaFile(dir)[sessionID]
+}
+
+// UpdateSessionMeta updates title and/or pinned state for sessionID in meta.json.
+// Nil pointer arguments leave the corresponding field unchanged.
+func UpdateSessionMeta(cwd, sessionDir, sessionID string, title *string, pinned *bool) (SessionMeta, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return SessionMeta{}, errors.New("session ID is required")
+	}
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
+		return SessionMeta{}, err
+	}
+
+	metaMu.Lock()
+	defer metaMu.Unlock()
+
+	all := loadMetaFile(dir)
+	cur := all[sessionID]
+	if title != nil {
+		clean := strings.Join(strings.Fields(strings.TrimSpace(*title)), " ")
+		if runes := []rune(clean); len(runes) > maxTitleRunes {
+			clean = string(runes[:maxTitleRunes])
+		}
+		cur.Title = clean
+	}
+	if pinned != nil {
+		cur.Pinned = *pinned
+	}
+
+	if cur.Title == "" && !cur.Pinned {
+		delete(all, sessionID)
+	} else {
+		all[sessionID] = cur
+	}
+	if err := saveMetaFile(dir, all); err != nil {
+		return SessionMeta{}, err
+	}
+	return cur, nil
+}
+
+// DeleteSession deletes a persisted session's JSONL file and removes its meta.json entry.
+// Shared content-addressed blob files are preserved so sibling/forked sessions remain intact.
+func DeleteSession(cwd, sessionDir, ref string) (string, error) {
+	path, err := FindSession(cwd, sessionDir, ref)
+	if err != nil {
+		return "", err
+	}
+
+	// Determine the session's canonical ID before removing the file.
+	info, statErr := os.Stat(path)
+	var sessID string
+	if statErr == nil {
+		sessID = getCachedSummary(path, info.Size(), info.ModTime()).ID
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("delete session file: %w", err)
+	}
+
+	summaryCacheMu.Lock()
+	delete(summaryCache, path)
+	summaryCacheMu.Unlock()
+
+	if dir, derr := ResolveSessionDir(cwd, sessionDir); derr == nil && sessID != "" {
+		metaMu.Lock()
+		all := loadMetaFile(dir)
+		if _, exists := all[sessID]; exists {
+			delete(all, sessID)
+			_ = saveMetaFile(dir, all)
+		}
+		metaMu.Unlock()
+	}
+	return sessID, nil
+}
+
+================================================
+FILE: internal/session/search.go
+================================================
+package session
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxSnippetsPerSession = 3
+	snippetContextRunes   = 44
+)
+
+// SearchSnippet describes a single matching line or turn inside a session.
+type SearchSnippet struct {
+	EntryID string `json:"entryId,omitempty"`
+	Role    string `json:"role,omitempty"`
+	Text    string `json:"text"`
+}
+
+// SessionSearchResult pairs a matched session summary with up to 3 text snippets.
+type SessionSearchResult struct {
+	Summary  SessionSummary
+	Matches  []SearchSnippet
+	HitCount int
+}
+
+// searchLine decodes only text-bearing fields of a JSONL entry, skipping binary InlineData payloads.
+type searchLine struct {
+	Type    EntryType `json:"type"`
+	ID      string    `json:"id"`
+	Content *struct {
+		Role  string `json:"role"`
+		Parts []struct {
+			Text         string `json:"text"`
+			Thought      bool   `json:"thought"`
+			FunctionCall *struct {
+				Name string         `json:"name"`
+				Args map[string]any `json:"args"`
+			} `json:"functionCall"`
+			FunctionResponse *struct {
+				Name     string         `json:"name"`
+				Response map[string]any `json:"response"`
+			} `json:"functionResponse"`
+		} `json:"parts"`
+	} `json:"content"`
+	Bash *struct {
+		Command string `json:"command"`
+		Output  string `json:"output"`
+	} `json:"bash"`
+	Compaction *struct {
+		Summary string `json:"summary"`
+	} `json:"compaction"`
+}
+
+// SearchSessions searches titles, previews, IDs, and full JSONL transcript text across
+// all saved sessions for cwd, returning up to limit matching sessions ordered by relevance/recency.
+func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit int) ([]SessionSearchResult, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+
+	sessions, err := ListSessions(cwd, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []SessionSearchResult
+	for _, sum := range sessions {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		var matches []SearchSnippet
+		hits := 0
+
+		// Fast metadata match (title / ID).
+		if sum.Title != "" && strings.Contains(strings.ToLower(sum.Title), q) {
+			hits++
+			matches = append(matches, SearchSnippet{Role: "title", Text: sum.Title})
+		} else if strings.Contains(strings.ToLower(sum.ID), q) {
+			hits++
+			matches = append(matches, SearchSnippet{Role: "id", Text: sum.ID})
+		}
+
+		// Stream-scan full session JSONL text for deeper hits and EntryID navigation.
+		fileMatches, fileHits, serr := scanSessionFile(ctx, sum.Path, q, maxSnippetsPerSession-len(matches))
+		if serr != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		hits += fileHits
+		matches = append(matches, fileMatches...)
+
+		if hits > 0 {
+			results = append(results, SessionSearchResult{
+				Summary:  sum,
+				Matches:  matches,
+				HitCount: hits,
+			})
+			if len(results) >= limit {
+				break
+			}
+		}
+	}
+	return results, nil
+}
+
+func scanSessionFile(ctx context.Context, path, lowerQuery string, maxSnippets int) ([]SearchSnippet, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
+
+	var snippets []SearchSnippet
+	hits := 0
+	lineNum := 0
+
+	for sc.Scan() {
+		lineNum++
+		if ctx != nil && lineNum%64 == 0 && ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		raw := sc.Bytes()
+		if len(raw) == 0 {
+			continue
+		}
+
+		var e searchLine
+		if json.Unmarshal(raw, &e) != nil {
+			continue
+		}
+
+		role, text := extractSearchableText(&e)
+		if text == "" {
+			continue
+		}
+		lower := strings.ToLower(text)
+		idx := strings.Index(lower, lowerQuery)
+		if idx < 0 {
+			continue
+		}
+		hits++
+		if len(snippets) < maxSnippets {
+			snippets = append(snippets, SearchSnippet{
+				EntryID: e.ID,
+				Role:    role,
+				Text:    buildSnippet(text, idx, len(lowerQuery)),
+			})
+			if len(snippets) >= maxSnippets {
+				// Stop early once we have enough snippets for this session.
+				break
+			}
+		}
+	}
+	return snippets, hits, sc.Err()
+}
+
+func extractSearchableText(e *searchLine) (role, text string) {
+	switch e.Type {
+	case EntryContent:
+		if e.Content == nil {
+			return "", ""
+		}
+		var parts []string
+		isFuncResp := false
+		for _, p := range e.Content.Parts {
+			if p.Text != "" {
+				parts = append(parts, p.Text)
+			}
+			if p.FunctionCall != nil {
+				parts = append(parts, p.FunctionCall.Name)
+				for _, v := range p.FunctionCall.Args {
+					if s, ok := v.(string); ok && s != "" {
+						parts = append(parts, s)
+					}
+				}
+			}
+			if p.FunctionResponse != nil {
+				isFuncResp = true
+				for _, key := range []string{"output", "error"} {
+					if s, ok := p.FunctionResponse.Response[key].(string); ok && s != "" {
+						parts = append(parts, s)
+					}
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return "", ""
+		}
+		role = e.Content.Role
+		if isFuncResp {
+			role = "tool"
+		} else if role == "model" {
+			role = "assistant"
+		}
+		return role, strings.Join(parts, "\n")
+
+	case EntryBash:
+		if e.Bash == nil {
+			return "", ""
+		}
+		if e.Bash.Output != "" {
+			return "bash", e.Bash.Command + "\n" + e.Bash.Output
+		}
+		return "bash", e.Bash.Command
+
+	case EntryCompaction:
+		if e.Compaction == nil {
+			return "", ""
+		}
+		return "compaction", e.Compaction.Summary
+	}
+	return "", ""
+}
+
+// buildSnippet extracts a clean single-line window around byteIdx in text, safely respecting UTF-8 runes.
+func buildSnippet(text string, matchByteIdx, matchLen int) string {
+	// Convert byte offset from lowercased string safely by clamping within original text bounds.
+	if matchByteIdx < 0 {
+		matchByteIdx = 0
+	}
+	if matchByteIdx > len(text) {
+		matchByteIdx = len(text)
+	}
+	for matchByteIdx > 0 && !utf8.RuneStart(text[matchByteIdx]) {
+		matchByteIdx--
+	}
+	// Walk backward ~snippetContextRunes runes from matchByteIdx.
+	start := matchByteIdx
+	for n := 0; n < snippetContextRunes && start > 0; n++ {
+		_, size := utf8.DecodeLastRuneInString(text[:start])
+		start -= size
+	}
+	// Walk forward from match end.
+	end := matchByteIdx + matchLen
+	if end > len(text) {
+		end = len(text)
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	for n := 0; n < snippetContextRunes && end < len(text); n++ {
+		_, size := utf8.DecodeRuneInString(text[end:])
+		end += size
+	}
+
+	window := strings.Join(strings.Fields(text[start:end]), " ")
+	if start > 0 {
+		window = "..." + window
+	}
+	if end < len(text) {
+		window = window + "..."
+	}
+	return window
+}
+
+================================================
 FILE: internal/session/session_test.go
 ================================================
 package session
@@ -6013,6 +6524,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"google.golang.org/genai"
@@ -6631,6 +7143,150 @@ func TestForEachEntryAndListSessionsSummaryCache(t *testing.T) {
 	}
 }
 
+func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	s, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
+	m1, _ := s.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = s.AppendContent(genai.NewContentFromParts([]*genai.Part{
+		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "c1", Name: "edit"}, "ok", nil),
+	}, genai.RoleUser), "", "", nil)
+	u2, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
+	_, _ = s.AppendContent(genai.NewContentFromText("reply two", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+	_, _ = s.AppendContent(llm.UserContent("turn three"), "", "", nil)
+	_, _ = s.AppendContent(genai.NewContentFromText("reply three", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	// 1. ForkAt(m1.ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
+	branchAfterTool, restored, err := s.ForkAt(m1.ID, CutAfter, sessDir)
+	if err != nil {
+		t.Fatalf("ForkAt CutAfter failed: %v", err)
+	}
+	if restored != "" {
+		t.Fatalf("expected empty restoredText for CutAfter, got %q", restored)
+	}
+	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1.ID {
+		t.Fatalf("unexpected branch parent metadata: parent=%q from=%q", branchAfterTool.ParentID(), branchAfterTool.BranchFromID())
+	}
+	if len(branchAfterTool.Entries()) != 3 {
+		t.Fatalf("expected 3 entries (u1 + m1 + toolResp) in branch, got %d", len(branchAfterTool.Entries()))
+	}
+	reopenedBranch, err := Open(branchAfterTool.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1.ID {
+		t.Fatalf("branch header metadata lost on reopen: parent=%q from=%q", reopenedBranch.ParentID(), reopenedBranch.BranchFromID())
+	}
+
+	// 2. ForkAt(u2.ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
+	branchBeforeU2, restoredU2, err := s.ForkAt(u2.ID, CutBefore, sessDir)
+	if err != nil {
+		t.Fatalf("ForkAt CutBefore failed: %v", err)
+	}
+	if restoredU2 != "turn two" || len(branchBeforeU2.Entries()) != 3 {
+		t.Fatalf("unexpected CutBefore fork: restored=%q len=%d", restoredU2, len(branchBeforeU2.Entries()))
+	}
+
+	// 3. InspectRewind and RewindTo on original session detect side effects accurately.
+	isMut := func(c *genai.FunctionCall) bool { return c != nil && c.Name != "read" }
+	prevU2, err := s.InspectRewind(u2.ID, CutBefore, isMut)
+	if err != nil || prevU2.RemovedEntries != 4 || prevU2.HadSideEffects || prevU2.RestoredText != "turn two" {
+		t.Fatalf("unexpected InspectRewind(u2): %+v err=%v", prevU2, err)
+	}
+	prevU1, err := s.InspectRewind(u1.ID, CutBefore, isMut)
+	if err != nil || prevU1.RemovedEntries != 7 || !prevU1.HadSideEffects {
+		t.Fatalf("expected HadSideEffects=true when rewinding past edit tool, got %+v err=%v", prevU1, err)
+	}
+
+	rw, err := s.RewindTo(u2.ID, CutBefore, isMut)
+	if err != nil || rw.RemovedEntries != 4 || rw.RestoredText != "turn two" {
+		t.Fatalf("unexpected RewindTo(u2): %+v err=%v", rw, err)
+	}
+	reopenedOrig, err := Open(s.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopenedOrig.Entries()) != 3 {
+		t.Fatalf("expected 3 entries after rewind on disk, got %d", len(reopenedOrig.Entries()))
+	}
+}
+
+func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	sA, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sA.AppendContent(llm.UserContent("alpha kubernetes config"), "", "", nil)
+	statBefore, err := os.Stat(sA.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	sB, err := New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sB.AppendContent(llm.UserContent("beta postgres schema"), "", "", nil)
+	bashEntry, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
+
+	// Rename & pin older session A without modifying its JSONL file ModTime.
+	title := "K8s Setup"
+	pin := true
+	if _, err := UpdateSessionMeta(dir, sessDir, sA.ID(), &title, &pin); err != nil {
+		t.Fatal(err)
+	}
+	statAfter, err := os.Stat(sA.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !statAfter.ModTime().Equal(statBefore.ModTime()) {
+		t.Fatalf("expected meta.json rename/pin not to alter JSONL ModTime")
+	}
+
+	// ListSessions sorts pinned session A ahead of newer session B.
+	list, err := ListSessions(dir, sessDir)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 sessions, got %+v err=%v", list, err)
+	}
+	if list[0].ID != sA.ID() || !list[0].Pinned || list[0].Title != "K8s Setup" {
+		t.Fatalf("expected pinned renamed session A first, got %+v", list[0])
+	}
+
+	// Cross-session search finds bash output by EntryID and custom title match.
+	hits, err := SearchSessions(context.Background(), dir, sessDir, "unique_needle_42", 10)
+	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntry.ID {
+		t.Fatalf("unexpected bash search hits: %+v err=%v", hits, err)
+	}
+	titleHits, err := SearchSessions(context.Background(), dir, sessDir, "k8s setup", 10)
+	if err != nil || len(titleHits) != 1 || titleHits[0].Summary.ID != sA.ID() {
+		t.Fatalf("unexpected title search hits: %+v err=%v", titleHits, err)
+	}
+
+	// DeleteSession removes B from disk and list.
+	deletedID, err := DeleteSession(dir, sessDir, sB.ID())
+	if err != nil || deletedID != sB.ID() {
+		t.Fatalf("DeleteSession failed: id=%q err=%v", deletedID, err)
+	}
+	afterDel, err := ListSessions(dir, sessDir)
+	if err != nil || len(afterDel) != 1 || afterDel[0].ID != sA.ID() {
+		t.Fatalf("expected only session A after delete, got %+v err=%v", afterDel, err)
+	}
+}
+
 ================================================
 FILE: internal/session/store.go
 ================================================
@@ -6724,27 +7380,33 @@ type ConfigRecord struct {
 
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
-	Type       EntryType         `json:"type"`
-	Version    int               `json:"version,omitempty"`
-	ID         string            `json:"id"`
-	CWD        string            `json:"cwd,omitempty"`
-	Timestamp  time.Time         `json:"timestamp"`
-	Content    *genai.Content    `json:"content,omitempty"`
-	Model      string            `json:"model,omitempty"`
-	StopReason string            `json:"stop_reason,omitempty"`
-	Usage      *llm.Usage        `json:"usage,omitempty"`
-	ToolDiffs  map[string]string `json:"tool_diffs,omitempty"`
-	BlobRefs   map[int]BlobRef   `json:"blob_refs,omitempty"`
-	Bash       *BashRecord       `json:"bash,omitempty"`
-	Compaction *CompactionRecord `json:"compaction,omitempty"`
-	Config     *ConfigRecord     `json:"config,omitempty"`
+	Type         EntryType         `json:"type"`
+	Version      int               `json:"version,omitempty"`
+	ID           string            `json:"id"`
+	CWD          string            `json:"cwd,omitempty"`
+	ParentID     string            `json:"parent_id,omitempty"`
+	BranchFromID string            `json:"branch_from_id,omitempty"`
+	Timestamp    time.Time         `json:"timestamp"`
+	Content      *genai.Content    `json:"content,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	StopReason   string            `json:"stop_reason,omitempty"`
+	Usage        *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
+	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
+	Bash         *BashRecord       `json:"bash,omitempty"`
+	Compaction   *CompactionRecord `json:"compaction,omitempty"`
+	Config       *ConfigRecord     `json:"config,omitempty"`
 }
 
-// SessionSummary provides metadata for listing and resuming saved sessions.
+// SessionSummary provides metadata for listing, searching, and managing saved sessions.
 type SessionSummary struct {
 	ID           string
 	Path         string
 	CWD          string
+	Title        string
+	Pinned       bool
+	ParentID     string
+	BranchFromID string
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 	Model        string
@@ -6757,9 +7419,26 @@ type SessionSummary struct {
 type StoreStats struct {
 	SessionID     string
 	SessionPath   string
+	ParentID      string
+	BranchFromID  string
 	ContextTokens int
 	TotalUsage    llm.Usage
 	EntryCount    int
+}
+
+// CutMode specifies whether a rewind or branch cuts before or after the target entry.
+type CutMode string
+
+const (
+	CutBefore CutMode = "before"
+	CutAfter  CutMode = "after"
+)
+
+// RewindResult reports the outcome of rewinding a session to an earlier entry.
+type RewindResult struct {
+	RemovedEntries int
+	RestoredText   string
+	HadSideEffects bool
 }
 
 // ContextView is the reconstructed native Gemini conversation state built from session entries.
@@ -6777,6 +7456,8 @@ type Store struct {
 	mu                sync.RWMutex
 	id                string
 	cwd               string
+	parentID          string
+	branchFromID      string
 	filePath          string // empty when in-memory (--no-session)
 	headerSaved       bool
 	createdAt         time.Time
@@ -6844,6 +7525,8 @@ func Open(path string) (*Store, error) {
 		if e.Type == EntryHeader {
 			s.id = e.ID
 			s.cwd = e.CWD
+			s.parentID = e.ParentID
+			s.branchFromID = e.BranchFromID
 			s.createdAt = e.Timestamp
 			continue
 		}
@@ -6859,9 +7542,23 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
-func (s *Store) CWD() string      { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
-func (s *Store) FilePath() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+func (s *Store) ID() string           { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
+func (s *Store) CWD() string          { s.mu.RLock(); defer s.mu.RUnlock(); return s.cwd }
+func (s *Store) FilePath() string     { s.mu.RLock(); defer s.mu.RUnlock(); return s.filePath }
+func (s *Store) ParentID() string     { s.mu.RLock(); defer s.mu.RUnlock(); return s.parentID }
+func (s *Store) BranchFromID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.branchFromID }
+
+func (s *Store) headerEntryLocked() Entry {
+	return Entry{
+		Type:         EntryHeader,
+		Version:      SessionVersion,
+		ID:           s.id,
+		CWD:          s.cwd,
+		ParentID:     s.parentID,
+		BranchFromID: s.branchFromID,
+		Timestamp:    s.createdAt,
+	}
+}
 
 // Stats returns an O(1) snapshot of running token and entry counters.
 func (s *Store) Stats() StoreStats {
@@ -6870,6 +7567,8 @@ func (s *Store) Stats() StoreStats {
 	return StoreStats{
 		SessionID:     s.id,
 		SessionPath:   s.filePath,
+		ParentID:      s.parentID,
+		BranchFromID:  s.branchFromID,
 		ContextTokens: s.contextTokens,
 		TotalUsage:    s.totalUsage,
 		EntryCount:    len(s.entries),
@@ -6983,16 +7682,37 @@ func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason
 	})
 }
 
-// Fork clones the current session's history into a brand-new independent session (leaving the original untouched).
+// Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
 func (s *Store) Fork(sessionDir string) (*Store, error) {
+	forked, _, err := s.ForkAt("", CutAfter, sessionDir)
+	return forked, err
+}
+
+// ForkAt clones the session up to entryID into a brand-new independent branch session, recording
+// ParentID and BranchFromID in the new session header while leaving the original session untouched.
+// When entryID is empty, the entire session history is cloned.
+func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store, string, error) {
 	s.mu.RLock()
 	cwd := s.cwd
+	parentID := s.id
 	srcPath := s.filePath
 	persistent := srcPath != ""
 	origDir := filepath.Dir(srcPath)
-	cloned := make([]Entry, len(s.entries))
-	for i, e := range s.entries {
-		cloned[i] = cloneEntry(e)
+
+	cutIdx := len(s.entries)
+	var restoredText string
+	if strings.TrimSpace(entryID) != "" {
+		idx, err := findEntryIndex(s.entries, entryID)
+		if err != nil {
+			s.mu.RUnlock()
+			return nil, "", err
+		}
+		cutIdx, restoredText = computeCutPoint(s.entries, idx, mode)
+	}
+
+	cloned := make([]Entry, cutIdx)
+	for i := 0; i < cutIdx; i++ {
+		cloned[i] = cloneEntry(s.entries[i])
 	}
 	s.mu.RUnlock()
 
@@ -7001,6 +7721,8 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked := &Store{
 		id:                id,
 		cwd:               cwd,
+		parentID:          parentID,
+		branchFromID:      strings.TrimSpace(entryID),
 		createdAt:         now,
 		entries:           cloned,
 		lastCompactionIdx: -1,
@@ -7008,84 +7730,166 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked.recomputeStatsLocked()
 
 	if !persistent {
-		return forked, nil
+		return forked, restoredText, nil
 	}
 
 	dir := origDir
 	if strings.TrimSpace(sessionDir) != "" {
 		resolved, err := ResolveSessionDir(cwd, sessionDir)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		dir = resolved
 	} else if dir == "" || dir == "." {
 		resolved, err := ResolveSessionDir(cwd, "")
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		dir = resolved
 	}
 
 	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
 	forked.filePath = filepath.Join(dir, filename)
-	hdr := Entry{
-		Type:      EntryHeader,
-		Version:   SessionVersion,
-		ID:        forked.id,
-		CWD:       forked.cwd,
-		Timestamp: forked.createdAt,
-	}
-	if err := writeSessionFile(srcPath, forked.filePath, hdr, forked.entries); err != nil {
-		return nil, err
+	if err := writeSessionFile(srcPath, forked.filePath, forked.headerEntryLocked(), forked.entries); err != nil {
+		return nil, "", err
 	}
 	forked.headerSaved = true
-	return forked, nil
+	return forked, restoredText, nil
 }
 
 // UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
 // model/tool entries from the session, atomically rewriting the JSONL file if persisted.
 func (s *Store) UndoLastTurn() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cutIdx := -1
+	s.mu.RLock()
+	targetID := ""
 	for i := len(s.entries) - 1; i >= 0; i-- {
 		e := s.entries[i]
 		switch e.Type {
 		case EntryCompaction, EntryBash:
-			cutIdx = i
+			targetID = e.ID
 		case EntryContent:
 			if e.Content != nil && e.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(e.Content) {
-				cutIdx = i
+				targetID = e.ID
 			}
 		}
-		if cutIdx >= 0 {
+		if targetID != "" {
 			break
 		}
 	}
-	if cutIdx < 0 {
+	s.mu.RUnlock()
+
+	if targetID == "" {
 		return 0, errors.New("nothing to undo")
 	}
+	res, err := s.RewindTo(targetID, CutBefore, nil)
+	if err != nil {
+		return 0, err
+	}
+	return res.RemovedEntries, nil
+}
 
-	removed := len(s.entries) - cutIdx
+// RewindTo truncates the session before or after entryID and atomically rewrites the JSONL file.
+// Conversation history is rewound only; disk edits performed by previous tools are never reverted.
+func (s *Store) RewindTo(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	idx, err := findEntryIndex(s.entries, entryID)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
+	if cutIdx >= len(s.entries) {
+		return RewindResult{}, nil
+	}
+
+	removedSlice := s.entries[cutIdx:]
+	hadSideEffects := entriesHaveSideEffects(removedSlice, isMutatingCall)
 	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
 
 	if s.filePath != "" && s.headerSaved {
-		hdr := Entry{
-			Type:      EntryHeader,
-			Version:   SessionVersion,
-			ID:        s.id,
-			CWD:       s.cwd,
-			Timestamp: s.createdAt,
-		}
-		if err := writeSessionFile(s.filePath, s.filePath, hdr, remaining); err != nil {
-			return 0, err
+		if err := writeSessionFile(s.filePath, s.filePath, s.headerEntryLocked(), remaining); err != nil {
+			return RewindResult{}, err
 		}
 	}
 
 	s.entries = remaining
 	s.recomputeStatsLocked()
-	return removed, nil
+	return RewindResult{
+		RemovedEntries: len(removedSlice),
+		RestoredText:   restoredText,
+		HadSideEffects: hadSideEffects,
+	}, nil
+}
+
+// InspectRewind previews how many entries would be removed and whether any discarded turns
+// executed mutating tools or bash commands, without modifying the session.
+func (s *Store) InspectRewind(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	idx, err := findEntryIndex(s.entries, entryID)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
+	if cutIdx >= len(s.entries) {
+		return RewindResult{}, nil
+	}
+	removedSlice := s.entries[cutIdx:]
+	return RewindResult{
+		RemovedEntries: len(removedSlice),
+		RestoredText:   restoredText,
+		HadSideEffects: entriesHaveSideEffects(removedSlice, isMutatingCall),
+	}, nil
+}
+
+func findEntryIndex(entries []Entry, entryID string) (int, error) {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" {
+		return -1, errors.New("entry ID is required")
+	}
+	for i, e := range entries {
+		if e.ID == entryID {
+			return i, nil
+		}
+	}
+	return -1, fmt.Errorf("entry %q not found in session", entryID)
+}
+
+func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, restoredText string) {
+	target := entries[targetIdx]
+	if mode == CutBefore {
+		if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(target.Content) {
+			restoredText = llm.ContentText(target.Content)
+		}
+		return targetIdx, restoredText
+	}
+	// CutAfter keeps the target entry; if it is a model turn with function calls, keep its
+	// immediately following FunctionResponse entry so tool call/response pairs remain valid.
+	endIdx := targetIdx + 1
+	if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleModel && len(llm.ContentFunctionCalls(target.Content)) > 0 {
+		if endIdx < len(entries) && entries[endIdx].Type == EntryContent && entries[endIdx].Content != nil && llm.IsFunctionResponseContent(entries[endIdx].Content) {
+			endIdx++
+		}
+	}
+	return endIdx, ""
+}
+
+func entriesHaveSideEffects(entries []Entry, isMutatingCall func(*genai.FunctionCall) bool) bool {
+	for _, e := range entries {
+		if e.Type == EntryBash {
+			return true
+		}
+		if e.Type == EntryContent && e.Content != nil {
+			for _, call := range llm.ContentFunctionCalls(e.Content) {
+				if isMutatingCall == nil || isMutatingCall(call) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error {
@@ -7213,13 +8017,7 @@ func (s *Store) persistLocked(e Entry) error {
 	defer f.Close()
 
 	if !s.headerSaved {
-		hdr := Entry{
-			Type:      EntryHeader,
-			Version:   SessionVersion,
-			ID:        s.id,
-			CWD:       s.cwd,
-			Timestamp: s.createdAt,
-		}
+		hdr := s.headerEntryLocked()
 		b, err := json.Marshal(hdr)
 		if err != nil {
 			return err
@@ -10430,6 +11228,7 @@ import (
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
 	"pi-go/internal/llm"
+	"pi-go/internal/session"
 )
 
 // preparedInput holds a parsed user submission whose @image files and uploads have
@@ -10533,6 +11332,9 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
 					s.broadcastLocked("item_add", map[string]any{"item": *item})
 				}
 			}
+			if prep.parsed.Command == "rename" && outcome.Err == nil {
+				s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+			}
 			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 			return false, "command"
 		}
@@ -10565,7 +11367,7 @@ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 	}
-	if item := s.transcript.appendUser(prep.parsed.Raw, prep.imgLabels); item != nil {
+	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgLabels); item != nil {
 		s.broadcastLocked("item_add", map[string]any{"item": *item})
 	}
 	content := prep.content
@@ -10602,6 +11404,11 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
 
 func (s *Server) applyAgentEventLocked(ev agent.Event) {
 	switch ev.Kind {
+	case agent.EventTurnStart:
+		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
+			s.broadcastLocked("item_entry_id", map[string]any{"id": id, "entryId": ev.EntryID})
+		}
+
 	case agent.EventThoughtDelta:
 		prevLabel := s.runLabel
 		s.runLabel = "Thinking..."
@@ -10637,14 +11444,14 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		}
 
 	case agent.EventAssistantEnd:
-		if id := s.transcript.finishStreamingAssistant(); id != "" {
-			s.broadcastLocked("assistant_end", map[string]any{"id": id})
+		if id := s.transcript.finishStreamingAssistant(ev.EntryID); id != "" {
+			s.broadcastLocked("assistant_end", map[string]any{"id": id, "entryId": ev.EntryID})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
-			if item := s.transcript.startTool(s.rt, ev.CallKey, ev.FunctionCall, false); item != nil {
+			if item := s.transcript.startTool(s.rt, "", ev.CallKey, ev.FunctionCall, false); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
 			s.runLabel = s.transcript.activeToolsSummary(ev.FunctionCall.Name)
@@ -10679,7 +11486,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		}
 
 	case agent.EventBashEnd:
-		if item := s.transcript.finishBash(ev.Bash, ev.Err); item != nil {
+		if item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err); item != nil {
 			s.broadcastLocked("bash_end", map[string]any{"item": *item})
 		}
 		if ev.Err != nil {
@@ -10697,7 +11504,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 			if item := s.transcript.appendNotice("Compaction failed: "+ev.Err.Error(), true); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
-		} else if item := s.transcript.appendCompaction(ev.Compaction); item != nil {
+		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Compaction); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
@@ -10706,7 +11513,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		if len(s.queuedSteering) > 0 {
 			s.queuedSteering = s.queuedSteering[1:]
 		}
-		if item := s.transcript.appendUser(llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
+		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("run_state", s.buildRunStateLocked())
@@ -10730,7 +11537,7 @@ func (s *Server) finishRunLocked(err error) {
 	errShown := s.runErrorShown
 	s.runErrorShown = false
 
-	if id := s.transcript.finishStreamingAssistant(); id != "" {
+	if id := s.transcript.finishStreamingAssistant(""); id != "" {
 		s.broadcastLocked("assistant_end", map[string]any{"id": id})
 	}
 	s.rt.ClearSteering()
@@ -10864,9 +11671,17 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
 
 func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
 	st := rt.Stats()
+	var meta session.SessionMeta
+	if st.SessionPath != "" {
+		meta = session.GetSessionMeta(rt.CWD(), rt.SessionDir(), st.SessionID)
+	}
 	return StatsDTO{
 		SessionID:     st.SessionID,
 		SessionPath:   st.SessionPath,
+		Title:         meta.Title,
+		Pinned:        meta.Pinned,
+		ParentID:      st.ParentID,
+		BranchFromID:  st.BranchFromID,
 		Ephemeral:     st.SessionPath == "",
 		CWD:           filepath.ToSlash(st.CWD),
 		Model:         st.Model,
@@ -10938,6 +11753,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -10982,6 +11798,10 @@ type UsageDTO struct {
 type StatsDTO struct {
 	SessionID     string   `json:"sessionId"`
 	SessionPath   string   `json:"sessionPath"`
+	Title         string   `json:"title,omitempty"`
+	Pinned        bool     `json:"pinned,omitempty"`
+	ParentID      string   `json:"parentId,omitempty"`
+	BranchFromID  string   `json:"branchFromId,omitempty"`
 	Ephemeral     bool     `json:"ephemeral,omitempty"`
 	CWD           string   `json:"cwd"`
 	Model         string   `json:"model"`
@@ -11024,11 +11844,22 @@ type SnapshotDTO struct {
 type SessionSummaryDTO struct {
 	ID           string `json:"id"`
 	Path         string `json:"path"`
+	Title        string `json:"title,omitempty"`
+	Pinned       bool   `json:"pinned,omitempty"`
+	ParentID     string `json:"parentId,omitempty"`
+	BranchFromID string `json:"branchFromId,omitempty"`
 	UpdatedAt    string `json:"updatedAt"`
 	MessageCount int    `json:"messageCount"`
 	FileSize     int64  `json:"fileSize"`
 	Preview      string `json:"preview"`
 	Current      bool   `json:"current"`
+}
+
+// SessionSearchResultDTO pairs a matched session summary with full-text snippets.
+type SessionSearchResultDTO struct {
+	Session  SessionSummaryDTO       `json:"session"`
+	Matches  []session.SearchSnippet `json:"matches"`
+	HitCount int                     `json:"hitCount"`
 }
 
 type sseMessage struct {
@@ -11094,7 +11925,13 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
+	mux.HandleFunc("GET /api/sessions/search", s.withAPIAuth(s.handleSearchSessions))
 	mux.HandleFunc("POST /api/sessions/switch", s.withAPIAuth(s.handleSwitchSession))
+	mux.HandleFunc("PATCH /api/sessions/{id}", s.withAPIAuth(s.handlePatchSession))
+	mux.HandleFunc("DELETE /api/sessions/{id}", s.withAPIAuth(s.handleDeleteSession))
+	mux.HandleFunc("POST /api/turns/rewind/preview", s.withAPIAuth(s.handleRewindPreview))
+	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
+	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
 	mux.HandleFunc("POST /api/config", s.withAPIAuth(s.handleConfig))
 	mux.HandleFunc("GET /api/files", s.withAPIAuth(s.handleFiles))
 	s.mux = mux
@@ -11328,7 +12165,7 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
 			return
 		}
-		if r.Method == http.MethodPost {
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 			allowMultipart := r.URL.Path == "/api/input" && strings.HasPrefix(ct, "multipart/form-data")
 			if ct != "" && !strings.HasPrefix(ct, "application/json") && !allowMultipart {
@@ -11641,6 +12478,22 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryDTO {
+	return SessionSummaryDTO{
+		ID:           item.ID,
+		Path:         item.Path,
+		Title:        item.Title,
+		Pinned:       item.Pinned,
+		ParentID:     item.ParentID,
+		BranchFromID: item.BranchFromID,
+		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
+		MessageCount: item.MessageCount,
+		FileSize:     item.FileSize,
+		Preview:      item.Preview,
+		Current:      item.ID == currentID,
+	}
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	list, err := session.ListSessions(s.rt.CWD(), s.rt.SessionDir())
 	if err != nil {
@@ -11650,17 +12503,296 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	curID := s.rt.Store().ID()
 	out := make([]SessionSummaryDTO, 0, len(list))
 	for _, item := range list {
-		out = append(out, SessionSummaryDTO{
-			ID:           item.ID,
-			Path:         item.Path,
-			UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
-			MessageCount: item.MessageCount,
-			FileSize:     item.FileSize,
-			Preview:      item.Preview,
-			Current:      item.ID == curID,
-		})
+		out = append(out, summaryToDTO(item, curID))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+}
+
+func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"results": []SessionSearchResultDTO{}})
+		return
+	}
+	limit := 30
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	hits, err := session.SearchSessions(r.Context(), s.rt.CWD(), s.rt.SessionDir(), q, limit)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	curID := s.rt.Store().ID()
+	out := make([]SessionSearchResultDTO, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, SessionSearchResultDTO{
+			Session:  summaryToDTO(h.Summary, curID),
+			Matches:  h.Matches,
+			HitCount: h.HitCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out})
+}
+
+type patchSessionRequest struct {
+	Title  *string `json:"title"`
+	Pinned *bool   `json:"pinned"`
+}
+
+func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	var req patchSessionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.Title == nil && req.Pinned == nil {
+		writeJSONError(w, http.StatusBadRequest, "nothing to update")
+		return
+	}
+	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
+		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
+		return
+	}
+
+	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.rt.SessionDir(), id, req.Title, req.Pinned)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if id == s.rt.Store().ID() {
+		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+	}
+	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+
+	s.mu.Lock()
+	deletingCurrent := id == s.rt.Store().ID()
+	if deletingCurrent && (s.running || s.switching) {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot delete the active session while a run is in progress")
+		return
+	}
+	if deletingCurrent {
+		s.switching = true
+	}
+	cwd := s.rt.CWD()
+	sessDir := s.rt.SessionDir()
+	s.mu.Unlock()
+
+	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
+	if delErr != nil {
+		if deletingCurrent {
+			s.mu.Lock()
+			s.switching = false
+			s.mu.Unlock()
+		}
+		writeJSONError(w, http.StatusNotFound, delErr.Error())
+		return
+	}
+
+	if deletingCurrent {
+		newErr := s.rt.NewSession()
+		s.mu.Lock()
+		s.switching = false
+		if newErr != nil {
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, newErr.Error())
+			return
+		}
+		s.transcript.loadFromStore(s.rt, s.rt.Store())
+		snap := s.buildSnapshotLocked()
+		s.mu.Unlock()
+
+		if snapBytes, err := json.Marshal(snap); err == nil {
+			s.mu.Lock()
+			s.broadcastRawLocked("snapshot", snapBytes)
+			s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
+			s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
+			s.mu.Unlock()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": true})
+		return
+	}
+
+	s.mu.Lock()
+	s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
+	s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
+}
+
+type turnCutRequest struct {
+	EntryID string `json:"entryId"`
+	Mode    string `json:"mode"` // "before" or "after"
+}
+
+func parseCutMode(raw string) (session.CutMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(session.CutBefore):
+		return session.CutBefore, nil
+	case string(session.CutAfter):
+		return session.CutAfter, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q (expected before or after)", raw)
+	}
+}
+
+func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.rt.InspectRewind(req.EntryID, mode)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"removedEntries": res.RemovedEntries,
+		"hadSideEffects": res.HadSideEffects,
+		"restoredText":   res.RestoredText,
+	})
+}
+
+func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if s.running || s.switching {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot rewind while a run or switch is active")
+		return
+	}
+	s.switching = true
+	s.mu.Unlock()
+
+	res, rewindErr := s.rt.RewindTo(req.EntryID, mode)
+
+	s.mu.Lock()
+	s.switching = false
+	if rewindErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, rewindErr.Error())
+		return
+	}
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	s.mu.Unlock()
+
+	msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
+	if res.HadSideEffects {
+		msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
+	}
+	if snapBytes, err := json.Marshal(snap); err == nil {
+		s.mu.Lock()
+		s.broadcastRawLocked("snapshot", snapBytes)
+		s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+		if res.RemovedEntries > 0 {
+			s.broadcastLocked("toast", map[string]any{"message": msg})
+		}
+		s.mu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"removedEntries": res.RemovedEntries,
+		"hadSideEffects": res.HadSideEffects,
+		"restoredText":   res.RestoredText,
+	})
+}
+
+func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if s.running || s.switching {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot branch while a run or switch is active")
+		return
+	}
+	s.switching = true
+	s.mu.Unlock()
+
+	oldID, newID, restoredText, forkErr := s.rt.ForkAt(req.EntryID, mode)
+
+	s.mu.Lock()
+	s.switching = false
+	if forkErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, forkErr.Error())
+		return
+	}
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	s.mu.Unlock()
+
+	if snapBytes, err := json.Marshal(snap); err == nil {
+		s.mu.Lock()
+		s.broadcastRawLocked("snapshot", snapBytes)
+		s.broadcastLocked("sessions_changed", map[string]any{"id": newID})
+		s.broadcastLocked("toast", map[string]any{
+			"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID),
+		})
+		s.mu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"oldSessionId": oldID,
+		"newSessionId": newID,
+		"restoredText": restoredText,
+	})
 }
 
 type switchSessionRequest struct {
@@ -12686,6 +13818,169 @@ func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
 	}
 }
 
+func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	var turn atomic.Int32
+	fakeStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		n := turn.Add(1)
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			reply := "answer one"
+			if n == 2 {
+				reply = "answer two with secret_keyword_xyz"
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content:      genai.NewContentFromText(reply, genai.RoleModel),
+					FinishReason: genai.FinishReasonStop,
+				}},
+			}, nil)
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     fakeStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	const tok = "rb-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	doJSON := func(method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "http://"+host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		return resp.StatusCode, out
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+	_ = waitFrame(t, ch, 3*time.Second) // initial snapshot
+
+	runTurn := func(prompt string) {
+		t.Helper()
+		code, _ := doJSON(http.MethodPost, "/api/input", map[string]any{"text": prompt})
+		if code != http.StatusOK {
+			t.Fatalf("input %q failed with %d", prompt, code)
+		}
+		started := false
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn %q", prompt)
+			case f := <-ch:
+				if f.Event == "run_state" {
+					var rs RunStateDTO
+					_ = json.Unmarshal([]byte(f.Data), &rs)
+					if rs.Running {
+						started = true
+					} else if started {
+						return
+					}
+				}
+			}
+		}
+	}
+
+	runTurn("first prompt")
+	runTurn("second prompt")
+
+	origID := rt.Store().ID()
+	entries := rt.Store().Entries()
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries across 2 turns, got %d", len(entries))
+	}
+	u1ID := entries[0].ID
+	u2ID := entries[2].ID
+
+	// 1. Rewind preview before turn 2 reports 2 entries removed and restoredText="second prompt".
+	code, prev := doJSON(http.MethodPost, "/api/turns/rewind/preview", map[string]any{"entryId": u2ID, "mode": "before"})
+	if code != http.StatusOK || int(prev["removedEntries"].(float64)) != 2 || prev["restoredText"] != "second prompt" {
+		t.Fatalf("unexpected rewind preview: code=%d body=%+v", code, prev)
+	}
+
+	// 2. Branch before turn 2 creates a child session with parentId=origID and leaves orig untouched.
+	code, br := doJSON(http.MethodPost, "/api/turns/branch", map[string]any{"entryId": u2ID, "mode": "before"})
+	if code != http.StatusOK || br["restoredText"] != "second prompt" || br["oldSessionId"] != origID {
+		t.Fatalf("unexpected branch response: code=%d body=%+v", code, br)
+	}
+	branchID := br["newSessionId"].(string)
+	if rt.Store().ID() != branchID || rt.Store().ParentID() != origID || len(rt.Store().Entries()) != 2 {
+		t.Fatalf("unexpected branched store state: id=%s parent=%s entries=%d", rt.Store().ID(), rt.Store().ParentID(), len(rt.Store().Entries()))
+	}
+
+	// 3. Rewind branch before turn 1 restores "first prompt" and leaves 0 entries.
+	code, rw := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u1ID, "mode": "before"})
+	if code != http.StatusOK || rw["restoredText"] != "first prompt" || len(rt.Store().Entries()) != 0 {
+		t.Fatalf("unexpected rewind response: code=%d body=%+v entries=%d", code, rw, len(rt.Store().Entries()))
+	}
+
+	// 4. Rename & pin original session via PATCH /api/sessions/{id}.
+	code, _ = doJSON(http.MethodPatch, "/api/sessions/"+origID, map[string]any{"title": "Main Investigation", "pinned": true})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 on PATCH session, got %d", code)
+	}
+
+	// 5. Cross-session search finds secret_keyword_xyz in original session with exact EntryID.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions/search?q=secret_keyword_xyz", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	sResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var searchBody struct {
+		Results []SessionSearchResultDTO `json:"results"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&searchBody)
+	sResp.Body.Close()
+	if len(searchBody.Results) != 1 || searchBody.Results[0].Session.ID != origID || searchBody.Results[0].Session.Title != "Main Investigation" {
+		t.Fatalf("unexpected search results: %+v", searchBody.Results)
+	}
+	if len(searchBody.Results[0].Matches) == 0 || searchBody.Results[0].Matches[0].EntryID != entries[3].ID {
+		t.Fatalf("expected match entryId=%s, got %+v", entries[3].ID, searchBody.Results[0].Matches)
+	}
+
+	// 6. Deleting the active branch session switches cleanly to a fresh session.
+	code, del := doJSON(http.MethodDelete, "/api/sessions/"+branchID, nil)
+	if code != http.StatusOK || del["switched"] != true || rt.Store().ID() == branchID {
+		t.Fatalf("unexpected delete active session response: code=%d body=%+v active=%s", code, del, rt.Store().ID())
+	}
+}
+
 ================================================
 FILE: internal/web/static/app.css
 ================================================
@@ -12834,9 +14129,53 @@ aside.sidebar.collapsed {
 .conn-dot.error { background: var(--red); }
 
 .sb-action {
-  padding: 4px 10px 10px;
+  padding: 4px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   flex-shrink: 0;
 }
+.sb-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.sb-search-ico {
+  position: absolute;
+  left: 9px;
+  width: 13px;
+  height: 13px;
+  stroke: var(--text-muted);
+  fill: none;
+  stroke-width: 1.9;
+  pointer-events: none;
+}
+.sb-search {
+  width: 100%;
+  height: 30px;
+  padding: 0 24px 0 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.12s;
+}
+.sb-search:focus { border-color: var(--focus); }
+.sb-search::placeholder { color: var(--text-muted); }
+.sb-search-clear {
+  position: absolute;
+  right: 5px;
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+.sb-search-clear:hover { color: var(--text); }
 .new-chat-btn {
   width: 100%;
   height: 34px;
@@ -12873,12 +14212,13 @@ aside.sidebar.collapsed {
   gap: 2px;
 }
 .sess-row {
+  position: relative;
   width: 100%;
   text-align: left;
   border: none;
   background: transparent;
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
@@ -12887,14 +14227,71 @@ aside.sidebar.collapsed {
 }
 .sess-row:hover { background: var(--surface-hover); }
 .sess-row.current { background: var(--surface-elevated); }
+.sess-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.sess-glyph {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.sess-glyph.pin { color: var(--amber); }
 .sess-title {
   font-size: 13px;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: 1;
+  min-width: 0;
 }
 .sess-row.current .sess-title { font-weight: 500; }
+.sess-rename-input {
+  width: 100%;
+  border: 1px solid var(--focus);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 2px 6px;
+  outline: none;
+}
+.sess-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.sess-row:hover .sess-actions,
+.sess-row:focus-within .sess-actions { display: inline-flex; }
+.sess-act-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.sess-act-btn:hover { background: var(--surface); color: var(--text); }
+.sess-act-btn.del:hover { color: var(--red); }
+.sess-act-btn.pinned { color: var(--amber); }
+.sess-act-btn svg {
+  width: 12.5px;
+  height: 12.5px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .sess-sub {
   display: flex;
   justify-content: space-between;
@@ -12902,6 +14299,50 @@ aside.sidebar.collapsed {
   font-size: 11px;
   color: var(--text-muted);
   font-family: var(--mono);
+}
+.search-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin-bottom: 4px;
+}
+.search-group-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.search-group-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-snippet {
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  word-break: break-word;
+}
+.search-snippet:hover { background: var(--surface-hover); color: var(--text); }
+.search-role {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-right: 5px;
 }
 .sb-empty {
   padding: 12px 10px;
@@ -13015,6 +14456,59 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
   font-size: 11.5px;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+.parent-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 99px;
+  padding: 1px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.12s, color 0.12s;
+}
+.parent-pill:hover { border-color: var(--border-strong); color: var(--text); }
+
+/* In-transcript find bar */
+.find-bar {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.find-inner {
+  max-width: var(--content-w);
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.find-ico {
+  width: 14px;
+  height: 14px;
+  stroke: var(--text-muted);
+  fill: none;
+  stroke-width: 1.9;
+  flex-shrink: 0;
+}
+.find-inner input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  outline: none;
+}
+.find-inner input::placeholder { color: var(--text-muted); }
+.find-count {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding: 0 4px;
 }
 .ctx-chip {
   display: inline-flex;
@@ -13188,7 +14682,66 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
 }
 
 /* Conversation Items */
+.card-host {
+  position: relative;
+}
+.card-host.search-focus {
+  outline: 1.5px solid var(--link);
+  outline-offset: 4px;
+  border-radius: 12px;
+}
+.card-actions {
+  position: absolute;
+  top: -12px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+  z-index: 6;
+}
+.card-host:hover > .card-actions,
+.card-host:focus-within > .card-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+body.is-running .card-actions {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.card-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.card-act-btn:hover { background: var(--surface-hover); color: var(--text); }
+.card-act-btn svg {
+  width: 12.5px;
+  height: 12.5px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .msg-user {
+  position: relative;
   background: var(--user-bg);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -13750,6 +15303,80 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
   white-space: nowrap;
 }
 
+/* Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+.modal-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.modal-body {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.modal-warn {
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.m-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.m-btn:hover { background: var(--surface-hover); }
+.m-btn.primary {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-color: transparent;
+}
+.m-btn.primary:hover { opacity: 0.88; }
+.m-btn.danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--red);
+  background: rgba(248, 113, 113, 0.08);
+}
+.m-btn.danger:hover { background: rgba(248, 113, 113, 0.16); }
+
 /* Toast */
 .toast {
   position: fixed;
@@ -13797,15 +15424,19 @@ FILE: internal/web/static/app.js
     btnCollapseSb: $('btnCollapseSb'),
     btnOpenSb: $('btnOpenSb'),
     btnNew: $('btnNew'),
+    sbSearch: $('sbSearch'),
+    sbSearchClear: $('sbSearchClear'),
     sessionsList: $('sessionsList'),
     sbCwd: $('sbCwd'),
     sbUsage: $('sbUsage'),
     topbar: $('topbar'),
     tbRepo: $('tbRepo'),
     tbSess: $('tbSess'),
+    tbParent: $('tbParent'),
     ctxChip: $('ctxChip'),
     ctxFill: $('ctxFill'),
     ctxPct: $('ctxPct'),
+    btnFind: $('btnFind'),
     btnThink: $('btnThink'),
     btnExpand: $('btnExpand'),
     btnUndo: $('btnUndo'),
@@ -13815,6 +15446,12 @@ FILE: internal/web/static/app.js
     connBanner: $('connBanner'),
     connBannerText: $('connBannerText'),
     btnReconnect: $('btnReconnect'),
+    findBar: $('findBar'),
+    findInput: $('findInput'),
+    findCount: $('findCount'),
+    findPrev: $('findPrev'),
+    findNext: $('findNext'),
+    findClose: $('findClose'),
     viewport: $('viewport'),
     transcript: $('transcript'),
     jumpBtn: $('jumpBtn'),
@@ -13830,12 +15467,22 @@ FILE: internal/web/static/app.js
     modelSelect: $('modelSelect'),
     thinkingSelect: $('thinkingSelect'),
     sendBtn: $('sendBtn'),
+    modalBackdrop: $('modalBackdrop'),
+    modalTitle: $('modalTitle'),
+    modalBody: $('modalBody'),
+    modalWarn: $('modalWarn'),
+    modalActions: $('modalActions'),
     toast: $('toast'),
   };
 
   const ICON_SUN = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>';
   const ICON_MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   const ICON_CHEV = '<span class="chev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>';
+  const ICON_REWIND = '<svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+  const ICON_BRANCH = '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>';
+  const ICON_PIN = '<svg viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1V4H8v1a1 1 0 0 1 1 1z"/></svg>';
+  const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4z"/></svg>';
+  const ICON_TRASH = '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
 
   const supportsFieldSizing = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
   const SNAPSHOT_WINDOW_THRESHOLD = 200;
@@ -13875,6 +15522,15 @@ FILE: internal/web/static/app.js
     sessionsLoaded: false,
     sessionsDirty: true,
     lastSessionId: '',
+    sbQuery: '',
+    sbSearchTimer: null,
+    sbSearchAbort: null,
+    sbSearchSeq: 0,
+    sbSearchResults: null,
+    pendingFocusEntryId: '',
+    find: { open: false, query: '', matches: [], index: -1 },
+    focusedNode: null,
+    modalOpen: false,
   };
 
   // --- Theme & Sidebar ---
@@ -13933,6 +15589,141 @@ FILE: internal/web/static/app.js
     el.toast.textContent = msg;
     el.toast.classList.add('show');
     state.toastTimer = setTimeout(() => el.toast.classList.remove('show'), 2800);
+  }
+
+  // --- Minimalist Confirm Modal ---
+
+  function closeModal() {
+    state.modalOpen = false;
+    el.modalBackdrop.classList.add('is-hidden');
+    el.modalActions.innerHTML = '';
+  }
+
+  function openModal({ title, body, warn, buttons }) {
+    el.modalTitle.textContent = title || '';
+    el.modalBody.textContent = body || '';
+    if (warn) {
+      el.modalWarn.textContent = warn;
+      el.modalWarn.classList.remove('is-hidden');
+    } else {
+      el.modalWarn.classList.add('is-hidden');
+    }
+    el.modalActions.innerHTML = '';
+    for (const b of buttons || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'm-btn' + (b.variant ? ' ' + b.variant : '');
+      btn.textContent = b.label;
+      btn.addEventListener('click', () => {
+        closeModal();
+        if (b.onClick) b.onClick();
+      });
+      el.modalActions.appendChild(btn);
+    }
+    state.modalOpen = true;
+    el.modalBackdrop.classList.remove('is-hidden');
+  }
+
+  el.modalBackdrop.addEventListener('click', (e) => {
+    if (e.target === el.modalBackdrop) closeModal();
+  });
+
+  // --- Turn Rewind & Branch Actions ---
+
+  function setComposerDraft(text) {
+    if (!text) return;
+    el.composer.value = text;
+    autoSizeComposer();
+    updateSendBtn();
+    el.composer.focus();
+    el.composer.setSelectionRange(el.composer.value.length, el.composer.value.length);
+  }
+
+  async function executeBranch(entryId, mode) {
+    try {
+      const res = await apiPost('/api/turns/branch', { entryId, mode });
+      if (res.restoredText) setComposerDraft(res.restoredText);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function executeRewind(entryId, mode) {
+    try {
+      const res = await apiPost('/api/turns/rewind', { entryId, mode });
+      if (res.restoredText) setComposerDraft(res.restoredText);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function requestRewind(entryId, mode, kind) {
+    if (state.runState.running || !entryId) return;
+    try {
+      const prev = await apiPost('/api/turns/rewind/preview', { entryId, mode });
+      if (!prev.removedEntries) {
+        showToast('Already at the latest turn.');
+        return;
+      }
+      const isEdit = kind === 'user' && mode === 'before';
+      const title = isEdit ? 'Edit & Rewind?' : 'Rewind conversation here?';
+      let body = `This will remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
+      if (isEdit) body += ' Your original prompt will be restored to the input box to edit and resend.';
+      const warn = prev.hadSideEffects
+        ? 'File edits or shell commands executed after this turn will remain on disk (only conversation history is rewound).'
+        : '';
+
+      openModal({
+        title,
+        body,
+        warn,
+        buttons: [
+          { label: 'Cancel' },
+          { label: 'Branch instead', onClick: () => executeBranch(entryId, mode) },
+          { label: isEdit ? 'Edit & Rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
+        ],
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function attachCardActions(wrap, item) {
+    wrap.querySelector(':scope > .card-actions')?.remove();
+    if (!item.entryId) return;
+    const isUser = item.kind === 'user';
+    const isAssistantDone = item.kind === 'assistant' && !item.streaming;
+    const isBashDone = item.kind === 'bash' && item.bashDone;
+    const isCompaction = item.kind === 'compaction';
+    if (!isUser && !isAssistantDone && !isBashDone && !isCompaction) return;
+
+    wrap.classList.add('card-host');
+    const mode = isUser ? 'before' : 'after';
+    const bar = document.createElement('div');
+    bar.className = 'card-actions';
+
+    const btnRewind = document.createElement('button');
+    btnRewind.type = 'button';
+    btnRewind.className = 'card-act-btn';
+    btnRewind.title = isUser ? 'Rewind & edit this prompt' : 'Rewind conversation to here';
+    btnRewind.innerHTML = `${ICON_REWIND}<span>${isUser ? 'Edit' : 'Rewind'}</span>`;
+    btnRewind.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestRewind(item.entryId, mode, item.kind);
+    });
+
+    const btnBranch = document.createElement('button');
+    btnBranch.type = 'button';
+    btnBranch.className = 'card-act-btn';
+    btnBranch.title = isUser ? 'Branch new session before this prompt' : 'Branch new session from here';
+    btnBranch.innerHTML = `${ICON_BRANCH}<span>Branch</span>`;
+    btnBranch.addEventListener('click', (e) => {
+      e.stopPropagation();
+      executeBranch(item.entryId, mode);
+    });
+
+    bar.append(btnRewind, btnBranch);
+    wrap.appendChild(bar);
   }
 
   // --- Formatting & Incremental Markdown ---
@@ -14304,6 +16095,7 @@ FILE: internal/web/static/app.js
       wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
     }
 
+    attachCardActions(wrap, item);
     return { item, node: wrap, refs };
   }
 
@@ -14468,10 +16260,18 @@ FILE: internal/web/static/app.js
   function applyStats(st) {
     if (!st) return;
     state.stats = st;
-    el.tbRepo.textContent = repoName(st.cwd);
+    el.tbRepo.textContent = st.title || repoName(st.cwd);
+    el.tbRepo.title = st.title ? `${st.title} · ${st.cwd}` : (st.cwd || '');
     el.tbSess.textContent = st.ephemeral
       ? 'ephemeral'
       : (st.sessionId ? `#${st.sessionId}` : '');
+    if (st.parentId) {
+      el.tbParent.textContent = `↳ #${st.parentId}`;
+      el.tbParent.title = `Branched from session ${st.parentId} — click to open parent`;
+      el.tbParent.classList.remove('is-hidden');
+    } else {
+      el.tbParent.classList.add('is-hidden');
+    }
     el.sbCwd.textContent = st.cwd || '';
     el.sbCwd.title = st.cwd || '';
 
@@ -14526,6 +16326,7 @@ FILE: internal/web/static/app.js
     state.runState = rs || { running: false };
     const busy = Boolean(state.runState.running);
     state.wasRunning = busy;
+    document.body.classList.toggle('is-running', busy);
 
     el.runBanner.classList.toggle('show', busy);
     el.modelSelect.disabled = busy;
@@ -14648,20 +16449,484 @@ FILE: internal/web/static/app.js
     }
 
     applyRunState(snap.runState);
+    if (state.pendingFocusEntryId) {
+      const target = state.pendingFocusEntryId;
+      state.pendingFocusEntryId = '';
+      focusEntryById(target);
+    }
+    if (state.find.open && state.find.query) {
+      runFind(false);
+    }
     if (!state.sessionsLoaded || sessionChanged) {
       state.sessionsDirty = true;
       maybeLoadSessions();
     }
   }
 
-  // --- Sessions Sidebar ---
+  // --- In-Transcript Find (Ctrl+F) & Entry Focus ---
+
+  function clearSearchFocus() {
+    if (state.focusedNode) {
+      state.focusedNode.classList.remove('search-focus');
+      state.focusedNode = null;
+    }
+  }
+
+  function revealItemById(itemId) {
+    if (state.items.has(itemId)) return state.items.get(itemId);
+    const idx = state.olderItems.findIndex((it) => it.id === itemId);
+    if (idx < 0) return null;
+
+    // Mount all older items from idx upward so the target enters the DOM cleanly.
+    const prevHeight = el.viewport.scrollHeight;
+    const prevTop = el.viewport.scrollTop;
+    const batch = state.olderItems.splice(idx);
+    const frag = document.createDocumentFragment();
+    for (const item of batch) {
+      const rec = createCard(item);
+      state.items.set(item.id, rec);
+      frag.appendChild(rec.node);
+    }
+    const banner = state.olderBanner;
+    if (banner && banner.parentNode === el.transcript) {
+      banner.after(frag);
+    } else {
+      el.transcript.prepend(frag);
+    }
+    renderOlderBanner();
+    el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
+    return state.items.get(itemId) || null;
+  }
+
+  function focusRecord(rec, opts = {}) {
+    if (!rec) return;
+    clearSearchFocus();
+    if (opts.openThought && rec.refs.thoughtWrap) {
+      rec.refs.thoughtWrap.open = true;
+    }
+    if (opts.openBox && rec.refs.details) {
+      rec.refs.details.open = true;
+    }
+    if (opts.openBox && rec.item.kind === 'compaction') {
+      const det = rec.node.querySelector('details');
+      if (det) det.open = true;
+    }
+    rec.node.classList.add('card-host', 'search-focus');
+    state.focusedNode = rec.node;
+    state.followTail = false;
+    rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function focusEntryById(entryId) {
+    if (!entryId) return;
+    for (const rec of state.items.values()) {
+      if (rec.item.entryId === entryId || rec.item.responseEntryId === entryId) {
+        focusRecord(rec, { openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction' });
+        return;
+      }
+    }
+    const older = state.olderItems.find((it) => it.entryId === entryId || it.responseEntryId === entryId);
+    if (older) {
+      const rec = revealItemById(older.id);
+      focusRecord(rec, { openBox: older.kind === 'tool' || older.kind === 'bash' || older.kind === 'compaction' });
+    }
+  }
+
+  function allTranscriptItems() {
+    const out = [...state.olderItems];
+    for (const child of el.transcript.children) {
+      const id = child.dataset?.id;
+      if (!id) continue;
+      const rec = state.items.get(id);
+      if (rec) out.push(rec.item);
+    }
+    return out;
+  }
+
+  function matchItemFields(item, q) {
+    const has = (s) => Boolean(s) && String(s).toLowerCase().includes(q);
+    if (item.kind === 'user' || item.kind === 'notice') {
+      return has(item.text) ? {} : null;
+    }
+    if (item.kind === 'assistant') {
+      const inText = has(item.text);
+      const inThought = has(item.thought);
+      if (inText || inThought) return { openThought: !inText && inThought };
+      return null;
+    }
+    if (item.kind === 'tool') {
+      const inHead = has(item.toolName) || has(item.toolArg);
+      const inBody = has(item.toolOutput) || has(item.toolDiff);
+      if (inHead || inBody) return { openBox: inBody };
+      return null;
+    }
+    if (item.kind === 'bash') {
+      const inHead = has(item.bashCmd);
+      const inBody = has(item.bashOutput);
+      if (inHead || inBody) return { openBox: inBody };
+      return null;
+    }
+    if (item.kind === 'compaction') {
+      if (has(item.compactSummary)) return { openBox: true };
+      return null;
+    }
+    return null;
+  }
+
+  function openFindBar() {
+    state.find.open = true;
+    el.findBar.classList.remove('is-hidden');
+    el.findInput.focus();
+    el.findInput.select();
+    if (el.findInput.value) runFind(false);
+  }
+
+  function closeFindBar() {
+    state.find.open = false;
+    state.find.matches = [];
+    state.find.index = -1;
+    el.findBar.classList.add('is-hidden');
+    el.findCount.textContent = '';
+    clearSearchFocus();
+    el.composer.focus();
+  }
+
+  function runFind(jump = true) {
+    const q = el.findInput.value.trim().toLowerCase();
+    state.find.query = q;
+    state.find.matches = [];
+    state.find.index = -1;
+    if (!q) {
+      el.findCount.textContent = '';
+      clearSearchFocus();
+      return;
+    }
+    for (const item of allTranscriptItems()) {
+      const hit = matchItemFields(item, q);
+      if (hit) state.find.matches.push({ id: item.id, opts: hit });
+    }
+    if (state.find.matches.length === 0) {
+      el.findCount.textContent = '0 / 0';
+      clearSearchFocus();
+      return;
+    }
+    state.find.index = state.find.matches.length - 1; // start from most recent match
+    el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+    if (jump) jumpToFindMatch();
+  }
+
+  function jumpToFindMatch() {
+    const m = state.find.matches[state.find.index];
+    if (!m) return;
+    el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+    const rec = revealItemById(m.id);
+    focusRecord(rec, m.opts);
+  }
+
+  function stepFind(delta) {
+    const n = state.find.matches.length;
+    if (!n) return;
+    state.find.index = (state.find.index + delta + n) % n;
+    jumpToFindMatch();
+  }
+
+  el.btnFind.addEventListener('click', () => (state.find.open ? closeFindBar() : openFindBar()));
+  el.findClose.addEventListener('click', closeFindBar);
+  el.findPrev.addEventListener('click', () => stepFind(-1));
+  el.findNext.addEventListener('click', () => stepFind(1));
+  el.findInput.addEventListener('input', () => runFind(true));
+  el.findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeFindBar(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+  });
+
+  // --- Sessions Sidebar, Management & Full-Text Search ---
+
+  async function apiMethod(method, path, body) {
+    const opts = { method, credentials: 'same-origin' };
+    if (body !== undefined) {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function startInlineRename(row, sessionItem) {
+    const titleEl = row.querySelector('.sess-title');
+    if (!titleEl) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'sess-rename-input';
+    input.value = sessionItem.title || '';
+    input.placeholder = sessionItem.preview || 'Session title...';
+    titleEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const commit = async (save) => {
+      if (finished) return;
+      finished = true;
+      if (save) {
+        try {
+          await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: input.value.trim() });
+          showToast(input.value.trim() ? 'Session renamed.' : 'Custom title cleared.');
+          return;
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+      renderSidebarList();
+    };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+    });
+    input.addEventListener('blur', () => commit(true));
+  }
+
+  function confirmDeleteSession(s) {
+    const label = s.title || s.preview || s.id;
+    openModal({
+      title: 'Delete session?',
+      body: `Permanently delete "${label}" (#${s.id})?${s.current ? ' A fresh empty session will be started.' : ''}`,
+      buttons: [
+        { label: 'Cancel' },
+        {
+          label: 'Delete',
+          variant: 'danger',
+          onClick: async () => {
+            try {
+              await apiMethod('DELETE', '/api/sessions/' + encodeURIComponent(s.id));
+            } catch (err) {
+              showToast(err.message);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function renderSessionRow(s) {
+    const row = document.createElement('div');
+    row.className = 'sess-row' + (s.current ? ' current' : '');
+    row.tabIndex = 0;
+
+    const head = document.createElement('div');
+    head.className = 'sess-head';
+    if (s.pinned) {
+      const g = document.createElement('span');
+      g.className = 'sess-glyph pin';
+      g.textContent = '★';
+      g.title = 'Pinned';
+      head.appendChild(g);
+    }
+    if (s.parentId) {
+      const g = document.createElement('span');
+      g.className = 'sess-glyph';
+      g.textContent = '↳';
+      g.title = `Branched from #${s.parentId}`;
+      head.appendChild(g);
+    }
+
+    const title = document.createElement('div');
+    title.className = 'sess-title';
+    title.textContent = s.title || s.preview || 'New session';
+    head.appendChild(title);
+
+    const acts = document.createElement('div');
+    acts.className = 'sess-actions';
+
+    const btnPin = document.createElement('button');
+    btnPin.type = 'button';
+    btnPin.className = 'sess-act-btn' + (s.pinned ? ' pinned' : '');
+    btnPin.title = s.pinned ? 'Unpin' : 'Pin';
+    btnPin.innerHTML = ICON_PIN;
+    btnPin.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(s.id), { pinned: !s.pinned });
+      } catch (err) { showToast(err.message); }
+    });
+
+    const btnRen = document.createElement('button');
+    btnRen.type = 'button';
+    btnRen.className = 'sess-act-btn';
+    btnRen.title = 'Rename';
+    btnRen.innerHTML = ICON_EDIT;
+    btnRen.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startInlineRename(row, s);
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'sess-act-btn del';
+    btnDel.title = 'Delete';
+    btnDel.innerHTML = ICON_TRASH;
+    btnDel.addEventListener('click', (e) => {
+      e.stopPropagation();
+      confirmDeleteSession(s);
+    });
+
+    acts.append(btnPin, btnRen, btnDel);
+    head.appendChild(acts);
+
+    const sub = document.createElement('div');
+    sub.className = 'sess-sub';
+    const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
+    const dateShort = (s.updatedAt || '').slice(5);
+    sub.innerHTML = `<span>${escHtml(s.id)}</span><span>${escHtml(dateShort)} · ${count}</span>`;
+
+    row.append(head, sub);
+    row.addEventListener('click', async () => {
+      if (s.current) return;
+      try {
+        await apiPost('/api/sessions/switch', { ref: s.id });
+        if (window.innerWidth < 760) setSidebarCollapsed(true);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    return row;
+  }
+
+  function renderSidebarList() {
+    if (state.stats?.ephemeral) {
+      el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+      return;
+    }
+
+    const q = state.sbQuery.trim().toLowerCase();
+    if (q && state.sbSearchResults !== null) {
+      if (!state.sbSearchResults.length) {
+        el.sessionsList.innerHTML = '<div class="sb-empty">No matching sessions</div>';
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const hit of state.sbSearchResults) {
+        const s = hit.session;
+        const grp = document.createElement('div');
+        grp.className = 'search-group';
+        const head = document.createElement('div');
+        head.className = 'search-group-head';
+        head.innerHTML =
+          `<span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>` +
+          `<span class="sess-glyph">${hit.hitCount}</span>`;
+        head.addEventListener('click', async () => {
+          if (!s.current) {
+            try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+            catch (err) { showToast(err.message); }
+          }
+          if (window.innerWidth < 760) setSidebarCollapsed(true);
+        });
+        grp.appendChild(head);
+
+        for (const m of hit.matches || []) {
+          const snip = document.createElement('button');
+          snip.type = 'button';
+          snip.className = 'search-snippet';
+          snip.innerHTML = `<span class="search-role">${escHtml(m.role || 'msg')}</span>${escHtml(m.text)}`;
+          snip.addEventListener('click', async () => {
+            if (s.current) {
+              if (m.entryId) focusEntryById(m.entryId);
+            } else {
+              state.pendingFocusEntryId = m.entryId || '';
+              try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+              catch (err) { state.pendingFocusEntryId = ''; showToast(err.message); }
+            }
+            if (window.innerWidth < 760) setSidebarCollapsed(true);
+          });
+          grp.appendChild(snip);
+        }
+        frag.appendChild(grp);
+      }
+      el.sessionsList.innerHTML = '';
+      el.sessionsList.appendChild(frag);
+      return;
+    }
+
+    let list = state.sessions;
+    if (q) {
+      list = list.filter((s) =>
+        (s.title || '').toLowerCase().includes(q) ||
+        (s.preview || '').toLowerCase().includes(q) ||
+        (s.id || '').toLowerCase().includes(q)
+      );
+    }
+    if (!list.length) {
+      el.sessionsList.innerHTML = `<div class="sb-empty">${q ? 'Searching...' : 'No saved sessions'}</div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const s of list) {
+      frag.appendChild(renderSessionRow(s));
+    }
+    el.sessionsList.innerHTML = '';
+    el.sessionsList.appendChild(frag);
+  }
+
+  function triggerSidebarSearch() {
+    clearTimeout(state.sbSearchTimer);
+    if (state.sbSearchAbort) {
+      state.sbSearchAbort.abort();
+      state.sbSearchAbort = null;
+    }
+    const q = el.sbSearch.value;
+    state.sbQuery = q;
+    el.sbSearchClear.classList.toggle('is-hidden', !q);
+    state.sbSearchResults = null;
+    renderSidebarList();
+
+    const trimmed = q.trim();
+    if (trimmed.length < 2 || state.stats?.ephemeral) return;
+
+    const seq = ++state.sbSearchSeq;
+    state.sbSearchTimer = setTimeout(async () => {
+      const ctrl = new AbortController();
+      state.sbSearchAbort = ctrl;
+      try {
+        const res = await fetch('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30', {
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+        });
+        if (!res.ok || seq !== state.sbSearchSeq) return;
+        const data = await res.json();
+        if (seq !== state.sbSearchSeq) return;
+        state.sbSearchResults = data.results || [];
+        renderSidebarList();
+      } catch (_) {}
+    }, 220);
+  }
+
+  el.sbSearch.addEventListener('input', triggerSidebarSearch);
+  el.sbSearchClear.addEventListener('click', () => {
+    el.sbSearch.value = '';
+    triggerSidebarSearch();
+    el.sbSearch.focus();
+  });
+
+  el.tbParent.addEventListener('click', async () => {
+    const pid = state.stats?.parentId;
+    if (!pid || state.runState.running) return;
+    try {
+      await apiPost('/api/sessions/switch', { ref: pid });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   async function maybeLoadSessions() {
     if (state.stats?.ephemeral) {
       state.sessions = [];
       state.sessionsLoaded = true;
       state.sessionsDirty = false;
-      el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+      renderSidebarList();
       return;
     }
     if (isSidebarCollapsed()) {
@@ -14672,38 +16937,10 @@ FILE: internal/web/static/app.js
       const res = await fetch('/api/sessions', { credentials: 'same-origin' });
       if (!res.ok) return;
       const data = await res.json();
-      const list = data.sessions || [];
-      state.sessions = list;
+      state.sessions = data.sessions || [];
       state.sessionsLoaded = true;
       state.sessionsDirty = false;
-
-      if (!list.length) {
-        el.sessionsList.innerHTML = '<div class="sb-empty">No saved sessions</div>';
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      for (const s of list) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'sess-row' + (s.current ? ' current' : '');
-        const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
-        const dateShort = (s.updatedAt || '').slice(5);
-        btn.innerHTML =
-          `<div class="sess-title">${escHtml(s.preview || 'New session')}</div>` +
-          `<div class="sess-sub"><span>${escHtml(s.id)}</span><span>${escHtml(dateShort)} · ${count}</span></div>`;
-        btn.addEventListener('click', async () => {
-          if (s.current) return;
-          try {
-            await apiPost('/api/sessions/switch', { ref: s.id });
-            if (window.innerWidth < 760) setSidebarCollapsed(true);
-          } catch (err) {
-            showToast(err.message);
-          }
-        });
-        frag.appendChild(btn);
-      }
-      el.sessionsList.innerHTML = '';
-      el.sessionsList.appendChild(frag);
+      renderSidebarList();
     } catch (_) {}
   }
 
@@ -14799,6 +17036,17 @@ FILE: internal/web/static/app.js
       const { item } = JSON.parse(e.data);
       if (item) addItem(item);
     });
+    es.addEventListener('item_entry_id', (e) => {
+      const { id, entryId } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec || !entryId) return;
+      rec.item.entryId = entryId;
+      attachCardActions(rec.node, rec.item);
+    });
+    es.addEventListener('sessions_changed', () => {
+      state.sessionsDirty = true;
+      maybeLoadSessions();
+    });
     es.addEventListener('assistant_delta', (e) => {
       const { id, kind, delta } = JSON.parse(e.data);
       const rec = state.items.get(id);
@@ -14814,15 +17062,17 @@ FILE: internal/web/static/app.js
       scheduleAssistantFlush(id);
     });
     es.addEventListener('assistant_end', (e) => {
-      const { id } = JSON.parse(e.data);
+      const { id, entryId } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.streaming = false;
+      if (entryId) rec.item.entryId = entryId;
       rec.refs.dirtyThought = false;
       rec.refs.dirtyText = false;
       syncAssistantThought(rec.item, rec.refs);
       flushIncrementalMarkdown(rec.item, rec.refs);
       if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
+      attachCardActions(rec.node, rec.item);
       scrollToBottom(false);
     });
     es.addEventListener('tool_update', (e) => {
@@ -14867,6 +17117,7 @@ FILE: internal/web/static/app.js
       if (!rec) { addItem(item); return; }
       rec.item = item;
       populateBashCard(rec.node, rec.item, rec.refs);
+      attachCardActions(rec.node, rec.item);
       scrollToBottom(false);
     });
     es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
@@ -15265,9 +17516,24 @@ FILE: internal/web/static/app.js
   el.sendBtn.addEventListener('click', doSend);
 
   document.addEventListener('keydown', (e) => {
+    if (state.modalOpen && e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openFindBar();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
       setSidebarCollapsed(!isSidebarCollapsed());
+      return;
+    }
+    if (e.key === 'Escape' && state.find.open) {
+      e.preventDefault();
+      closeFindBar();
       return;
     }
     if (e.key === 'Escape' && state.runState.running && document.activeElement !== el.composer) {
@@ -15308,6 +17574,11 @@ FILE: internal/web/static/index.html
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span>New session</span>
       </button>
+      <div class="sb-search-wrap">
+        <svg class="sb-search-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        <input id="sbSearch" class="sb-search" type="text" placeholder="Search sessions..." autocomplete="off">
+        <button id="sbSearchClear" class="sb-search-clear is-hidden" type="button" aria-label="Clear search">×</button>
+      </div>
     </div>
 
     <div class="sb-section-label">Sessions</div>
@@ -15328,6 +17599,7 @@ FILE: internal/web/static/index.html
         <div class="tb-title">
           <span id="tbRepo" class="tb-repo">pi-go</span>
           <span id="tbSess" class="tb-sess"></span>
+          <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
         </div>
       </div>
 
@@ -15336,6 +17608,9 @@ FILE: internal/web/static/index.html
           <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
           <span id="ctxPct">0%</span>
         </span>
+        <button id="btnFind" class="icon-btn" type="button" title="Find in transcript (Ctrl+F)" aria-label="Find in transcript">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        </button>
         <button id="btnThink" class="icon-btn" type="button" title="Toggle thinking blocks" aria-label="Toggle thinking">
           <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
         </button>
@@ -15360,6 +17635,23 @@ FILE: internal/web/static/index.html
     <div id="connBanner" class="conn-banner">
       <span id="connBannerText">Reconnecting...</span>
       <button id="btnReconnect" type="button">Reconnect</button>
+    </div>
+
+    <div id="findBar" class="find-bar is-hidden">
+      <div class="find-inner">
+        <svg class="find-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        <input id="findInput" type="text" placeholder="Find in conversation (includes collapsed tools & thoughts)..." autocomplete="off">
+        <span id="findCount" class="find-count"></span>
+        <button id="findPrev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+          <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+        </button>
+        <button id="findNext" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+          <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <button id="findClose" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close find">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
 
     <div id="viewport" class="viewport empty-mode">
@@ -15414,6 +17706,15 @@ FILE: internal/web/static/index.html
   </main>
 </div>
 
+<div id="modalBackdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <h3 id="modalTitle" class="modal-title"></h3>
+    <p id="modalBody" class="modal-body"></p>
+    <div id="modalWarn" class="modal-warn is-hidden"></div>
+    <div id="modalActions" class="modal-actions"></div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 </body>
 </html>
@@ -15437,8 +17738,10 @@ import (
 
 // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
 type ViewItem struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"` // user, assistant, tool, bash, compaction, notice
+	ID              string `json:"id"`
+	EntryID         string `json:"entryId,omitempty"`
+	ResponseEntryID string `json:"responseEntryId,omitempty"`
+	Kind            string `json:"kind"` // user, assistant, tool, bash, compaction, notice
 
 	// user / assistant / notice
 	Text      string   `json:"text,omitempty"`
@@ -15567,18 +17870,32 @@ func (t *webTranscript) snapshot() []ViewItem {
 	return out
 }
 
-func (t *webTranscript) appendUser(text string, images []string) *ViewItem {
+func (t *webTranscript) appendUser(entryID, text string, images []string) *ViewItem {
 	if text == "" && len(images) == 0 {
 		return nil
 	}
 	item := ViewItem{
-		ID:     t.nextID(),
-		Kind:   "user",
-		Text:   text,
-		Images: append([]string(nil), images...),
+		ID:      t.nextID(),
+		EntryID: entryID,
+		Kind:    "user",
+		Text:    text,
+		Images:  append([]string(nil), images...),
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
+}
+
+func (t *webTranscript) setLastUserEntryID(entryID string) (string, bool) {
+	if entryID == "" {
+		return "", false
+	}
+	for i := len(t.items) - 1; i >= 0; i-- {
+		if t.items[i].item.Kind == "user" && t.items[i].item.EntryID == "" {
+			t.items[i].item.EntryID = entryID
+			return t.items[i].item.ID, true
+		}
+	}
+	return "", false
 }
 
 func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
@@ -15595,13 +17912,14 @@ func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) appendAssistant(thought, text string) {
+func (t *webTranscript) appendAssistant(entryID, thought, text string) {
 	if thought == "" && text == "" {
 		return
 	}
 	t.items = append(t.items, liveItem{
 		item: ViewItem{
 			ID:      t.nextID(),
+			EntryID: entryID,
 			Kind:    "assistant",
 			Thought: thought,
 			Text:    text,
@@ -15623,9 +17941,12 @@ func (t *webTranscript) ensureStreamingAssistant() (*liveItem, bool) {
 	return &t.items[len(t.items)-1], true
 }
 
-func (t *webTranscript) finishStreamingAssistant() string {
+func (t *webTranscript) finishStreamingAssistant(entryID string) string {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "assistant" && t.items[i].item.Streaming {
+			if entryID != "" {
+				t.items[i].item.EntryID = entryID
+			}
 			t.items[i].finishStreaming()
 			return t.items[i].item.ID
 		}
@@ -15633,7 +17954,7 @@ func (t *webTranscript) finishStreamingAssistant() string {
 	return ""
 }
 
-func (t *webTranscript) startTool(rt *agent.Runtime, key string, call *genai.FunctionCall, done bool) *ViewItem {
+func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *genai.FunctionCall, done bool) *ViewItem {
 	if call == nil {
 		return nil
 	}
@@ -15643,6 +17964,7 @@ func (t *webTranscript) startTool(rt *agent.Runtime, key string, call *genai.Fun
 	idx := len(t.items)
 	item := ViewItem{
 		ID:           t.nextID(),
+		EntryID:      entryID,
 		Kind:         "tool",
 		ToolKey:      key,
 		ToolName:     call.Name,
@@ -15727,7 +18049,7 @@ func (t *webTranscript) finishTool(key, output, diff string, err error) *ViewIte
 	return t.finishToolByIndex(idx, output, diff, isErr)
 }
 
-func (t *webTranscript) applyToolResponses(responses []*genai.FunctionResponse, diffs map[string]string) {
+func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs map[string]string) {
 	for respIdx, fr := range responses {
 		idx := -1
 		if fr.ID != "" && t.toolIndexByKey != nil {
@@ -15745,6 +18067,9 @@ func (t *webTranscript) applyToolResponses(responses []*genai.FunctionResponse, 
 		}
 		if idx < 0 {
 			continue
+		}
+		if respEntryID != "" {
+			t.items[idx].item.ResponseEntryID = respEntryID
 		}
 		text, isErr := llm.FunctionResponseText(fr)
 		diff := ""
@@ -15780,10 +18105,13 @@ func (t *webTranscript) updateBash(output string) (string, bool) {
 	return "", false
 }
 
-func (t *webTranscript) finishBash(rec *session.BashRecord, err error) *ViewItem {
+func (t *webTranscript) finishBash(entryID string, rec *session.BashRecord, err error) *ViewItem {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "bash" && !t.items[i].item.BashDone {
 			it := &t.items[i].item
+			if entryID != "" {
+				it.EntryID = entryID
+			}
 			it.BashDone = true
 			if rec != nil {
 				it.BashOutput = rec.Output
@@ -15802,12 +18130,13 @@ func (t *webTranscript) finishBash(rec *session.BashRecord, err error) *ViewItem
 	return nil
 }
 
-func (t *webTranscript) appendCompaction(rec *session.CompactionRecord) *ViewItem {
+func (t *webTranscript) appendCompaction(entryID string, rec *session.CompactionRecord) *ViewItem {
 	if rec == nil {
 		return nil
 	}
 	item := ViewItem{
 		ID:             t.nextID(),
+		EntryID:        entryID,
 		Kind:           "compaction",
 		CompactSummary: rec.Summary,
 		CompactBefore:  rec.TokensBefore,
@@ -15851,22 +18180,22 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 		switch e.Content.Role {
 		case genai.RoleUser:
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-				t.applyToolResponses(responses, e.ToolDiffs)
+				t.applyToolResponses(e.ID, responses, e.ToolDiffs)
 			}
-			t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
+			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
 		case genai.RoleModel:
-			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
+			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
 			for _, call := range llm.ContentFunctionCalls(e.Content) {
-				t.startTool(rt, call.ID, call, false)
+				t.startTool(rt, e.ID, call.ID, call, false)
 			}
 		}
 	case session.EntryBash:
 		if e.Bash != nil {
 			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
-			t.finishBash(e.Bash, nil)
+			t.finishBash(e.ID, e.Bash, nil)
 		}
 	case session.EntryCompaction:
-		t.appendCompaction(e.Compaction)
+		t.appendCompaction(e.ID, e.Compaction)
 	}
 }
 
