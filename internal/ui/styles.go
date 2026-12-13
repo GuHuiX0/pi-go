@@ -225,6 +225,10 @@ func (st themeStyles) renderDiff(diff string, maxLines int, expanded bool) strin
 }
 
 func (st themeStyles) renderSnippet(text string, maxLines int, expanded bool) string {
+	return st.renderSnippetStyled(text, maxLines, expanded, st.toolOutput)
+}
+
+func (st themeStyles) renderSnippetStyled(text string, maxLines int, expanded bool, bodyStyle lipgloss.Style) string {
 	text = strings.TrimRight(text, "\n")
 	if text == "" {
 		return ""
@@ -234,9 +238,9 @@ func (st themeStyles) renderSnippet(text string, maxLines int, expanded bool) st
 		hidden := len(lines) - maxLines
 		lines = lines[len(lines)-maxLines:]
 		head := st.dim.Render(fmt.Sprintf("... (%d earlier lines hidden; Ctrl+O to expand)", hidden))
-		return head + "\n" + st.toolOutput.Render(strings.Join(lines, "\n"))
+		return head + "\n" + bodyStyle.Render(strings.Join(lines, "\n"))
 	}
-	return st.toolOutput.Render(strings.Join(lines, "\n"))
+	return bodyStyle.Render(strings.Join(lines, "\n"))
 }
 
 // renderMarkdownLight applies lightweight terminal styling to assistant prose and fenced code blocks
@@ -299,8 +303,13 @@ func wrapLine(s string, width int) string {
 	if width <= 10 {
 		return s
 	}
+	hasTab := strings.ContainsRune(s, '\t')
+	// Fast path: for non-tab valid UTF-8, display width never exceeds byte length.
+	if !hasTab && len(s) <= width {
+		return s
+	}
 	measured := s
-	if strings.ContainsRune(s, '\t') {
+	if hasTab {
 		// Expand tabs conservatively (8-col terminal tab stops) before deciding whether wrapping is needed.
 		measured = strings.ReplaceAll(s, "\t", "        ")
 	}

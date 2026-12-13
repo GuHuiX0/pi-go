@@ -22,6 +22,7 @@ const (
 	pasteCollapseLines     = 5
 	pasteCollapseChars     = 400
 	viewportRedrawInterval = 33 * time.Millisecond // ~30fps cap during streaming
+	maxStreamDrainBatch    = 64
 )
 
 // RunTUI launches the full-screen Bubble Tea v2 interactive terminal interface.
@@ -219,20 +220,68 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case agentEventMsg:
-		m.applyAgentEvent(msg.ev)
-		if msg.ev.Kind == agent.EventAssistantEnd ||
-			msg.ev.Kind == agent.EventCompactionEnd || msg.ev.Kind == agent.EventBashEnd {
+		needImmediateRefresh := false
+		needThrottledRefresh := false
+		needStatsRefresh := false
+		var finished *runFinishedMsg
+
+		handleEv := func(ev agent.Event) {
+			m.applyAgentEvent(ev)
+			if ev.Kind == agent.EventAssistantEnd ||
+				ev.Kind == agent.EventCompactionEnd || ev.Kind == agent.EventBashEnd {
+				needStatsRefresh = true
+			}
+			switch ev.Kind {
+			case agent.EventTextDelta, agent.EventThoughtDelta, agent.EventToolUpdate, agent.EventBashUpdate:
+				needThrottledRefresh = true
+			case agent.EventUsage, agent.EventTurnStart, agent.EventTurnEnd:
+				// No transcript item changed; avoid redundant viewport rebuild.
+			default:
+				needImmediateRefresh = true
+			}
+		}
+
+		handleEv(msg.ev)
+
+		// Non-blockingly drain queued stream events in one Update/View cycle so fast token
+		// bursts don't cause redundant full-screen Bubble Tea View() diffs.
+		if m.streamCh != nil {
+		drainLoop:
+			for drained := 1; drained < maxStreamDrainBatch; drained++ {
+				select {
+				case next, ok := <-m.streamCh:
+					if !ok {
+						m.streamCh = nil
+						break drainLoop
+					}
+					switch typed := next.(type) {
+					case agentEventMsg:
+						handleEv(typed.ev)
+					case runFinishedMsg:
+						rf := typed
+						finished = &rf
+						break drainLoop
+					}
+				default:
+					break drainLoop
+				}
+			}
+		}
+
+		if needStatsRefresh {
 			m.stats = m.rt.Stats()
 		}
-		var flushCmd tea.Cmd
-		switch msg.ev.Kind {
-		case agent.EventTextDelta, agent.EventThoughtDelta, agent.EventToolUpdate, agent.EventBashUpdate:
-			flushCmd = m.scheduleViewportRefresh()
-		case agent.EventUsage, agent.EventTurnStart, agent.EventTurnEnd:
-			// No transcript item changed; avoid redundant viewport rebuild.
-		default:
-			m.refreshViewport()
+		if finished != nil {
+			return m.handleRunFinished(*finished)
 		}
+
+		var flushCmd tea.Cmd
+		if needImmediateRefresh {
+			m.refreshViewport()
+		} else if needThrottledRefresh {
+			flushCmd = m.scheduleViewportRefresh()
+		}
+
 		var cmds []tea.Cmd
 		if flushCmd != nil {
 			cmds = append(cmds, flushCmd)
@@ -243,50 +292,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case runFinishedMsg:
-		m.running = false
-		m.runningPrompt = false
-		m.runLabel = ""
-		m.cancelRun = nil
-		m.runDone = nil
-		m.streamCh = nil
-		errShown := m.runErrorShown
-		m.runErrorShown = false
-		m.finishStreamingAssistant()
-
-		// Clear runtime steering queue so nothing lingers across runs; UI preserves any unconsumed items below.
-		m.rt.ClearSteering()
-
-		if msg.err != nil {
-			switch {
-			case errors.Is(msg.err, context.Canceled):
-				m.appendNotice("Cancelled.", false)
-			case errors.Is(msg.err, agent.ErrMaxTurnsReached):
-				m.appendNotice(
-					fmt.Sprintf("%s. Send \"continue\" to keep going, or adjust with --max-turns.", msg.err.Error()),
-					false,
-				)
-			case !errShown:
-				m.appendNotice(msg.err.Error(), true)
-			}
-			// Preserve any unsent steering/follow-up input in the composer on cancel, max-turns pause, or error.
-			m.restoreUnsentQueue()
-		} else if len(m.queuedSteering) > 0 {
-			// Steering submitted after the agent's last check before runFinishedMsg arrived:
-			// promote it into queuedFollowUps so it runs immediately next instead of being lost.
-			m.queuedFollowUps = append(m.queuedSteering, m.queuedFollowUps...)
-			m.queuedSteering = nil
-		}
-
-		m.stats = m.rt.Stats()
-		m.composer.Focus()
-		m.refreshViewport()
-		if msg.err == nil && len(m.queuedFollowUps) > 0 {
-			next := m.queuedFollowUps[0]
-			m.queuedFollowUps = m.queuedFollowUps[1:]
-			m.followTail = true
-			return m, m.handleUserSubmit(next)
-		}
-		return m, nil
+		return m.handleRunFinished(msg)
 
 	case tea.MouseWheelMsg:
 		var cmd tea.Cmd
@@ -299,12 +305,55 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
-	prev := m.composer.Value()
 	m.composer, cmd = m.composer.Update(msg)
-	if m.composer.Value() != prev {
-		m.syncComposerHeight()
-	}
 	return m, cmd
+}
+
+func (m *tuiModel) handleRunFinished(msg runFinishedMsg) (tea.Model, tea.Cmd) {
+	m.running = false
+	m.runningPrompt = false
+	m.runLabel = ""
+	m.cancelRun = nil
+	m.runDone = nil
+	m.streamCh = nil
+	errShown := m.runErrorShown
+	m.runErrorShown = false
+	m.finishStreamingAssistant()
+
+	// Clear runtime steering queue so nothing lingers across runs; UI preserves any unconsumed items below.
+	m.rt.ClearSteering()
+
+	if msg.err != nil {
+		switch {
+		case errors.Is(msg.err, context.Canceled):
+			m.appendNotice("Cancelled.", false)
+		case errors.Is(msg.err, agent.ErrMaxTurnsReached):
+			m.appendNotice(
+				fmt.Sprintf("%s. Send \"continue\" to keep going, or adjust with --max-turns.", msg.err.Error()),
+				false,
+			)
+		case !errShown:
+			m.appendNotice(msg.err.Error(), true)
+		}
+		// Preserve any unsent steering/follow-up input in the composer on cancel, max-turns pause, or error.
+		m.restoreUnsentQueue()
+	} else if len(m.queuedSteering) > 0 {
+		// Steering submitted after the agent's last check before runFinishedMsg arrived:
+		// promote it into queuedFollowUps so it runs immediately next instead of being lost.
+		m.queuedFollowUps = append(m.queuedSteering, m.queuedFollowUps...)
+		m.queuedSteering = nil
+	}
+
+	m.stats = m.rt.Stats()
+	m.composer.Focus()
+	m.refreshViewport()
+	if msg.err == nil && len(m.queuedFollowUps) > 0 {
+		next := m.queuedFollowUps[0]
+		m.queuedFollowUps = m.queuedFollowUps[1:]
+		m.followTail = true
+		return m, m.handleUserSubmit(next)
+	}
+	return m, nil
 }
 
 // insertPastedText inserts short pastes inline and collapses large pastes into a compact
@@ -853,8 +902,7 @@ func (m *tuiModel) refreshViewport() {
 	}
 	m.viewportDirty = false
 	m.lastRefreshAt = time.Now()
-	content := m.renderTranscript()
-	m.viewport.SetContent(content)
+	m.viewport.SetContentLines(m.renderTranscriptLines())
 	if m.followTail {
 		m.viewport.GotoBottom()
 	}

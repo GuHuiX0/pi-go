@@ -210,15 +210,15 @@ func (t *BashTool) Execute(ctx context.Context, rawArgs json.RawMessage, onUpdat
 	}
 
 	if out.Cancelled {
-		return Result{Output: text + "\n\nCommand cancelled.", Meta: meta}, errors.New(text + "\n\nCommand cancelled.")
+		return Result{Output: text + "\n\nCommand cancelled.", Meta: meta}, errors.New("command cancelled")
 	}
 	if out.TimedOut {
 		msg := fmt.Sprintf("%s\n\nCommand timed out after %s.", text, timeout)
-		return Result{Output: msg, Meta: meta}, errors.New(msg)
+		return Result{Output: msg, Meta: meta}, fmt.Errorf("command timed out after %s", timeout)
 	}
 	if out.ExitCode != 0 {
 		msg := fmt.Sprintf("%s\n\nCommand exited with code %d.", text, out.ExitCode)
-		return Result{Output: msg, Meta: meta}, errors.New(msg)
+		return Result{Output: msg, Meta: meta}, fmt.Errorf("command exited with code %d", out.ExitCode)
 	}
 	return Result{Output: text, Meta: meta}, nil
 }

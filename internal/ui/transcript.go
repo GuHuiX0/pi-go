@@ -64,7 +64,7 @@ type chatItem struct {
 
 type itemRenderCache struct {
 	valid        bool
-	output       string
+	lines        []string
 	version      uint64
 	width        int
 	showThinking bool
@@ -545,7 +545,7 @@ func (m *tuiModel) applyAgentEvent(ev agent.Event) {
 
 // --- Transcript rendering ---
 
-func (m *tuiModel) renderTranscript() string {
+func (m *tuiModel) renderTranscriptLines() []string {
 	contentWidth := max(24, m.width-2)
 	if len(m.items) == 0 {
 		toolsLine := "Tools: (none)"
@@ -557,43 +557,63 @@ func (m *tuiModel) renderTranscript() string {
 			m.styles.dim.Render(toolsLine),
 			m.styles.dim.Render("Type a prompt, /help for commands, or !<cmd> to run bash."),
 		}, "\n")
-		return "\n" + m.styles.itemPad.Render(welcome)
+		return strings.Split("\n"+m.styles.itemPad.Render(welcome), "\n")
 	}
 
-	blocks := make([]string, 0, len(m.items))
+	totalLines := 0
+	nonEmpty := 0
+	itemLines := make([][]string, len(m.items))
 	for i := range m.items {
 		it := &m.items[i]
+		var lines []string
 		if it.isFinished() && it.cache.valid &&
 			it.cache.version == it.version &&
 			it.cache.width == contentWidth &&
 			it.cache.showThinking == m.showThinking &&
 			it.cache.expandTools == m.expandTools {
-			if it.cache.output != "" {
-				blocks = append(blocks, it.cache.output)
-			}
-			continue
-		}
-		rendered := m.renderItem(it, contentWidth)
-		if rendered != "" {
-			rendered = m.styles.itemPad.Render(rendered)
-		}
-		if it.isFinished() {
-			it.cache = itemRenderCache{
-				valid:        true,
-				output:       rendered,
-				version:      it.version,
-				width:        contentWidth,
-				showThinking: m.showThinking,
-				expandTools:  m.expandTools,
-			}
+			lines = it.cache.lines
 		} else {
-			it.cache.valid = false
+			rendered := m.renderItem(it, contentWidth)
+			if rendered != "" {
+				rendered = m.styles.itemPad.Render(rendered)
+				lines = strings.Split(rendered, "\n")
+			}
+			if it.isFinished() {
+				it.cache = itemRenderCache{
+					valid:        true,
+					lines:        lines,
+					version:      it.version,
+					width:        contentWidth,
+					showThinking: m.showThinking,
+					expandTools:  m.expandTools,
+				}
+			} else {
+				it.cache.valid = false
+			}
 		}
-		if rendered != "" {
-			blocks = append(blocks, rendered)
+		if len(lines) > 0 {
+			itemLines[i] = lines
+			totalLines += len(lines)
+			nonEmpty++
 		}
 	}
-	return strings.Join(blocks, "\n\n")
+
+	if nonEmpty == 0 {
+		return nil
+	}
+	out := make([]string, 0, totalLines+nonEmpty-1)
+	first := true
+	for _, lines := range itemLines {
+		if len(lines) == 0 {
+			continue
+		}
+		if !first {
+			out = append(out, "")
+		}
+		first = false
+		out = append(out, lines...)
+	}
+	return out
 }
 
 func (m *tuiModel) renderItem(it *chatItem, width int) string {
@@ -651,7 +671,7 @@ func (m *tuiModel) renderItem(it *chatItem, width int) string {
 			body = m.styles.renderDiff(it.toolDiff, 24, m.expandTools)
 		case it.toolOutput != "":
 			if it.isError {
-				body = m.styles.diffDel.Render(wrapLine(strings.TrimSpace(it.toolOutput), max(20, width-6)))
+				body = m.styles.renderSnippetStyled(it.toolOutput, 10, m.expandTools, m.styles.diffDel)
 			} else {
 				maxLines := 10
 				if m.rt.IsReadOnlyTool(toolName) && !m.expandTools {

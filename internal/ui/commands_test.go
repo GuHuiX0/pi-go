@@ -222,11 +222,11 @@ func TestTUIUpdateStreamingThrottleAndRenderCache(t *testing.T) {
 	if !m.items[0].cache.valid {
 		t.Fatalf("expected finished user item to be cached")
 	}
-	if !strings.HasPrefix(m.items[0].cache.output, " ") {
-		t.Fatalf("expected horizontal item padding to be cached per item, got %q", m.items[0].cache.output)
+	if len(m.items[0].cache.lines) == 0 || !strings.HasPrefix(m.items[0].cache.lines[0], " ") {
+		t.Fatalf("expected horizontal item padding to be cached per item, got %q", m.items[0].cache.lines)
 	}
-	// Replace cached string with sentinel to prove streaming does not re-render finished items.
-	m.items[0].cache.output = "SENTINEL_CACHED_USER"
+	// Replace cached lines with sentinel to prove streaming does not re-render finished items.
+	m.items[0].cache.lines = []string{"SENTINEL_CACHED_USER"}
 
 	// Rapid streaming deltas right after refresh should coalesce via viewportPending/viewportDirty.
 	_, cmd1 := m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventThoughtDelta, Delta: "deep reasoning"}})
@@ -882,5 +882,80 @@ func TestTUIMaxTurnsShowsNonErrorContinueNotice(t *testing.T) {
 	}
 	if m.composer.Value() != "keep going after pause" {
 		t.Fatalf("expected queued steering restored to composer on max-turns pause, got %q", m.composer.Value())
+	}
+}
+
+func TestTUIStreamChannelDrainsBurstAndHandlesTrailingRunFinished(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	ch := make(chan tea.Msg, 16)
+	m.running = true
+	m.streamCh = ch
+
+	// Queue a burst of deltas + assistant end + runFinishedMsg in the channel.
+	ch <- agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "world"}}
+	ch <- agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "!"}}
+	ch <- agentEventMsg{ev: agent.Event{Kind: agent.EventAssistantEnd}}
+	ch <- runFinishedMsg{err: nil}
+
+	// Delivering the first delta drains the entire burst and cleanly processes runFinishedMsg in one Update.
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventTextDelta, Delta: "Hello "}})
+	if m.running {
+		t.Fatalf("expected drained runFinishedMsg to end active run")
+	}
+	if len(m.items) != 1 || m.items[0].text != "Hello world!" || m.items[0].streaming {
+		t.Fatalf("unexpected drained assistant item: %+v", m.items)
+	}
+}
+
+func TestTUIErrorToolOutputCollapsesUntilExpandToggle(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	m := newTUIModel(rt, "")
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m.running = true
+
+	call := &genai.FunctionCall{ID: "err1", Name: "bash", Args: map[string]any{"command": "go test ./..."}}
+	m.Update(agentEventMsg{ev: agent.Event{Kind: agent.EventToolStart, CallKey: "err1", FunctionCall: call}})
+
+	var lines []string
+	for i := 1; i <= 30; i++ {
+		lines = append(lines, "FAIL-LINE-"+string(rune('A'+(i-1)%26)))
+	}
+	m.Update(agentEventMsg{ev: agent.Event{
+		Kind:         agent.EventToolEnd,
+		CallKey:      "err1",
+		FunctionCall: call,
+		ToolResult:   &tool.Result{Output: strings.Join(lines, "\n")},
+		Err:          errors.New("command exited with code 1"),
+	}})
+
+	collapsed := m.viewport.View()
+	if !strings.Contains(collapsed, "20 earlier lines hidden") {
+		t.Fatalf("expected failed tool output to collapse by default:\n%s", collapsed)
+	}
+
+	m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	expanded := m.viewport.View()
+	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "FAIL-LINE-A") {
+		t.Fatalf("expected Ctrl+O to expand failed tool output:\n%s", expanded)
 	}
 }
