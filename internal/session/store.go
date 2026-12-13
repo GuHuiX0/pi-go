@@ -88,6 +88,14 @@ type ConfigRecord struct {
 	ThinkingLevel llm.ThinkingLevel `json:"thinking_level,omitempty"`
 }
 
+// BlobRef references an external content-addressed binary attachment (e.g. inline image)
+// stored under <sessionDir>/blobs/<sha256> instead of base64 inside JSONL lines.
+type BlobRef struct {
+	SHA256   string `json:"sha256"`
+	MIMEType string `json:"mime_type"`
+	Size     int    `json:"size"`
+}
+
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
 	Type       EntryType         `json:"type"`
@@ -100,6 +108,7 @@ type Entry struct {
 	StopReason string            `json:"stop_reason,omitempty"`
 	Usage      *llm.Usage        `json:"usage,omitempty"`
 	ToolDiffs  map[string]string `json:"tool_diffs,omitempty"`
+	BlobRefs   map[int]BlobRef   `json:"blob_refs,omitempty"`
 	Bash       *BashRecord       `json:"bash,omitempty"`
 	Compaction *CompactionRecord `json:"compaction,omitempty"`
 	Config     *ConfigRecord     `json:"config,omitempty"`
@@ -288,6 +297,7 @@ func Open(path string) (*Store, error) {
 			s.createdAt = e.Timestamp
 			continue
 		}
+		hydrateEntryBlobs(path, &e)
 		s.entries = append(s.entries, e)
 	}
 	if err := scanner.Err(); err != nil {
@@ -548,6 +558,13 @@ func cloneEntry(e Entry) Entry {
 		}
 		cp.ToolDiffs = diffs
 	}
+	if len(e.BlobRefs) > 0 {
+		refs := make(map[int]BlobRef, len(e.BlobRefs))
+		for k, v := range e.BlobRefs {
+			refs[k] = v
+		}
+		cp.BlobRefs = refs
+	}
 	if e.Bash != nil {
 		b := *e.Bash
 		cp.Bash = &b
@@ -715,7 +732,7 @@ func writeSessionFile(path string, hdr Entry, entries []Entry) error {
 	}
 	return fsutil.AtomicWrite(path, 0o600, ".pi-session-*", func(w io.Writer) error {
 		writeLine := func(e Entry) error {
-			b, merr := json.Marshal(e)
+			b, merr := marshalEntryForDisk(path, e)
 			if merr != nil {
 				return merr
 			}
@@ -732,6 +749,114 @@ func writeSessionFile(path string, hdr Entry, entries []Entry) error {
 		}
 		return nil
 	})
+}
+
+func hasInlineBlob(c *genai.Content) bool {
+	if c == nil {
+		return false
+	}
+	for _, p := range c.Parts {
+		if p != nil && p.InlineData != nil && len(p.InlineData.Data) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// marshalEntryForDisk externalizes InlineData binary payloads to content-addressed files under
+// <sessionDir>/blobs/<sha256> so JSONL lines remain compact while keeping in-memory entries untouched.
+func marshalEntryForDisk(sessionFilePath string, e Entry) ([]byte, error) {
+	if e.Type != EntryContent || !hasInlineBlob(e.Content) || sessionFilePath == "" {
+		return json.Marshal(e)
+	}
+
+	blobsDir := filepath.Join(filepath.Dir(sessionFilePath), "blobs")
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create session blobs dir: %w", err)
+	}
+
+	diskEntry := e
+	partsCopy := make([]*genai.Part, len(e.Content.Parts))
+	refs := make(map[int]BlobRef)
+
+	for i, p := range e.Content.Parts {
+		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
+			partsCopy[i] = p
+			continue
+		}
+		sum := sha256.Sum256(p.InlineData.Data)
+		hashHex := hex.EncodeToString(sum[:])
+		blobPath := filepath.Join(blobsDir, hashHex)
+		if _, err := os.Stat(blobPath); errors.Is(err, os.ErrNotExist) {
+			if werr := fsutil.AtomicWriteFile(blobPath, p.InlineData.Data, 0o600); werr != nil {
+				return nil, fmt.Errorf("write session blob %s: %w", hashHex, werr)
+			}
+		} else if err != nil {
+			return nil, fmt.Errorf("stat session blob %s: %w", hashHex, err)
+		}
+
+		pCopy := *p
+		pCopy.InlineData = nil
+		partsCopy[i] = &pCopy
+		refs[i] = BlobRef{
+			SHA256:   hashHex,
+			MIMEType: p.InlineData.MIMEType,
+			Size:     len(p.InlineData.Data),
+		}
+	}
+
+	diskEntry.Content = &genai.Content{
+		Role:  e.Content.Role,
+		Parts: partsCopy,
+	}
+	diskEntry.BlobRefs = refs
+	return json.Marshal(diskEntry)
+}
+
+func hydrateEntryBlobs(sessionFilePath string, e *Entry) {
+	if e == nil || len(e.BlobRefs) == 0 || e.Content == nil {
+		return
+	}
+	blobsDir := filepath.Join(filepath.Dir(sessionFilePath), "blobs")
+	for idx, ref := range e.BlobRefs {
+		if idx < 0 || idx >= len(e.Content.Parts) {
+			continue
+		}
+		if e.Content.Parts[idx] == nil {
+			e.Content.Parts[idx] = &genai.Part{}
+		}
+		if !isValidSHA256Hex(ref.SHA256) {
+			e.Content.Parts[idx].Text = fmt.Sprintf("[invalid attachment ref %s]", ref.MIMEType)
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(blobsDir, ref.SHA256))
+		if err != nil {
+			mime := ref.MIMEType
+			if mime == "" {
+				mime = "attachment"
+			}
+			e.Content.Parts[idx].Text = fmt.Sprintf("[missing attached %s (%s)]", mime, fsutil.FormatSize(int64(ref.Size)))
+			continue
+		}
+		e.Content.Parts[idx].InlineData = &genai.Blob{
+			MIMEType: ref.MIMEType,
+			Data:     data,
+		}
+	}
+	e.BlobRefs = nil
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
@@ -846,7 +971,7 @@ func (s *Store) persistLocked(e Entry) error {
 		s.headerSaved = true
 	}
 
-	b, err := json.Marshal(e)
+	b, err := marshalEntryForDisk(s.filePath, e)
 	if err != nil {
 		return err
 	}
@@ -854,15 +979,52 @@ func (s *Store) persistLocked(e Entry) error {
 	return err
 }
 
+// LastConfig returns the most recently recorded model and thinking level without cloning history.
+func (s *Store) LastConfig() (model string, thinking llm.ThinkingLevel) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.entries {
+		switch e.Type {
+		case EntryConfig:
+			if e.Config != nil {
+				if e.Config.Model != "" {
+					model = e.Config.Model
+				}
+				if e.Config.ThinkingLevel != "" {
+					thinking = e.Config.ThinkingLevel
+				}
+			}
+		case EntryContent:
+			if e.Model != "" {
+				model = e.Model
+			}
+		}
+	}
+	return model, thinking
+}
+
+// BuildAPIContents constructs API-ready []*genai.Content in a single copy pass, avoiding the
+// double deep-copy of calling BuildContext followed by llm.PrepareContentsForAPI.
+func (s *Store) BuildAPIContents() []*genai.Content {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	view := buildContextFromEntries(s.entries, false)
+	return llm.PrepareContentsForAPI(view.Contents)
+}
+
 // BuildContext reconstructs active native []*genai.Content, config, and cumulative usage.
 func (s *Store) BuildContext() ContextView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return BuildContextFromEntries(s.entries)
+	return buildContextFromEntries(s.entries, true)
 }
 
 // BuildContextFromEntries projects session entries into native Gemini []*genai.Content.
 func BuildContextFromEntries(entries []Entry) ContextView {
+	return buildContextFromEntries(entries, true)
+}
+
+func buildContextFromEntries(entries []Entry, clone bool) ContextView {
 	view := ContextView{LastCompactionIndex: -1}
 
 	for i, e := range entries {
@@ -895,7 +1057,11 @@ func BuildContextFromEntries(entries []Entry) ContextView {
 		switch e.Type {
 		case EntryContent:
 			if e.Content != nil {
-				view.Contents = append(view.Contents, llm.CloneContent(e.Content))
+				if clone {
+					view.Contents = append(view.Contents, llm.CloneContent(e.Content))
+				} else {
+					view.Contents = append(view.Contents, e.Content)
+				}
 			}
 		case EntryBash:
 			if e.Bash != nil && !e.Bash.ExcludeFromContext {

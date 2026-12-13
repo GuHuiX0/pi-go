@@ -108,7 +108,7 @@ func entryModelContextTokens(e Entry) int {
 // EstimateContextTokens estimates the current prompt size using the latest valid model usage
 // (recorded after any compaction) plus estimated tokens of any subsequent entries.
 func EstimateContextTokens(entries []Entry) int {
-	view := BuildContextFromEntries(entries)
+	view := buildContextFromEntries(entries, false)
 	if len(view.Contents) == 0 {
 		return 0
 	}

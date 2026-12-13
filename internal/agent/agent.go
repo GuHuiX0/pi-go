@@ -166,12 +166,12 @@ func NewRuntime(cfg Config) *Runtime {
 		store = session.NewMemory(cfg.CWD)
 	}
 
-	view := store.BuildContext()
-	if cfg.Model == "" && view.Model != "" {
-		model = view.Model
+	savedModel, savedThinking := store.LastConfig()
+	if cfg.Model == "" && savedModel != "" {
+		model = savedModel
 	}
-	if cfg.ThinkingLevel == "" && view.ThinkingLevel != "" {
-		thinking = view.ThinkingLevel
+	if cfg.ThinkingLevel == "" && savedThinking != "" {
+		thinking = savedThinking
 	}
 
 	var (
@@ -325,14 +325,14 @@ func (r *Runtime) SwitchSession(path string) error {
 	if err != nil {
 		return err
 	}
-	view := store.BuildContext()
+	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
 	r.store = store
-	if view.Model != "" {
-		r.model = view.Model
+	if savedModel != "" {
+		r.model = savedModel
 	}
-	if view.ThinkingLevel != "" {
-		r.thinking = view.ThinkingLevel
+	if savedThinking != "" {
+		r.thinking = savedThinking
 	}
 	r.mu.Unlock()
 	r.ClearSteering()
@@ -366,13 +366,13 @@ func (r *Runtime) UndoLastTurn() (int, error) {
 		return 0, err
 	}
 	r.ClearSteering()
-	view := store.BuildContext()
+	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
-	if view.Model != "" {
-		r.model = view.Model
+	if savedModel != "" {
+		r.model = savedModel
 	}
-	if view.ThinkingLevel != "" {
-		r.thinking = view.ThinkingLevel
+	if savedThinking != "" {
+		r.thinking = savedThinking
 	}
 	r.mu.Unlock()
 	return removed, nil
@@ -550,8 +550,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		thinking := r.thinking
 		r.mu.RUnlock()
 
-		view := store.BuildContext()
-		contents := llm.PrepareContentsForAPI(view.Contents)
+		contents := store.BuildAPIContents()
 		genCfg := &genai.GenerateContentConfig{
 			SystemInstruction: genai.NewContentFromText(r.SystemPrompt(), genai.RoleUser),
 			Tools:             r.tools.GenAITools(),

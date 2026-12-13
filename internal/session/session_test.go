@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"iter"
 	"os"
@@ -447,5 +448,105 @@ func TestStoreToolDiffsForkAndUndo(t *testing.T) {
 	}
 	if len(reopenedFork.Entries()) != 3 || reopenedFork.Entries()[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
 		t.Fatalf("unexpected reopened forked entries after undo: %d", len(reopenedFork.Entries()))
+	}
+}
+
+func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New("/tmp/images", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imgBytes := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, 1024) // 8KB PNG-like payload
+	turn1 := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			genai.NewPartFromText("inspect this screenshot"),
+			genai.NewPartFromBytes(imgBytes, "image/png"),
+		},
+	}
+	if _, err := store.AppendContent(turn1, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Appending the identical image a second time must deduplicate to one blob file.
+	if _, err := store.AppendContent(turn1, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// JSONL file on disk must stay small (no embedded base64 payload).
+	jsonlInfo, err := os.Stat(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonlInfo.Size() > 2048 {
+		t.Fatalf("expected JSONL file without embedded base64 (<2KB), got %d bytes", jsonlInfo.Size())
+	}
+
+	blobsDir := filepath.Join(dir, "blobs")
+	blobEntries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		t.Fatalf("ReadDir blobs: %v", err)
+	}
+	if len(blobEntries) != 1 {
+		t.Fatalf("expected 1 deduplicated blob file, got %d", len(blobEntries))
+	}
+	blobData, err := os.ReadFile(filepath.Join(blobsDir, blobEntries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blobData, imgBytes) {
+		t.Fatalf("blob file contents mismatch")
+	}
+
+	// Open rehydrates native InlineData bytes cleanly and clears BlobRefs.
+	reopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	entries := reopened.Entries()
+	if len(entries) != 2 || len(entries[0].BlobRefs) != 0 {
+		t.Fatalf("unexpected reopened entries: len=%d blobRefs=%v", len(entries), entries[0].BlobRefs)
+	}
+	gotBlob := entries[0].Content.Parts[1].InlineData
+	if gotBlob == nil || gotBlob.MIMEType != "image/png" || !bytes.Equal(gotBlob.Data, imgBytes) {
+		t.Fatalf("rehydrated InlineData mismatch: %+v", gotBlob)
+	}
+
+	// BuildAPIContents isolates returned buffers so hook mutations never corrupt Store.
+	apiContents := reopened.BuildAPIContents()
+	if len(apiContents) != 1 || len(apiContents[0].Parts) != 4 { // 2 merged user turns x (text+image)
+		t.Fatalf("unexpected merged API contents: %+v", apiContents)
+	}
+	apiContents[0].Parts[1].InlineData.Data[0] ^= 0xff
+	if !bytes.Equal(reopened.Entries()[0].Content.Parts[1].InlineData.Data, imgBytes) {
+		t.Fatalf("BuildAPIContents aliased Store InlineData bytes")
+	}
+
+	// Fork into a different session directory copies side-file blobs cleanly.
+	otherDir := filepath.Join(t.TempDir(), "forked")
+	forked, err := reopened.Fork(otherDir)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	forkedReopened, err := Open(forked.FilePath())
+	if err != nil {
+		t.Fatalf("Open forked: %v", err)
+	}
+	if !bytes.Equal(forkedReopened.Entries()[0].Content.Parts[1].InlineData.Data, imgBytes) {
+		t.Fatalf("forked session lost side-file image blob")
+	}
+
+	// Missing blob file on disk degrades gracefully to a text placeholder instead of failing Open.
+	if err := os.Remove(filepath.Join(blobsDir, blobEntries[0].Name())); err != nil {
+		t.Fatal(err)
+	}
+	degraded, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatalf("Open with missing blob failed: %v", err)
+	}
+	p1 := degraded.Entries()[0].Content.Parts[1]
+	if p1.InlineData != nil || !strings.Contains(p1.Text, "missing attached image/png") {
+		t.Fatalf("expected missing attachment placeholder, got %+v", p1)
 	}
 }
