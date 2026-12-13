@@ -3,7 +3,10 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"iter"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -260,5 +263,40 @@ func TestCollectSignedPartCoalescingAndDeepClone(t *testing.T) {
 	prepared[0].Parts[3].FunctionCall.Args["path"] = "HOOK_MUTATED"
 	if res.Content.Parts[0].Text != "part1-apart1-b" || string(res.Content.Parts[0].ThoughtSignature) != "SIG_A" || res.Content.Parts[3].FunctionCall.Args["path"] != "a.go" {
 		t.Fatalf("PrepareContentsForAPI aliased input parts")
+	}
+}
+
+func TestIsContextOverflowChecksAPIErrorFirst(t *testing.T) {
+	// 413 Payload Too Large -> overflow even without matching phrase.
+	if !IsContextOverflow(genai.APIError{Code: http.StatusRequestEntityTooLarge, Message: "payload too large"}) {
+		t.Fatalf("expected HTTP 413 APIError to be treated as context overflow")
+	}
+	// 400 INVALID_ARGUMENT with token-limit message -> overflow (value and pointer wrapped).
+	if !IsContextOverflow(fmt.Errorf("wrapped: %w", genai.APIError{
+		Code:    http.StatusBadRequest,
+		Status:  "INVALID_ARGUMENT",
+		Message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+	})) {
+		t.Fatalf("expected 400 INVALID_ARGUMENT token overflow to match")
+	}
+	// 429 RESOURCE_EXHAUSTED must NOT be misclassified as context overflow even if wording mentions tokens.
+	if IsContextOverflow(genai.APIError{
+		Code:    http.StatusTooManyRequests,
+		Status:  "RESOURCE_EXHAUSTED",
+		Message: "token count exceeds per-minute quota",
+	}) {
+		t.Fatalf("expected 429 RESOURCE_EXHAUSTED not to be classified as context overflow")
+	}
+	// 400 INVALID_ARGUMENT for unrelated reason -> not overflow.
+	if IsContextOverflow(genai.APIError{
+		Code:    http.StatusBadRequest,
+		Status:  "INVALID_ARGUMENT",
+		Message: "API key not valid",
+	}) {
+		t.Fatalf("expected unrelated 400 error not to match context overflow")
+	}
+	// Non-APIError fallback still matches plain error text.
+	if !IsContextOverflow(errors.New("request payload size exceeds limit")) {
+		t.Fatalf("expected plain overflow error string fallback to match")
 	}
 }

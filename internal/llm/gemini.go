@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"net/http"
 	"strings"
 
 	"google.golang.org/genai"
@@ -580,13 +581,52 @@ func repairUnansweredCalls(contents []*genai.Content) []*genai.Content {
 }
 
 // IsContextOverflow reports whether err indicates the prompt exceeded Gemini's context window.
+// Structured genai.APIError codes/statuses are checked first so rate limits (429) or server errors
+// are never misclassified as context overflows.
 func IsContextOverflow(err error) bool {
 	if err == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
+	if apiErr, ok := asAPIError(err); ok {
+		if apiErr.Code == http.StatusRequestEntityTooLarge {
+			return true
+		}
+		if apiErr.Code != 0 && apiErr.Code != http.StatusBadRequest {
+			return false
+		}
+		if apiErr.Status != "" && apiErr.Status != "INVALID_ARGUMENT" && apiErr.Status != "FAILED_PRECONDITION" {
+			return false
+		}
+		if containsContextOverflowPhrase(apiErr.Message) {
+			return true
+		}
+		for _, detail := range apiErr.Details {
+			if b, merr := json.Marshal(detail); merr == nil && containsContextOverflowPhrase(string(b)) {
+				return true
+			}
+		}
+		return false
+	}
+	return containsContextOverflowPhrase(err.Error())
+}
+
+func asAPIError(err error) (genai.APIError, bool) {
+	var apiErr genai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr, true
+	}
+	var apiErrPtr *genai.APIError
+	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
+		return *apiErrPtr, true
+	}
+	return genai.APIError{}, false
+}
+
+func containsContextOverflowPhrase(msg string) bool {
+	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "exceeds the maximum number of tokens") ||
 		strings.Contains(lower, "token count exceeds") ||
 		strings.Contains(lower, "maximum context length") ||
-		strings.Contains(lower, "request payload size exceeds")
+		strings.Contains(lower, "request payload size exceeds") ||
+		strings.Contains(lower, "context length exceeded")
 }

@@ -718,3 +718,82 @@ func TestEditDiffPersistedInEntryWithoutBloatingFunctionResponse(t *testing.T) {
 		t.Fatalf("expected persisted ToolDiffs for edit_1 in reopened session")
 	}
 }
+
+func TestMaxTurnsReturnsTypedErrorAndSupportsUnlimited(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream that always issues a tool call for the first 3 turns, then answers on turn 4.
+	makeStream := func() llm.StreamFunc {
+		turn := 0
+		return func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+			turn++
+			cur := turn
+			return func(yield func(*genai.GenerateContentResponse, error) bool) {
+				if cur <= 3 {
+					yield(&genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{{
+							FinishReason: genai.FinishReasonStop,
+							Content: &genai.Content{
+								Role: genai.RoleModel,
+								Parts: []*genai.Part{{
+									FunctionCall: &genai.FunctionCall{Name: "read", Args: map[string]any{"path": "f.txt"}},
+								}},
+							},
+						}},
+					}, nil)
+					return
+				}
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("finished on turn 4", genai.RoleModel),
+					}},
+				}, nil)
+			}
+		}
+	}
+
+	// 1. Capped at MaxTurns=2 pauses with ErrMaxTurnsReached without emitting a red EventError.
+	rtCapped := NewRuntime(Config{
+		Stream:    makeStream(),
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		MaxTurns:  2,
+		NoSession: true,
+	})
+	var errEvents []error
+	err := rtCapped.Prompt(context.Background(), "keep reading", func(ev Event) {
+		if ev.Kind == EventError && ev.Err != nil {
+			errEvents = append(errEvents, ev.Err)
+		}
+	})
+	if !errors.Is(err, ErrMaxTurnsReached) {
+		t.Fatalf("expected ErrMaxTurnsReached, got %v", err)
+	}
+	var mte *MaxTurnsError
+	if !errors.As(err, &mte) || mte.Turns != 2 {
+		t.Fatalf("expected MaxTurnsError{Turns:2}, got %T (%v)", err, err)
+	}
+	if len(errEvents) != 0 {
+		t.Fatalf("max turns pause should not emit EventError, got %v", errEvents)
+	}
+
+	// 2. UnlimitedTurns runs all 4 turns cleanly without stopping early.
+	rtUnlim := NewRuntime(Config{
+		Stream:    makeStream(),
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		MaxTurns:  UnlimitedTurns,
+		NoSession: true,
+	})
+	if err := rtUnlim.Prompt(context.Background(), "run all turns", nil); err != nil {
+		t.Fatalf("UnlimitedTurns prompt failed: %v", err)
+	}
+}

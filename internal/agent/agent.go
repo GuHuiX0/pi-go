@@ -16,8 +16,25 @@ import (
 
 const (
 	DefaultMaxTurns  = 64
+	UnlimitedTurns   = -1
 	maxParallelTools = 8
 )
+
+// ErrMaxTurnsReached is returned (wrapped in *MaxTurnsError) when a prompt hits MaxTurns.
+var ErrMaxTurnsReached = errors.New("max turns reached")
+
+// MaxTurnsError indicates the agent paused after executing Turns model/tool iterations.
+type MaxTurnsError struct {
+	Turns int
+}
+
+func (e *MaxTurnsError) Error() string {
+	return fmt.Sprintf("reached max turns (%d)", e.Turns)
+}
+
+func (e *MaxTurnsError) Unwrap() error {
+	return ErrMaxTurnsReached
+}
 
 // EventKind identifies lifecycle and streaming events emitted by Runtime.
 type EventKind string
@@ -134,7 +151,7 @@ func NewRuntime(cfg Config) *Runtime {
 		thinking = llm.ThinkingMedium
 	}
 	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
+	if maxTurns == 0 {
 		maxTurns = DefaultMaxTurns
 	}
 	toolsReg := cfg.Tools
@@ -438,7 +455,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		content.Role = genai.RoleUser
 	}
 
-	if _, err := r.Store().AppendContent(content, "", "", nil); err != nil {
+	store := r.Store()
+	if _, err := store.AppendContent(content, "", "", nil); err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
@@ -450,7 +468,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 	overflowRetried := false
 	callSeq := 0
 
-	for turn := 0; turn < r.maxTurns; turn++ {
+	for turn := 0; r.maxTurns < 0 || turn < r.maxTurns; turn++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -462,7 +480,6 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		r.mu.RLock()
 		model := r.model
 		thinking := r.thinking
-		store := r.store
 		r.mu.RUnlock()
 
 		view := store.BuildContext()
@@ -549,9 +566,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		}
 	}
 
-	err := fmt.Errorf("agent reached max turns (%d)", r.maxTurns)
-	send(Event{Kind: EventError, Err: err})
-	return err
+	return &MaxTurnsError{Turns: r.maxTurns}
 }
 
 func (r *Runtime) executeToolCalls(
@@ -695,7 +710,8 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		FullOutputPath:     out.FullOutputPath,
 		ExcludeFromContext: excludeFromContext,
 	}
-	if _, perr := r.Store().AppendBash(rec); perr != nil {
+	store := r.Store()
+	if _, perr := store.AppendBash(rec); perr != nil {
 		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
 		return rec, perr
 	}
@@ -723,13 +739,18 @@ func (r *Runtime) maybeAutoCompact(ctx context.Context, reason string, emit func
 func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, emit func(Event)) (session.CompactionRecord, error) {
 	send := safeEmit(emit)
 
+	r.mu.RLock()
+	store := r.store
+	model := r.model
+	r.mu.RUnlock()
+
 	send(Event{Kind: EventCompactionStart, Reason: reason})
-	rec, err := session.Compact(ctx, r.stream, r.Model(), r.Store().Entries(), r.compaction, custom)
+	rec, err := session.Compact(ctx, r.stream, model, store.Entries(), r.compaction, custom)
 	if err != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
 	}
-	if _, perr := r.Store().AppendCompaction(rec); perr != nil {
+	if _, perr := store.AppendCompaction(rec); perr != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
 		return session.CompactionRecord{}, perr
 	}

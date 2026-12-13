@@ -36,6 +36,7 @@ func run(args []string) error {
 		sysPromptFlag  string
 		appendSysFlag  string
 		shellFlag      string
+		maxTurnsFlag   int
 		noCompactFlag  bool
 		listModelsFlag bool
 		versionFlag    bool
@@ -57,6 +58,7 @@ func run(args []string) error {
 	fs.StringVar(&sysPromptFlag, "system-prompt", "", "Replace the default system prompt")
 	fs.StringVar(&appendSysFlag, "append-system-prompt", "", "Append extra instructions to the system prompt")
 	fs.StringVar(&shellFlag, "shell", "", "Path to bash executable (default: auto-detected or PI_SHELL)")
+	fs.IntVar(&maxTurnsFlag, "max-turns", agent.DefaultMaxTurns, "Maximum model/tool turns per prompt (0 = unlimited)")
 	fs.BoolVar(&noCompactFlag, "no-compaction", false, "Disable automatic context compaction")
 	fs.BoolVar(&listModelsFlag, "list-models", false, "List curated Gemini models and exit")
 	fs.BoolVar(&versionFlag, "version", false, "Print version and exit")
@@ -92,6 +94,14 @@ func run(args []string) error {
 			fmt.Printf("%-30s ctx=%-7d %s\n", m.ID, m.ContextWindow, m.Description)
 		}
 		return nil
+	}
+
+	if maxTurnsFlag < 0 {
+		return fmt.Errorf("invalid --max-turns %d (must be >= 0; 0 means unlimited)", maxTurnsFlag)
+	}
+	maxTurns := maxTurnsFlag
+	if maxTurns == 0 {
+		maxTurns = agent.UnlimitedTurns
 	}
 
 	var thinkingLevel llm.ThinkingLevel
@@ -141,6 +151,7 @@ func run(args []string) error {
 		CustomPrompt:       sysPromptFlag,
 		AppendSystemPrompt: appendSysFlag,
 		Compaction:         compCfg,
+		MaxTurns:           maxTurns,
 		NoSession:          noSessionFlag,
 	})
 
