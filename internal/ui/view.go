@@ -8,6 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"pi-go/internal/app"
 )
 
 func (m *tuiModel) View() tea.View {
@@ -48,7 +50,7 @@ func (m *tuiModel) View() tea.View {
 		case time.Since(m.lastCtrlC) < 2*time.Second:
 			statusText = m.styles.statusLine.Render("Press Ctrl+C again to quit.")
 		default:
-			if hints := SlashHints(m.composer.Value()); hints != "" {
+			if hints := app.SlashHints(m.composer.Value()); hints != "" {
 				statusText = m.styles.dim.Padding(0, 1).Render(hints)
 			} else if !m.followTail {
 				statusText = m.styles.dim.Padding(0, 1).Render("↑ scrolled up (PgDn or scroll down to follow live output)")
@@ -73,10 +75,10 @@ func (m *tuiModel) View() tea.View {
 			m.styles.footerDim.Render(fmt.Sprintf(" · think:%s", stats.ThinkingLevel))
 		footerMid := m.styles.footerDim.Render(
 			fmt.Sprintf("ctx %s/%s (%.1f%%) · tok %s",
-				formatTokens(stats.ContextTokens),
-				formatTokens(stats.ContextWindow),
+				app.FormatTokens(stats.ContextTokens),
+				app.FormatTokens(stats.ContextWindow),
 				ctxPct,
-				formatTokens(stats.TotalUsage.TotalTokens),
+				app.FormatTokens(stats.TotalUsage.TotalTokens),
 			),
 		)
 		footerRight := m.styles.footerDim.Render("Ctrl+T think · Ctrl+O expand · /help")

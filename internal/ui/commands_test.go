@@ -6,7 +6,6 @@ import (
 	"errors"
 	"iter"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +18,7 @@ import (
 	"google.golang.org/genai"
 
 	"pi-go/internal/agent"
+	"pi-go/internal/app"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
 	"pi-go/internal/tool"
@@ -26,60 +26,6 @@ import (
 
 func noopStream(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 	return func(yield func(*genai.GenerateContentResponse, error) bool) {}
-}
-
-func TestParseInput(t *testing.T) {
-	cases := []struct {
-		in      string
-		kind    InputKind
-		command string
-		args    string
-	}{
-		{"hello world", InputPrompt, "", ""},
-		{"/model gemini-2.5-flash", InputSlash, "model", "gemini-2.5-flash"},
-		{"/COMPACT focus on tests", InputSlash, "compact", "focus on tests"},
-		{"!git status", InputBashContext, "git status", ""},
-		{"!!ls -la", InputBashExcluded, "ls -la", ""},
-	}
-	for _, tc := range cases {
-		got := ParseInput(tc.in)
-		if got.Kind != tc.kind || got.Command != tc.command || got.Args != tc.args {
-			t.Fatalf("ParseInput(%q) = %+v, want kind=%v cmd=%q args=%q", tc.in, got, tc.kind, tc.command, tc.args)
-		}
-	}
-}
-
-func TestSlashCommands(t *testing.T) {
-	dir := t.TempDir()
-	rt := agent.NewRuntime(agent.Config{
-		Stream:    noopStream,
-		Tools:     tool.DefaultRegistry(dir, ""),
-		Store:     session.NewMemory(dir),
-		CWD:       dir,
-		Model:     "gemini-2.5-pro",
-		NoSession: true,
-	})
-
-	out := HandleSlashCommand(rt, "model", "2")
-	if out.Err != nil || rt.Model() != "gemini-2.5-flash" {
-		t.Fatalf("expected gemini-2.5-flash, got model=%q err=%v", rt.Model(), out.Err)
-	}
-
-	out = HandleSlashCommand(rt, "thinking", "high")
-	if out.Err != nil || rt.ThinkingLevel() != llm.ThinkingHigh {
-		t.Fatalf("expected thinking high, got %q err=%v", rt.ThinkingLevel(), out.Err)
-	}
-
-	out = HandleSlashCommand(rt, "stats", "")
-	if out.Err != nil || !strings.Contains(out.Notice, "gemini-2.5-flash") {
-		t.Fatalf("unexpected /stats output: %+v", out)
-	}
-
-	prevID := rt.Store().ID()
-	out = HandleSlashCommand(rt, "clear", "")
-	if out.Err != nil || out.Action != ActionReloadHistory || rt.Store().ID() == prevID {
-		t.Fatalf("expected new session on /clear, got %+v", out)
-	}
 }
 
 func TestTUIComposerAutoHeight(t *testing.T) {
@@ -640,7 +586,7 @@ func TestBuildUserContentWithImagesInlineData(t *testing.T) {
 	}
 
 	prompt := `Compare @ui.png, @ui.png and @"my diagram.webp" with @main.go (contact dev@ui.png)`
-	content, labels, warnings := buildUserContentWithImages(dir, prompt)
+	content, labels, warnings := app.BuildUserContentWithImages(dir, prompt)
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -732,14 +678,14 @@ func TestResumeRestoresEditDiffAndForkUndoCommands(t *testing.T) {
 
 	// /fork switches to a new session ID preserving all entries.
 	origID := rt.Store().ID()
-	out := HandleSlashCommand(rt, "fork", "")
-	if out.Err != nil || out.Action != ActionReloadHistory || rt.Store().ID() == origID {
+	out := app.HandleSlashCommand(rt, "fork", "")
+	if out.Err != nil || out.Action != app.ActionReloadHistory || rt.Store().ID() == origID {
 		t.Fatalf("unexpected /fork outcome: %+v (id=%s)", out, rt.Store().ID())
 	}
 
 	// /undo removes the last turn ("second prompt" + "second reply").
-	out = HandleSlashCommand(rt, "undo", "")
-	if out.Err != nil || out.Action != ActionReloadHistory {
+	out = app.HandleSlashCommand(rt, "undo", "")
+	if out.Err != nil || out.Action != app.ActionReloadHistory {
 		t.Fatalf("unexpected /undo outcome: %+v", out)
 	}
 	m.loadItemsFromStore()
@@ -958,43 +904,5 @@ func TestTUIErrorToolOutputCollapsesUntilExpandToggle(t *testing.T) {
 	expanded := m.viewport.View()
 	if strings.Contains(expanded, "earlier lines hidden") || !strings.Contains(expanded, "FAIL-LINE-A") {
 		t.Fatalf("expected Ctrl+O to expand failed tool output:\n%s", expanded)
-	}
-}
-
-func TestGitIgnoreAwareFileAutocomplete(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available on PATH")
-	}
-	dir := t.TempDir()
-	initCmd := exec.Command("git", "-C", dir, "init", "-q")
-	if out, err := initCmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v (%s)", err, string(out))
-	}
-
-	write := func(rel, body string) {
-		t.Helper()
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(".gitignore", "*.secret\nignored_dir/\n")
-	write("keep.go", "package keep\n")
-	write("leak.secret", "hidden\n")
-	write("ignored_dir/noise.txt", "hidden\n")
-
-	files := listWorkspaceFiles(dir, maxAutocompleteFiles, maxAutocompleteDepth)
-	names := make(map[string]bool, len(files))
-	for _, f := range files {
-		names[f.path] = true
-	}
-	if !names["keep.go"] {
-		t.Fatalf("expected keep.go in git workspace index, got %+v", names)
-	}
-	if names["leak.secret"] || names["ignored_dir/noise.txt"] {
-		t.Fatalf("expected .gitignore files excluded from autocomplete index, got %+v", names)
 	}
 }

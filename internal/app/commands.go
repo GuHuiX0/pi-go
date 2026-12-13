@@ -1,4 +1,4 @@
-package ui
+package app
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 	"pi-go/internal/session"
 )
 
-// InputKind classifies raw user input from the interactive prompt.
+// InputKind classifies raw user input from an interactive frontend.
 type InputKind int
 
 const (
@@ -57,28 +57,39 @@ func ParseInput(raw string) ParsedInput {
 
 // SlashCommandInfo describes a built-in slash command for /help and autocomplete hints.
 type SlashCommandInfo struct {
-	Name        string
-	Usage       string
-	Description string
+	Name        string `json:"name"`
+	Usage       string `json:"usage"`
+	Description string `json:"description"`
+	HasArgs     bool   `json:"hasArgs,omitempty"`
 }
 
 // BuiltinCommands lists all supported slash commands.
 var BuiltinCommands = []SlashCommandInfo{
 	{Name: "help", Usage: "/help", Description: "Show commands and keybindings"},
-	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model"},
-	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort"},
-	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context"},
+	{Name: "model", Usage: "/model [name|index]", Description: "List or switch Gemini model", HasArgs: true},
+	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort", HasArgs: true},
+	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context", HasArgs: true},
 	{Name: "fork", Usage: "/fork", Description: "Clone this session into a new branch"},
 	{Name: "undo", Usage: "/undo", Description: "Remove the last turn from conversation history"},
 	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
-	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session"},
+	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session", HasArgs: true},
 	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
 	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
 }
 
-// CommandAction specifies what the TUI should do after handling a slash command.
+// SlashCommandHasArgs reports whether a built-in slash command accepts an argument after a space.
+func SlashCommandHasArgs(name string) bool {
+	for _, c := range BuiltinCommands {
+		if c.Name == name {
+			return c.HasArgs
+		}
+	}
+	return false
+}
+
+// CommandAction specifies what the frontend should do after handling a slash command.
 type CommandAction int
 
 const (
@@ -127,7 +138,7 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 		}
 		info := llm.LookupModel(target)
 		return CommandOutcome{
-			Notice: fmt.Sprintf("Switched model to %s (context window: %s tokens).", info.ID, formatTokens(info.ContextWindow)),
+			Notice: fmt.Sprintf("Switched model to %s (context window: %s tokens).", info.ID, FormatTokens(info.ContextWindow)),
 		}
 
 	case "thinking":
@@ -197,7 +208,7 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 			}
 			return CommandOutcome{Notice: formatSessionsList(list, rt.Store().ID()) + "\n\nRun /resume <index|id> to switch."}
 		}
-		path, err := resolveResumeTarget(rt.CWD(), rt.SessionDir(), args)
+		path, err := ResolveResumeTarget(rt.CWD(), rt.SessionDir(), args)
 		if err != nil {
 			return CommandOutcome{Err: err}
 		}
@@ -226,14 +237,14 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 				pathStr,
 				st.Model,
 				st.ThinkingLevel,
-				formatTokens(st.ContextTokens),
-				formatTokens(st.ContextWindow),
+				FormatTokens(st.ContextTokens),
+				FormatTokens(st.ContextWindow),
 				pct,
-				formatTokens(st.TotalUsage.InputTokens),
-				formatTokens(st.TotalUsage.OutputTokens),
-				formatTokens(st.TotalUsage.ThoughtTokens),
-				formatTokens(st.TotalUsage.CachedTokens),
-				formatTokens(st.TotalUsage.TotalTokens),
+				FormatTokens(st.TotalUsage.InputTokens),
+				FormatTokens(st.TotalUsage.OutputTokens),
+				FormatTokens(st.TotalUsage.ThoughtTokens),
+				FormatTokens(st.TotalUsage.CachedTokens),
+				FormatTokens(st.TotalUsage.TotalTokens),
 			),
 		}
 
@@ -242,7 +253,8 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 	}
 }
 
-func resolveResumeTarget(cwd, sessionDir, ref string) (string, error) {
+// ResolveResumeTarget resolves a 1-based session list index, session ID/prefix, or file path.
+func ResolveResumeTarget(cwd, sessionDir, ref string) (string, error) {
 	if idx, err := strconv.Atoi(ref); err == nil && idx >= 1 {
 		list, lerr := session.ListSessions(cwd, sessionDir)
 		if lerr != nil {
@@ -253,6 +265,18 @@ func resolveResumeTarget(cwd, sessionDir, ref string) (string, error) {
 		}
 	}
 	return session.FindSession(cwd, sessionDir, ref)
+}
+
+// FormatTokens formats a token count compactly (e.g., 12500 -> "12.5k", 1048576 -> "1.0M").
+func FormatTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }
 
 func formatHelpText() string {

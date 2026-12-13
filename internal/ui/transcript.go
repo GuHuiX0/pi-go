@@ -8,6 +8,7 @@ import (
 	"google.golang.org/genai"
 
 	"pi-go/internal/agent"
+	"pi-go/internal/app"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
 )
@@ -171,7 +172,7 @@ func (t *transcript) appendUserContent(c *genai.Content) {
 	if c == nil {
 		return
 	}
-	t.appendUser(llm.ContentText(c), inlineImageLabelsFromContent(c))
+	t.appendUser(llm.ContentText(c), app.InlineImageLabelsFromContent(c))
 }
 
 func (t *transcript) appendNotice(text string, isError bool) {
@@ -414,7 +415,7 @@ func (t *transcript) applyEntry(e session.Entry) {
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
 				t.applyToolResponses(responses, e.ToolDiffs)
 			}
-			t.appendUser(llm.ContentText(e.Content), inlineImageLabelsFromEntry(e))
+			t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
 		case genai.RoleModel:
 			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
 			for _, call := range llm.ContentFunctionCalls(e.Content) {
@@ -720,7 +721,7 @@ func (m *tuiModel) renderItem(it *chatItem, width int) string {
 		return m.styles.bashBorder.Width(max(24, width)).Render(inner)
 
 	case itemCompaction:
-		title := fmt.Sprintf("Context compacted (~%s tokens summarized)", formatTokens(it.compactBefore))
+		title := fmt.Sprintf("Context compacted (~%s tokens summarized)", app.FormatTokens(it.compactBefore))
 		var lines []string
 		lines = append(lines, title)
 		if len(it.compactMod) > 0 {

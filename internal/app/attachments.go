@@ -1,4 +1,4 @@
-package ui
+package app
 
 import (
 	"fmt"
@@ -14,9 +14,10 @@ import (
 	"pi-go/internal/session"
 )
 
-const maxInlineImageBytes = 15 * 1024 * 1024
+// MaxInlineImageBytes caps per-image inline attachment size sent to Gemini.
+const MaxInlineImageBytes = 15 * 1024 * 1024
 
-var supportedImageMIME = map[string]string{
+var supportedImageExtMIME = map[string]string{
 	".png":  "image/png",
 	".jpg":  "image/jpeg",
 	".jpeg": "image/jpeg",
@@ -24,10 +25,35 @@ var supportedImageMIME = map[string]string{
 	".gif":  "image/gif",
 }
 
-// buildUserContentWithImages inspects userText for @path references to local image files
-// (.png, .jpg, .jpeg, .webp, .gif) and attaches them as genai.Part.InlineData alongside the text.
-func buildUserContentWithImages(cwd, userText string) (content *genai.Content, labels []string, warnings []string) {
-	parts := []*genai.Part{genai.NewPartFromText(userText)}
+var supportedImageMIME = map[string]string{
+	"image/png":  "image/png",
+	"image/jpeg": "image/jpeg",
+	"image/jpg":  "image/jpeg",
+	"image/webp": "image/webp",
+	"image/gif":  "image/gif",
+}
+
+// ImageUpload represents an in-memory image attachment (e.g. pasted or dropped in the WebUI).
+type ImageUpload struct {
+	Name     string
+	MIMEType string
+	Data     []byte
+}
+
+// NormalizeImageMIME validates and normalizes an image MIME type for Gemini InlineData.
+func NormalizeImageMIME(mimeType string) (string, bool) {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	norm, ok := supportedImageMIME[base]
+	return norm, ok
+}
+
+// BuildUserContentWithImages inspects userText for @path references to local image files
+// (.png, .jpg, .jpeg, .webp, .gif) and attaches them plus any direct uploads as genai.Part.InlineData.
+func BuildUserContentWithImages(cwd, userText string, uploads ...ImageUpload) (content *genai.Content, labels []string, warnings []string) {
+	var parts []*genai.Part
+	if userText != "" || len(uploads) == 0 {
+		parts = append(parts, genai.NewPartFromText(userText))
+	}
 	seen := make(map[string]struct{})
 
 	for _, rawRef := range extractAtFileRefs(userText) {
@@ -41,7 +67,7 @@ func buildUserContentWithImages(cwd, userText string) (content *genai.Content, l
 		seen[absPath] = struct{}{}
 
 		ext := strings.ToLower(filepath.Ext(absPath))
-		mimeType, ok := supportedImageMIME[ext]
+		mimeType, ok := supportedImageExtMIME[ext]
 		if !ok {
 			continue
 		}
@@ -53,7 +79,7 @@ func buildUserContentWithImages(cwd, userText string) (content *genai.Content, l
 			warnings = append(warnings, fmt.Sprintf("Skipped empty image %s", rawRef))
 			continue
 		}
-		if info.Size() > maxInlineImageBytes {
+		if info.Size() > MaxInlineImageBytes {
 			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, fsutil.FormatSize(info.Size())))
 			continue
 		}
@@ -64,6 +90,32 @@ func buildUserContentWithImages(cwd, userText string) (content *genai.Content, l
 		}
 		parts = append(parts, genai.NewPartFromBytes(data, mimeType))
 		labels = append(labels, fmt.Sprintf("%s (%s, %s)", filepath.Base(absPath), mimeType, fsutil.FormatSize(int64(len(data)))))
+	}
+
+	for i, u := range uploads {
+		name := strings.TrimSpace(u.Name)
+		if name == "" {
+			name = fmt.Sprintf("image-%d", i+1)
+		}
+		mimeType, ok := NormalizeImageMIME(u.MIMEType)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("Skipped unsupported image type %q (%s)", u.MIMEType, name))
+			continue
+		}
+		if len(u.Data) == 0 {
+			warnings = append(warnings, fmt.Sprintf("Skipped empty image %s", name))
+			continue
+		}
+		if len(u.Data) > MaxInlineImageBytes {
+			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", name, fsutil.FormatSize(int64(len(u.Data)))))
+			continue
+		}
+		parts = append(parts, genai.NewPartFromBytes(u.Data, mimeType))
+		labels = append(labels, fmt.Sprintf("%s (%s, %s)", filepath.Base(name), mimeType, fsutil.FormatSize(int64(len(u.Data)))))
+	}
+
+	if len(parts) == 0 {
+		parts = append(parts, genai.NewPartFromText(userText))
 	}
 
 	return &genai.Content{Role: genai.RoleUser, Parts: parts}, labels, warnings
@@ -118,7 +170,7 @@ func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
 	}
 	for _, c := range candidates {
 		ext := strings.ToLower(filepath.Ext(c))
-		if _, ok := supportedImageMIME[ext]; !ok {
+		if _, ok := supportedImageExtMIME[ext]; !ok {
 			continue
 		}
 		p := fsutil.ResolvePath(cwd, c)
@@ -129,7 +181,8 @@ func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
 	return "", false
 }
 
-func inlineImageLabelsFromContent(c *genai.Content) []string {
+// InlineImageLabelsFromContent extracts display labels for inline binary parts in a Content.
+func InlineImageLabelsFromContent(c *genai.Content) []string {
 	if c == nil {
 		return nil
 	}
@@ -146,9 +199,9 @@ func inlineImageLabelsFromContent(c *genai.Content) []string {
 	return out
 }
 
-// inlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
+// InlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
 // parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
-func inlineImageLabelsFromEntry(e session.Entry) []string {
+func InlineImageLabelsFromEntry(e session.Entry) []string {
 	if e.Content == nil {
 		return nil
 	}

@@ -16,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"pi-go/internal/agent"
+	"pi-go/internal/app"
 )
 
 const (
@@ -104,7 +105,7 @@ type tuiModel struct {
 	pastes   []pasteEntry
 	pasteSeq int
 
-	fileCache fileIndexCache
+	fileCache app.FileIndexCache
 	comp      completionSession
 
 	lastCtrlC     time.Time
@@ -464,7 +465,7 @@ func (m *tuiModel) handleTabComplete(reverse bool) {
 
 	byteEnd := len(string(lineRunes[:col]))
 	lineBefore := line[:byteEnd]
-	var files []indexedFile
+	var files []app.IndexedFile
 	if strings.ContainsRune(lineBefore, '@') {
 		files = m.fileCache.List(m.rt.CWD())
 	}
@@ -649,18 +650,18 @@ func (m *tuiModel) recordHistory(entry string) {
 }
 
 func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
-	parsed := ParseInput(raw)
+	parsed := app.ParseInput(raw)
 
 	switch parsed.Kind {
-	case InputSlash:
-		outcome := HandleSlashCommand(m.rt, parsed.Command, parsed.Args)
+	case app.InputSlash:
+		outcome := app.HandleSlashCommand(m.rt, parsed.Command, parsed.Args)
 		m.stats = m.rt.Stats()
 		switch outcome.Action {
-		case ActionQuit:
+		case app.ActionQuit:
 			return tea.Quit
-		case ActionCompact:
+		case app.ActionCompact:
 			return m.startCompaction(outcome.ArgText)
-		case ActionReloadHistory:
+		case app.ActionReloadHistory:
 			m.loadItemsFromStore()
 			if outcome.Notice != "" {
 				m.appendNotice(outcome.Notice, false)
@@ -678,10 +679,10 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 			return nil
 		}
 
-	case InputBashContext:
+	case app.InputBashContext:
 		return m.startBash(parsed.Command, false)
 
-	case InputBashExcluded:
+	case app.InputBashExcluded:
 		return m.startBash(parsed.Command, true)
 
 	default:
@@ -690,14 +691,14 @@ func (m *tuiModel) handleUserSubmit(raw string) tea.Cmd {
 }
 
 func (m *tuiModel) enqueueRunningInput(raw string) {
-	parsed := ParseInput(raw)
-	if parsed.Kind != InputPrompt {
+	parsed := app.ParseInput(raw)
+	if parsed.Kind != app.InputPrompt {
 		m.appendNotice("Wait for the active run to finish (or press Esc) before running /commands or !bash.", false)
 		m.refreshViewport()
 		return
 	}
 	if m.runningPrompt {
-		content, _, warnings := buildUserContentWithImages(m.rt.CWD(), parsed.Raw)
+		content, _, warnings := app.BuildUserContentWithImages(m.rt.CWD(), parsed.Raw)
 		for _, w := range warnings {
 			m.appendNotice(w, true)
 		}
@@ -786,7 +787,7 @@ func (m *tuiModel) stopActiveRun() {
 }
 
 func (m *tuiModel) startPrompt(prompt string) tea.Cmd {
-	content, imgLabels, warnings := buildUserContentWithImages(m.rt.CWD(), prompt)
+	content, imgLabels, warnings := app.BuildUserContentWithImages(m.rt.CWD(), prompt)
 	for _, w := range warnings {
 		m.appendNotice(w, true)
 	}
