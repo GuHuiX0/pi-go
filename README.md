@@ -22,9 +22,11 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             JSONL store, /fork, /undo, ForEachEntry, single-copy API context view
+│   ├── store.go             JSONL store, RewindTo, ForkAt (with ParentID lineage), ForEachEntry
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
-│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached head/tail session summaries
+│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached session summaries
+│   ├── meta.go              Lightweight meta.json for session rename, pin, and delete
+│   ├── search.go            Context-cancellable streaming full-text search across saved sessions
 │   └── compaction.go        Zero-alloc token estimation, turn-safe cut points, file tracking, checkpointing
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
@@ -78,6 +80,7 @@ go build -o pi.exe ./cmd/pi
 - `/undo` — remove the most recent turn from session history
 - `/clear` or `/new` — start a fresh session
 - `/sessions` / `/resume <index|id>` — list and switch between saved sessions
+- `/rename <title>` — set or clear a custom title for the active session
 - `/stats` — show context window usage, cumulative tokens, and session file path
 - `/quit` — stop the local server and exit
 - `!<command>` — run a bash command and include its output in the LLM context
@@ -88,7 +91,9 @@ go build -o pi.exe ./cmd/pi
 - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
-- `Ctrl+B` — toggle sessions sidebar; top-right sun/moon icon switches Light / Dark theme
+- `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
+- `Ctrl+B` — toggle sessions sidebar (search, rename, pin, delete); top-right sun/moon icon switches Light / Dark theme
+- Hover any user, assistant, bash, or compaction card to **Edit & Rewind** or **Branch** a new independent session from that turn
 - `Esc` — cancel active generation or shell command
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 

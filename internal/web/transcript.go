@@ -14,8 +14,10 @@ import (
 
 // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
 type ViewItem struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"` // user, assistant, tool, bash, compaction, notice
+	ID              string `json:"id"`
+	EntryID         string `json:"entryId,omitempty"`
+	ResponseEntryID string `json:"responseEntryId,omitempty"`
+	Kind            string `json:"kind"` // user, assistant, tool, bash, compaction, notice
 
 	// user / assistant / notice
 	Text      string   `json:"text,omitempty"`
@@ -144,18 +146,32 @@ func (t *webTranscript) snapshot() []ViewItem {
 	return out
 }
 
-func (t *webTranscript) appendUser(text string, images []string) *ViewItem {
+func (t *webTranscript) appendUser(entryID, text string, images []string) *ViewItem {
 	if text == "" && len(images) == 0 {
 		return nil
 	}
 	item := ViewItem{
-		ID:     t.nextID(),
-		Kind:   "user",
-		Text:   text,
-		Images: append([]string(nil), images...),
+		ID:      t.nextID(),
+		EntryID: entryID,
+		Kind:    "user",
+		Text:    text,
+		Images:  append([]string(nil), images...),
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
+}
+
+func (t *webTranscript) setLastUserEntryID(entryID string) (string, bool) {
+	if entryID == "" {
+		return "", false
+	}
+	for i := len(t.items) - 1; i >= 0; i-- {
+		if t.items[i].item.Kind == "user" && t.items[i].item.EntryID == "" {
+			t.items[i].item.EntryID = entryID
+			return t.items[i].item.ID, true
+		}
+	}
+	return "", false
 }
 
 func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
@@ -172,13 +188,14 @@ func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) appendAssistant(thought, text string) {
+func (t *webTranscript) appendAssistant(entryID, thought, text string) {
 	if thought == "" && text == "" {
 		return
 	}
 	t.items = append(t.items, liveItem{
 		item: ViewItem{
 			ID:      t.nextID(),
+			EntryID: entryID,
 			Kind:    "assistant",
 			Thought: thought,
 			Text:    text,
@@ -200,9 +217,12 @@ func (t *webTranscript) ensureStreamingAssistant() (*liveItem, bool) {
 	return &t.items[len(t.items)-1], true
 }
 
-func (t *webTranscript) finishStreamingAssistant() string {
+func (t *webTranscript) finishStreamingAssistant(entryID string) string {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "assistant" && t.items[i].item.Streaming {
+			if entryID != "" {
+				t.items[i].item.EntryID = entryID
+			}
 			t.items[i].finishStreaming()
 			return t.items[i].item.ID
 		}
@@ -210,7 +230,7 @@ func (t *webTranscript) finishStreamingAssistant() string {
 	return ""
 }
 
-func (t *webTranscript) startTool(rt *agent.Runtime, key string, call *genai.FunctionCall, done bool) *ViewItem {
+func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *genai.FunctionCall, done bool) *ViewItem {
 	if call == nil {
 		return nil
 	}
@@ -220,6 +240,7 @@ func (t *webTranscript) startTool(rt *agent.Runtime, key string, call *genai.Fun
 	idx := len(t.items)
 	item := ViewItem{
 		ID:           t.nextID(),
+		EntryID:      entryID,
 		Kind:         "tool",
 		ToolKey:      key,
 		ToolName:     call.Name,
@@ -304,7 +325,7 @@ func (t *webTranscript) finishTool(key, output, diff string, err error) *ViewIte
 	return t.finishToolByIndex(idx, output, diff, isErr)
 }
 
-func (t *webTranscript) applyToolResponses(responses []*genai.FunctionResponse, diffs map[string]string) {
+func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs map[string]string) {
 	for respIdx, fr := range responses {
 		idx := -1
 		if fr.ID != "" && t.toolIndexByKey != nil {
@@ -322,6 +343,9 @@ func (t *webTranscript) applyToolResponses(responses []*genai.FunctionResponse, 
 		}
 		if idx < 0 {
 			continue
+		}
+		if respEntryID != "" {
+			t.items[idx].item.ResponseEntryID = respEntryID
 		}
 		text, isErr := llm.FunctionResponseText(fr)
 		diff := ""
@@ -357,10 +381,13 @@ func (t *webTranscript) updateBash(output string) (string, bool) {
 	return "", false
 }
 
-func (t *webTranscript) finishBash(rec *session.BashRecord, err error) *ViewItem {
+func (t *webTranscript) finishBash(entryID string, rec *session.BashRecord, err error) *ViewItem {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "bash" && !t.items[i].item.BashDone {
 			it := &t.items[i].item
+			if entryID != "" {
+				it.EntryID = entryID
+			}
 			it.BashDone = true
 			if rec != nil {
 				it.BashOutput = rec.Output
@@ -379,12 +406,13 @@ func (t *webTranscript) finishBash(rec *session.BashRecord, err error) *ViewItem
 	return nil
 }
 
-func (t *webTranscript) appendCompaction(rec *session.CompactionRecord) *ViewItem {
+func (t *webTranscript) appendCompaction(entryID string, rec *session.CompactionRecord) *ViewItem {
 	if rec == nil {
 		return nil
 	}
 	item := ViewItem{
 		ID:             t.nextID(),
+		EntryID:        entryID,
 		Kind:           "compaction",
 		CompactSummary: rec.Summary,
 		CompactBefore:  rec.TokensBefore,
@@ -428,22 +456,22 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 		switch e.Content.Role {
 		case genai.RoleUser:
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-				t.applyToolResponses(responses, e.ToolDiffs)
+				t.applyToolResponses(e.ID, responses, e.ToolDiffs)
 			}
-			t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
+			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
 		case genai.RoleModel:
-			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
+			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
 			for _, call := range llm.ContentFunctionCalls(e.Content) {
-				t.startTool(rt, call.ID, call, false)
+				t.startTool(rt, e.ID, call.ID, call, false)
 			}
 		}
 	case session.EntryBash:
 		if e.Bash != nil {
 			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
-			t.finishBash(e.Bash, nil)
+			t.finishBash(e.ID, e.Bash, nil)
 		}
 	case session.EntryCompaction:
-		t.appendCompaction(e.Compaction)
+		t.appendCompaction(e.ID, e.Compaction)
 	}
 }
 

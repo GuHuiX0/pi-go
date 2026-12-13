@@ -6,15 +6,19 @@
     btnCollapseSb: $('btnCollapseSb'),
     btnOpenSb: $('btnOpenSb'),
     btnNew: $('btnNew'),
+    sbSearch: $('sbSearch'),
+    sbSearchClear: $('sbSearchClear'),
     sessionsList: $('sessionsList'),
     sbCwd: $('sbCwd'),
     sbUsage: $('sbUsage'),
     topbar: $('topbar'),
     tbRepo: $('tbRepo'),
     tbSess: $('tbSess'),
+    tbParent: $('tbParent'),
     ctxChip: $('ctxChip'),
     ctxFill: $('ctxFill'),
     ctxPct: $('ctxPct'),
+    btnFind: $('btnFind'),
     btnThink: $('btnThink'),
     btnExpand: $('btnExpand'),
     btnUndo: $('btnUndo'),
@@ -24,6 +28,12 @@
     connBanner: $('connBanner'),
     connBannerText: $('connBannerText'),
     btnReconnect: $('btnReconnect'),
+    findBar: $('findBar'),
+    findInput: $('findInput'),
+    findCount: $('findCount'),
+    findPrev: $('findPrev'),
+    findNext: $('findNext'),
+    findClose: $('findClose'),
     viewport: $('viewport'),
     transcript: $('transcript'),
     jumpBtn: $('jumpBtn'),
@@ -39,12 +49,22 @@
     modelSelect: $('modelSelect'),
     thinkingSelect: $('thinkingSelect'),
     sendBtn: $('sendBtn'),
+    modalBackdrop: $('modalBackdrop'),
+    modalTitle: $('modalTitle'),
+    modalBody: $('modalBody'),
+    modalWarn: $('modalWarn'),
+    modalActions: $('modalActions'),
     toast: $('toast'),
   };
 
   const ICON_SUN = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>';
   const ICON_MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   const ICON_CHEV = '<span class="chev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>';
+  const ICON_REWIND = '<svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+  const ICON_BRANCH = '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>';
+  const ICON_PIN = '<svg viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1V4H8v1a1 1 0 0 1 1 1z"/></svg>';
+  const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4z"/></svg>';
+  const ICON_TRASH = '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
 
   const supportsFieldSizing = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
   const SNAPSHOT_WINDOW_THRESHOLD = 200;
@@ -84,6 +104,15 @@
     sessionsLoaded: false,
     sessionsDirty: true,
     lastSessionId: '',
+    sbQuery: '',
+    sbSearchTimer: null,
+    sbSearchAbort: null,
+    sbSearchSeq: 0,
+    sbSearchResults: null,
+    pendingFocusEntryId: '',
+    find: { open: false, query: '', matches: [], index: -1 },
+    focusedNode: null,
+    modalOpen: false,
   };
 
   // --- Theme & Sidebar ---
@@ -142,6 +171,141 @@
     el.toast.textContent = msg;
     el.toast.classList.add('show');
     state.toastTimer = setTimeout(() => el.toast.classList.remove('show'), 2800);
+  }
+
+  // --- Minimalist Confirm Modal ---
+
+  function closeModal() {
+    state.modalOpen = false;
+    el.modalBackdrop.classList.add('is-hidden');
+    el.modalActions.innerHTML = '';
+  }
+
+  function openModal({ title, body, warn, buttons }) {
+    el.modalTitle.textContent = title || '';
+    el.modalBody.textContent = body || '';
+    if (warn) {
+      el.modalWarn.textContent = warn;
+      el.modalWarn.classList.remove('is-hidden');
+    } else {
+      el.modalWarn.classList.add('is-hidden');
+    }
+    el.modalActions.innerHTML = '';
+    for (const b of buttons || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'm-btn' + (b.variant ? ' ' + b.variant : '');
+      btn.textContent = b.label;
+      btn.addEventListener('click', () => {
+        closeModal();
+        if (b.onClick) b.onClick();
+      });
+      el.modalActions.appendChild(btn);
+    }
+    state.modalOpen = true;
+    el.modalBackdrop.classList.remove('is-hidden');
+  }
+
+  el.modalBackdrop.addEventListener('click', (e) => {
+    if (e.target === el.modalBackdrop) closeModal();
+  });
+
+  // --- Turn Rewind & Branch Actions ---
+
+  function setComposerDraft(text) {
+    if (!text) return;
+    el.composer.value = text;
+    autoSizeComposer();
+    updateSendBtn();
+    el.composer.focus();
+    el.composer.setSelectionRange(el.composer.value.length, el.composer.value.length);
+  }
+
+  async function executeBranch(entryId, mode) {
+    try {
+      const res = await apiPost('/api/turns/branch', { entryId, mode });
+      if (res.restoredText) setComposerDraft(res.restoredText);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function executeRewind(entryId, mode) {
+    try {
+      const res = await apiPost('/api/turns/rewind', { entryId, mode });
+      if (res.restoredText) setComposerDraft(res.restoredText);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function requestRewind(entryId, mode, kind) {
+    if (state.runState.running || !entryId) return;
+    try {
+      const prev = await apiPost('/api/turns/rewind/preview', { entryId, mode });
+      if (!prev.removedEntries) {
+        showToast('Already at the latest turn.');
+        return;
+      }
+      const isEdit = kind === 'user' && mode === 'before';
+      const title = isEdit ? 'Edit & Rewind?' : 'Rewind conversation here?';
+      let body = `This will remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
+      if (isEdit) body += ' Your original prompt will be restored to the input box to edit and resend.';
+      const warn = prev.hadSideEffects
+        ? 'File edits or shell commands executed after this turn will remain on disk (only conversation history is rewound).'
+        : '';
+
+      openModal({
+        title,
+        body,
+        warn,
+        buttons: [
+          { label: 'Cancel' },
+          { label: 'Branch instead', onClick: () => executeBranch(entryId, mode) },
+          { label: isEdit ? 'Edit & Rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
+        ],
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function attachCardActions(wrap, item) {
+    wrap.querySelector(':scope > .card-actions')?.remove();
+    if (!item.entryId) return;
+    const isUser = item.kind === 'user';
+    const isAssistantDone = item.kind === 'assistant' && !item.streaming;
+    const isBashDone = item.kind === 'bash' && item.bashDone;
+    const isCompaction = item.kind === 'compaction';
+    if (!isUser && !isAssistantDone && !isBashDone && !isCompaction) return;
+
+    wrap.classList.add('card-host');
+    const mode = isUser ? 'before' : 'after';
+    const bar = document.createElement('div');
+    bar.className = 'card-actions';
+
+    const btnRewind = document.createElement('button');
+    btnRewind.type = 'button';
+    btnRewind.className = 'card-act-btn';
+    btnRewind.title = isUser ? 'Rewind & edit this prompt' : 'Rewind conversation to here';
+    btnRewind.innerHTML = `${ICON_REWIND}<span>${isUser ? 'Edit' : 'Rewind'}</span>`;
+    btnRewind.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestRewind(item.entryId, mode, item.kind);
+    });
+
+    const btnBranch = document.createElement('button');
+    btnBranch.type = 'button';
+    btnBranch.className = 'card-act-btn';
+    btnBranch.title = isUser ? 'Branch new session before this prompt' : 'Branch new session from here';
+    btnBranch.innerHTML = `${ICON_BRANCH}<span>Branch</span>`;
+    btnBranch.addEventListener('click', (e) => {
+      e.stopPropagation();
+      executeBranch(item.entryId, mode);
+    });
+
+    bar.append(btnRewind, btnBranch);
+    wrap.appendChild(bar);
   }
 
   // --- Formatting & Incremental Markdown ---
@@ -513,6 +677,7 @@
       wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
     }
 
+    attachCardActions(wrap, item);
     return { item, node: wrap, refs };
   }
 
@@ -677,10 +842,18 @@
   function applyStats(st) {
     if (!st) return;
     state.stats = st;
-    el.tbRepo.textContent = repoName(st.cwd);
+    el.tbRepo.textContent = st.title || repoName(st.cwd);
+    el.tbRepo.title = st.title ? `${st.title} · ${st.cwd}` : (st.cwd || '');
     el.tbSess.textContent = st.ephemeral
       ? 'ephemeral'
       : (st.sessionId ? `#${st.sessionId}` : '');
+    if (st.parentId) {
+      el.tbParent.textContent = `↳ #${st.parentId}`;
+      el.tbParent.title = `Branched from session ${st.parentId} — click to open parent`;
+      el.tbParent.classList.remove('is-hidden');
+    } else {
+      el.tbParent.classList.add('is-hidden');
+    }
     el.sbCwd.textContent = st.cwd || '';
     el.sbCwd.title = st.cwd || '';
 
@@ -735,6 +908,7 @@
     state.runState = rs || { running: false };
     const busy = Boolean(state.runState.running);
     state.wasRunning = busy;
+    document.body.classList.toggle('is-running', busy);
 
     el.runBanner.classList.toggle('show', busy);
     el.modelSelect.disabled = busy;
@@ -857,20 +1031,484 @@
     }
 
     applyRunState(snap.runState);
+    if (state.pendingFocusEntryId) {
+      const target = state.pendingFocusEntryId;
+      state.pendingFocusEntryId = '';
+      focusEntryById(target);
+    }
+    if (state.find.open && state.find.query) {
+      runFind(false);
+    }
     if (!state.sessionsLoaded || sessionChanged) {
       state.sessionsDirty = true;
       maybeLoadSessions();
     }
   }
 
-  // --- Sessions Sidebar ---
+  // --- In-Transcript Find (Ctrl+F) & Entry Focus ---
+
+  function clearSearchFocus() {
+    if (state.focusedNode) {
+      state.focusedNode.classList.remove('search-focus');
+      state.focusedNode = null;
+    }
+  }
+
+  function revealItemById(itemId) {
+    if (state.items.has(itemId)) return state.items.get(itemId);
+    const idx = state.olderItems.findIndex((it) => it.id === itemId);
+    if (idx < 0) return null;
+
+    // Mount all older items from idx upward so the target enters the DOM cleanly.
+    const prevHeight = el.viewport.scrollHeight;
+    const prevTop = el.viewport.scrollTop;
+    const batch = state.olderItems.splice(idx);
+    const frag = document.createDocumentFragment();
+    for (const item of batch) {
+      const rec = createCard(item);
+      state.items.set(item.id, rec);
+      frag.appendChild(rec.node);
+    }
+    const banner = state.olderBanner;
+    if (banner && banner.parentNode === el.transcript) {
+      banner.after(frag);
+    } else {
+      el.transcript.prepend(frag);
+    }
+    renderOlderBanner();
+    el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
+    return state.items.get(itemId) || null;
+  }
+
+  function focusRecord(rec, opts = {}) {
+    if (!rec) return;
+    clearSearchFocus();
+    if (opts.openThought && rec.refs.thoughtWrap) {
+      rec.refs.thoughtWrap.open = true;
+    }
+    if (opts.openBox && rec.refs.details) {
+      rec.refs.details.open = true;
+    }
+    if (opts.openBox && rec.item.kind === 'compaction') {
+      const det = rec.node.querySelector('details');
+      if (det) det.open = true;
+    }
+    rec.node.classList.add('card-host', 'search-focus');
+    state.focusedNode = rec.node;
+    state.followTail = false;
+    rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function focusEntryById(entryId) {
+    if (!entryId) return;
+    for (const rec of state.items.values()) {
+      if (rec.item.entryId === entryId || rec.item.responseEntryId === entryId) {
+        focusRecord(rec, { openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction' });
+        return;
+      }
+    }
+    const older = state.olderItems.find((it) => it.entryId === entryId || it.responseEntryId === entryId);
+    if (older) {
+      const rec = revealItemById(older.id);
+      focusRecord(rec, { openBox: older.kind === 'tool' || older.kind === 'bash' || older.kind === 'compaction' });
+    }
+  }
+
+  function allTranscriptItems() {
+    const out = [...state.olderItems];
+    for (const child of el.transcript.children) {
+      const id = child.dataset?.id;
+      if (!id) continue;
+      const rec = state.items.get(id);
+      if (rec) out.push(rec.item);
+    }
+    return out;
+  }
+
+  function matchItemFields(item, q) {
+    const has = (s) => Boolean(s) && String(s).toLowerCase().includes(q);
+    if (item.kind === 'user' || item.kind === 'notice') {
+      return has(item.text) ? {} : null;
+    }
+    if (item.kind === 'assistant') {
+      const inText = has(item.text);
+      const inThought = has(item.thought);
+      if (inText || inThought) return { openThought: !inText && inThought };
+      return null;
+    }
+    if (item.kind === 'tool') {
+      const inHead = has(item.toolName) || has(item.toolArg);
+      const inBody = has(item.toolOutput) || has(item.toolDiff);
+      if (inHead || inBody) return { openBox: inBody };
+      return null;
+    }
+    if (item.kind === 'bash') {
+      const inHead = has(item.bashCmd);
+      const inBody = has(item.bashOutput);
+      if (inHead || inBody) return { openBox: inBody };
+      return null;
+    }
+    if (item.kind === 'compaction') {
+      if (has(item.compactSummary)) return { openBox: true };
+      return null;
+    }
+    return null;
+  }
+
+  function openFindBar() {
+    state.find.open = true;
+    el.findBar.classList.remove('is-hidden');
+    el.findInput.focus();
+    el.findInput.select();
+    if (el.findInput.value) runFind(false);
+  }
+
+  function closeFindBar() {
+    state.find.open = false;
+    state.find.matches = [];
+    state.find.index = -1;
+    el.findBar.classList.add('is-hidden');
+    el.findCount.textContent = '';
+    clearSearchFocus();
+    el.composer.focus();
+  }
+
+  function runFind(jump = true) {
+    const q = el.findInput.value.trim().toLowerCase();
+    state.find.query = q;
+    state.find.matches = [];
+    state.find.index = -1;
+    if (!q) {
+      el.findCount.textContent = '';
+      clearSearchFocus();
+      return;
+    }
+    for (const item of allTranscriptItems()) {
+      const hit = matchItemFields(item, q);
+      if (hit) state.find.matches.push({ id: item.id, opts: hit });
+    }
+    if (state.find.matches.length === 0) {
+      el.findCount.textContent = '0 / 0';
+      clearSearchFocus();
+      return;
+    }
+    state.find.index = state.find.matches.length - 1; // start from most recent match
+    el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+    if (jump) jumpToFindMatch();
+  }
+
+  function jumpToFindMatch() {
+    const m = state.find.matches[state.find.index];
+    if (!m) return;
+    el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+    const rec = revealItemById(m.id);
+    focusRecord(rec, m.opts);
+  }
+
+  function stepFind(delta) {
+    const n = state.find.matches.length;
+    if (!n) return;
+    state.find.index = (state.find.index + delta + n) % n;
+    jumpToFindMatch();
+  }
+
+  el.btnFind.addEventListener('click', () => (state.find.open ? closeFindBar() : openFindBar()));
+  el.findClose.addEventListener('click', closeFindBar);
+  el.findPrev.addEventListener('click', () => stepFind(-1));
+  el.findNext.addEventListener('click', () => stepFind(1));
+  el.findInput.addEventListener('input', () => runFind(true));
+  el.findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeFindBar(); return; }
+    if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+  });
+
+  // --- Sessions Sidebar, Management & Full-Text Search ---
+
+  async function apiMethod(method, path, body) {
+    const opts = { method, credentials: 'same-origin' };
+    if (body !== undefined) {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function startInlineRename(row, sessionItem) {
+    const titleEl = row.querySelector('.sess-title');
+    if (!titleEl) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'sess-rename-input';
+    input.value = sessionItem.title || '';
+    input.placeholder = sessionItem.preview || 'Session title...';
+    titleEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const commit = async (save) => {
+      if (finished) return;
+      finished = true;
+      if (save) {
+        try {
+          await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: input.value.trim() });
+          showToast(input.value.trim() ? 'Session renamed.' : 'Custom title cleared.');
+          return;
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+      renderSidebarList();
+    };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+    });
+    input.addEventListener('blur', () => commit(true));
+  }
+
+  function confirmDeleteSession(s) {
+    const label = s.title || s.preview || s.id;
+    openModal({
+      title: 'Delete session?',
+      body: `Permanently delete "${label}" (#${s.id})?${s.current ? ' A fresh empty session will be started.' : ''}`,
+      buttons: [
+        { label: 'Cancel' },
+        {
+          label: 'Delete',
+          variant: 'danger',
+          onClick: async () => {
+            try {
+              await apiMethod('DELETE', '/api/sessions/' + encodeURIComponent(s.id));
+            } catch (err) {
+              showToast(err.message);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function renderSessionRow(s) {
+    const row = document.createElement('div');
+    row.className = 'sess-row' + (s.current ? ' current' : '');
+    row.tabIndex = 0;
+
+    const head = document.createElement('div');
+    head.className = 'sess-head';
+    if (s.pinned) {
+      const g = document.createElement('span');
+      g.className = 'sess-glyph pin';
+      g.textContent = '★';
+      g.title = 'Pinned';
+      head.appendChild(g);
+    }
+    if (s.parentId) {
+      const g = document.createElement('span');
+      g.className = 'sess-glyph';
+      g.textContent = '↳';
+      g.title = `Branched from #${s.parentId}`;
+      head.appendChild(g);
+    }
+
+    const title = document.createElement('div');
+    title.className = 'sess-title';
+    title.textContent = s.title || s.preview || 'New session';
+    head.appendChild(title);
+
+    const acts = document.createElement('div');
+    acts.className = 'sess-actions';
+
+    const btnPin = document.createElement('button');
+    btnPin.type = 'button';
+    btnPin.className = 'sess-act-btn' + (s.pinned ? ' pinned' : '');
+    btnPin.title = s.pinned ? 'Unpin' : 'Pin';
+    btnPin.innerHTML = ICON_PIN;
+    btnPin.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(s.id), { pinned: !s.pinned });
+      } catch (err) { showToast(err.message); }
+    });
+
+    const btnRen = document.createElement('button');
+    btnRen.type = 'button';
+    btnRen.className = 'sess-act-btn';
+    btnRen.title = 'Rename';
+    btnRen.innerHTML = ICON_EDIT;
+    btnRen.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startInlineRename(row, s);
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'sess-act-btn del';
+    btnDel.title = 'Delete';
+    btnDel.innerHTML = ICON_TRASH;
+    btnDel.addEventListener('click', (e) => {
+      e.stopPropagation();
+      confirmDeleteSession(s);
+    });
+
+    acts.append(btnPin, btnRen, btnDel);
+    head.appendChild(acts);
+
+    const sub = document.createElement('div');
+    sub.className = 'sess-sub';
+    const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
+    const dateShort = (s.updatedAt || '').slice(5);
+    sub.innerHTML = `<span>${escHtml(s.id)}</span><span>${escHtml(dateShort)} · ${count}</span>`;
+
+    row.append(head, sub);
+    row.addEventListener('click', async () => {
+      if (s.current) return;
+      try {
+        await apiPost('/api/sessions/switch', { ref: s.id });
+        if (window.innerWidth < 760) setSidebarCollapsed(true);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    return row;
+  }
+
+  function renderSidebarList() {
+    if (state.stats?.ephemeral) {
+      el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+      return;
+    }
+
+    const q = state.sbQuery.trim().toLowerCase();
+    if (q && state.sbSearchResults !== null) {
+      if (!state.sbSearchResults.length) {
+        el.sessionsList.innerHTML = '<div class="sb-empty">No matching sessions</div>';
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const hit of state.sbSearchResults) {
+        const s = hit.session;
+        const grp = document.createElement('div');
+        grp.className = 'search-group';
+        const head = document.createElement('div');
+        head.className = 'search-group-head';
+        head.innerHTML =
+          `<span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>` +
+          `<span class="sess-glyph">${hit.hitCount}</span>`;
+        head.addEventListener('click', async () => {
+          if (!s.current) {
+            try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+            catch (err) { showToast(err.message); }
+          }
+          if (window.innerWidth < 760) setSidebarCollapsed(true);
+        });
+        grp.appendChild(head);
+
+        for (const m of hit.matches || []) {
+          const snip = document.createElement('button');
+          snip.type = 'button';
+          snip.className = 'search-snippet';
+          snip.innerHTML = `<span class="search-role">${escHtml(m.role || 'msg')}</span>${escHtml(m.text)}`;
+          snip.addEventListener('click', async () => {
+            if (s.current) {
+              if (m.entryId) focusEntryById(m.entryId);
+            } else {
+              state.pendingFocusEntryId = m.entryId || '';
+              try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+              catch (err) { state.pendingFocusEntryId = ''; showToast(err.message); }
+            }
+            if (window.innerWidth < 760) setSidebarCollapsed(true);
+          });
+          grp.appendChild(snip);
+        }
+        frag.appendChild(grp);
+      }
+      el.sessionsList.innerHTML = '';
+      el.sessionsList.appendChild(frag);
+      return;
+    }
+
+    let list = state.sessions;
+    if (q) {
+      list = list.filter((s) =>
+        (s.title || '').toLowerCase().includes(q) ||
+        (s.preview || '').toLowerCase().includes(q) ||
+        (s.id || '').toLowerCase().includes(q)
+      );
+    }
+    if (!list.length) {
+      el.sessionsList.innerHTML = `<div class="sb-empty">${q ? 'Searching...' : 'No saved sessions'}</div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const s of list) {
+      frag.appendChild(renderSessionRow(s));
+    }
+    el.sessionsList.innerHTML = '';
+    el.sessionsList.appendChild(frag);
+  }
+
+  function triggerSidebarSearch() {
+    clearTimeout(state.sbSearchTimer);
+    if (state.sbSearchAbort) {
+      state.sbSearchAbort.abort();
+      state.sbSearchAbort = null;
+    }
+    const q = el.sbSearch.value;
+    state.sbQuery = q;
+    el.sbSearchClear.classList.toggle('is-hidden', !q);
+    state.sbSearchResults = null;
+    renderSidebarList();
+
+    const trimmed = q.trim();
+    if (trimmed.length < 2 || state.stats?.ephemeral) return;
+
+    const seq = ++state.sbSearchSeq;
+    state.sbSearchTimer = setTimeout(async () => {
+      const ctrl = new AbortController();
+      state.sbSearchAbort = ctrl;
+      try {
+        const res = await fetch('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30', {
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+        });
+        if (!res.ok || seq !== state.sbSearchSeq) return;
+        const data = await res.json();
+        if (seq !== state.sbSearchSeq) return;
+        state.sbSearchResults = data.results || [];
+        renderSidebarList();
+      } catch (_) {}
+    }, 220);
+  }
+
+  el.sbSearch.addEventListener('input', triggerSidebarSearch);
+  el.sbSearchClear.addEventListener('click', () => {
+    el.sbSearch.value = '';
+    triggerSidebarSearch();
+    el.sbSearch.focus();
+  });
+
+  el.tbParent.addEventListener('click', async () => {
+    const pid = state.stats?.parentId;
+    if (!pid || state.runState.running) return;
+    try {
+      await apiPost('/api/sessions/switch', { ref: pid });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   async function maybeLoadSessions() {
     if (state.stats?.ephemeral) {
       state.sessions = [];
       state.sessionsLoaded = true;
       state.sessionsDirty = false;
-      el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+      renderSidebarList();
       return;
     }
     if (isSidebarCollapsed()) {
@@ -881,38 +1519,10 @@
       const res = await fetch('/api/sessions', { credentials: 'same-origin' });
       if (!res.ok) return;
       const data = await res.json();
-      const list = data.sessions || [];
-      state.sessions = list;
+      state.sessions = data.sessions || [];
       state.sessionsLoaded = true;
       state.sessionsDirty = false;
-
-      if (!list.length) {
-        el.sessionsList.innerHTML = '<div class="sb-empty">No saved sessions</div>';
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      for (const s of list) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'sess-row' + (s.current ? ' current' : '');
-        const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
-        const dateShort = (s.updatedAt || '').slice(5);
-        btn.innerHTML =
-          `<div class="sess-title">${escHtml(s.preview || 'New session')}</div>` +
-          `<div class="sess-sub"><span>${escHtml(s.id)}</span><span>${escHtml(dateShort)} · ${count}</span></div>`;
-        btn.addEventListener('click', async () => {
-          if (s.current) return;
-          try {
-            await apiPost('/api/sessions/switch', { ref: s.id });
-            if (window.innerWidth < 760) setSidebarCollapsed(true);
-          } catch (err) {
-            showToast(err.message);
-          }
-        });
-        frag.appendChild(btn);
-      }
-      el.sessionsList.innerHTML = '';
-      el.sessionsList.appendChild(frag);
+      renderSidebarList();
     } catch (_) {}
   }
 
@@ -1008,6 +1618,17 @@
       const { item } = JSON.parse(e.data);
       if (item) addItem(item);
     });
+    es.addEventListener('item_entry_id', (e) => {
+      const { id, entryId } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec || !entryId) return;
+      rec.item.entryId = entryId;
+      attachCardActions(rec.node, rec.item);
+    });
+    es.addEventListener('sessions_changed', () => {
+      state.sessionsDirty = true;
+      maybeLoadSessions();
+    });
     es.addEventListener('assistant_delta', (e) => {
       const { id, kind, delta } = JSON.parse(e.data);
       const rec = state.items.get(id);
@@ -1023,15 +1644,17 @@
       scheduleAssistantFlush(id);
     });
     es.addEventListener('assistant_end', (e) => {
-      const { id } = JSON.parse(e.data);
+      const { id, entryId } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.streaming = false;
+      if (entryId) rec.item.entryId = entryId;
       rec.refs.dirtyThought = false;
       rec.refs.dirtyText = false;
       syncAssistantThought(rec.item, rec.refs);
       flushIncrementalMarkdown(rec.item, rec.refs);
       if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
+      attachCardActions(rec.node, rec.item);
       scrollToBottom(false);
     });
     es.addEventListener('tool_update', (e) => {
@@ -1076,6 +1699,7 @@
       if (!rec) { addItem(item); return; }
       rec.item = item;
       populateBashCard(rec.node, rec.item, rec.refs);
+      attachCardActions(rec.node, rec.item);
       scrollToBottom(false);
     });
     es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
@@ -1474,9 +2098,24 @@
   el.sendBtn.addEventListener('click', doSend);
 
   document.addEventListener('keydown', (e) => {
+    if (state.modalOpen && e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openFindBar();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
       setSidebarCollapsed(!isSidebarCollapsed());
+      return;
+    }
+    if (e.key === 'Escape' && state.find.open) {
+      e.preventDefault();
+      closeFindBar();
       return;
     }
     if (e.key === 'Escape' && state.runState.running && document.activeElement !== el.composer) {

@@ -22,6 +22,11 @@
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span>New session</span>
       </button>
+      <div class="sb-search-wrap">
+        <svg class="sb-search-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        <input id="sbSearch" class="sb-search" type="text" placeholder="Search sessions..." autocomplete="off">
+        <button id="sbSearchClear" class="sb-search-clear is-hidden" type="button" aria-label="Clear search">×</button>
+      </div>
     </div>
 
     <div class="sb-section-label">Sessions</div>
@@ -42,6 +47,7 @@
         <div class="tb-title">
           <span id="tbRepo" class="tb-repo">pi-go</span>
           <span id="tbSess" class="tb-sess"></span>
+          <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
         </div>
       </div>
 
@@ -50,6 +56,9 @@
           <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
           <span id="ctxPct">0%</span>
         </span>
+        <button id="btnFind" class="icon-btn" type="button" title="Find in transcript (Ctrl+F)" aria-label="Find in transcript">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        </button>
         <button id="btnThink" class="icon-btn" type="button" title="Toggle thinking blocks" aria-label="Toggle thinking">
           <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
         </button>
@@ -74,6 +83,23 @@
     <div id="connBanner" class="conn-banner">
       <span id="connBannerText">Reconnecting...</span>
       <button id="btnReconnect" type="button">Reconnect</button>
+    </div>
+
+    <div id="findBar" class="find-bar is-hidden">
+      <div class="find-inner">
+        <svg class="find-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
+        <input id="findInput" type="text" placeholder="Find in conversation (includes collapsed tools & thoughts)..." autocomplete="off">
+        <span id="findCount" class="find-count"></span>
+        <button id="findPrev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+          <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+        </button>
+        <button id="findNext" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+          <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <button id="findClose" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close find">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
 
     <div id="viewport" class="viewport empty-mode">
@@ -126,6 +152,15 @@
       </div>
     </div>
   </main>
+</div>
+
+<div id="modalBackdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <h3 id="modalTitle" class="modal-title"></h3>
+    <p id="modalBody" class="modal-body"></p>
+    <div id="modalWarn" class="modal-warn is-hidden"></div>
+    <div id="modalActions" class="modal-actions"></div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>

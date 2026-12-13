@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,10 @@ type UsageDTO struct {
 type StatsDTO struct {
 	SessionID     string   `json:"sessionId"`
 	SessionPath   string   `json:"sessionPath"`
+	Title         string   `json:"title,omitempty"`
+	Pinned        bool     `json:"pinned,omitempty"`
+	ParentID      string   `json:"parentId,omitempty"`
+	BranchFromID  string   `json:"branchFromId,omitempty"`
 	Ephemeral     bool     `json:"ephemeral,omitempty"`
 	CWD           string   `json:"cwd"`
 	Model         string   `json:"model"`
@@ -101,11 +106,22 @@ type SnapshotDTO struct {
 type SessionSummaryDTO struct {
 	ID           string `json:"id"`
 	Path         string `json:"path"`
+	Title        string `json:"title,omitempty"`
+	Pinned       bool   `json:"pinned,omitempty"`
+	ParentID     string `json:"parentId,omitempty"`
+	BranchFromID string `json:"branchFromId,omitempty"`
 	UpdatedAt    string `json:"updatedAt"`
 	MessageCount int    `json:"messageCount"`
 	FileSize     int64  `json:"fileSize"`
 	Preview      string `json:"preview"`
 	Current      bool   `json:"current"`
+}
+
+// SessionSearchResultDTO pairs a matched session summary with full-text snippets.
+type SessionSearchResultDTO struct {
+	Session  SessionSummaryDTO       `json:"session"`
+	Matches  []session.SearchSnippet `json:"matches"`
+	HitCount int                     `json:"hitCount"`
 }
 
 type sseMessage struct {
@@ -171,7 +187,13 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
+	mux.HandleFunc("GET /api/sessions/search", s.withAPIAuth(s.handleSearchSessions))
 	mux.HandleFunc("POST /api/sessions/switch", s.withAPIAuth(s.handleSwitchSession))
+	mux.HandleFunc("PATCH /api/sessions/{id}", s.withAPIAuth(s.handlePatchSession))
+	mux.HandleFunc("DELETE /api/sessions/{id}", s.withAPIAuth(s.handleDeleteSession))
+	mux.HandleFunc("POST /api/turns/rewind/preview", s.withAPIAuth(s.handleRewindPreview))
+	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
+	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
 	mux.HandleFunc("POST /api/config", s.withAPIAuth(s.handleConfig))
 	mux.HandleFunc("GET /api/files", s.withAPIAuth(s.handleFiles))
 	s.mux = mux
@@ -405,7 +427,7 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
 			return
 		}
-		if r.Method == http.MethodPost {
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 			allowMultipart := r.URL.Path == "/api/input" && strings.HasPrefix(ct, "multipart/form-data")
 			if ct != "" && !strings.HasPrefix(ct, "application/json") && !allowMultipart {
@@ -718,6 +740,22 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryDTO {
+	return SessionSummaryDTO{
+		ID:           item.ID,
+		Path:         item.Path,
+		Title:        item.Title,
+		Pinned:       item.Pinned,
+		ParentID:     item.ParentID,
+		BranchFromID: item.BranchFromID,
+		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
+		MessageCount: item.MessageCount,
+		FileSize:     item.FileSize,
+		Preview:      item.Preview,
+		Current:      item.ID == currentID,
+	}
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	list, err := session.ListSessions(s.rt.CWD(), s.rt.SessionDir())
 	if err != nil {
@@ -727,17 +765,296 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	curID := s.rt.Store().ID()
 	out := make([]SessionSummaryDTO, 0, len(list))
 	for _, item := range list {
-		out = append(out, SessionSummaryDTO{
-			ID:           item.ID,
-			Path:         item.Path,
-			UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
-			MessageCount: item.MessageCount,
-			FileSize:     item.FileSize,
-			Preview:      item.Preview,
-			Current:      item.ID == curID,
-		})
+		out = append(out, summaryToDTO(item, curID))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+}
+
+func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"results": []SessionSearchResultDTO{}})
+		return
+	}
+	limit := 30
+	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	hits, err := session.SearchSessions(r.Context(), s.rt.CWD(), s.rt.SessionDir(), q, limit)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	curID := s.rt.Store().ID()
+	out := make([]SessionSearchResultDTO, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, SessionSearchResultDTO{
+			Session:  summaryToDTO(h.Summary, curID),
+			Matches:  h.Matches,
+			HitCount: h.HitCount,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out})
+}
+
+type patchSessionRequest struct {
+	Title  *string `json:"title"`
+	Pinned *bool   `json:"pinned"`
+}
+
+func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	var req patchSessionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.Title == nil && req.Pinned == nil {
+		writeJSONError(w, http.StatusBadRequest, "nothing to update")
+		return
+	}
+	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
+		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
+		return
+	}
+
+	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.rt.SessionDir(), id, req.Title, req.Pinned)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if id == s.rt.Store().ID() {
+		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+	}
+	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+
+	s.mu.Lock()
+	deletingCurrent := id == s.rt.Store().ID()
+	if deletingCurrent && (s.running || s.switching) {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot delete the active session while a run is in progress")
+		return
+	}
+	if deletingCurrent {
+		s.switching = true
+	}
+	cwd := s.rt.CWD()
+	sessDir := s.rt.SessionDir()
+	s.mu.Unlock()
+
+	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
+	if delErr != nil {
+		if deletingCurrent {
+			s.mu.Lock()
+			s.switching = false
+			s.mu.Unlock()
+		}
+		writeJSONError(w, http.StatusNotFound, delErr.Error())
+		return
+	}
+
+	if deletingCurrent {
+		newErr := s.rt.NewSession()
+		s.mu.Lock()
+		s.switching = false
+		if newErr != nil {
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, newErr.Error())
+			return
+		}
+		s.transcript.loadFromStore(s.rt, s.rt.Store())
+		snap := s.buildSnapshotLocked()
+		s.mu.Unlock()
+
+		if snapBytes, err := json.Marshal(snap); err == nil {
+			s.mu.Lock()
+			s.broadcastRawLocked("snapshot", snapBytes)
+			s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
+			s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
+			s.mu.Unlock()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": true})
+		return
+	}
+
+	s.mu.Lock()
+	s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
+	s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
+}
+
+type turnCutRequest struct {
+	EntryID string `json:"entryId"`
+	Mode    string `json:"mode"` // "before" or "after"
+}
+
+func parseCutMode(raw string) (session.CutMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(session.CutBefore):
+		return session.CutBefore, nil
+	case string(session.CutAfter):
+		return session.CutAfter, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q (expected before or after)", raw)
+	}
+}
+
+func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.rt.InspectRewind(req.EntryID, mode)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"removedEntries": res.RemovedEntries,
+		"hadSideEffects": res.HadSideEffects,
+		"restoredText":   res.RestoredText,
+	})
+}
+
+func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if s.running || s.switching {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot rewind while a run or switch is active")
+		return
+	}
+	s.switching = true
+	s.mu.Unlock()
+
+	res, rewindErr := s.rt.RewindTo(req.EntryID, mode)
+
+	s.mu.Lock()
+	s.switching = false
+	if rewindErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, rewindErr.Error())
+		return
+	}
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	s.mu.Unlock()
+
+	msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
+	if res.HadSideEffects {
+		msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
+	}
+	if snapBytes, err := json.Marshal(snap); err == nil {
+		s.mu.Lock()
+		s.broadcastRawLocked("snapshot", snapBytes)
+		s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+		if res.RemovedEntries > 0 {
+			s.broadcastLocked("toast", map[string]any{"message": msg})
+		}
+		s.mu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"removedEntries": res.RemovedEntries,
+		"hadSideEffects": res.HadSideEffects,
+		"restoredText":   res.RestoredText,
+	})
+}
+
+func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req turnCutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	mode, err := parseCutMode(req.Mode)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	if s.running || s.switching {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusConflict, "cannot branch while a run or switch is active")
+		return
+	}
+	s.switching = true
+	s.mu.Unlock()
+
+	oldID, newID, restoredText, forkErr := s.rt.ForkAt(req.EntryID, mode)
+
+	s.mu.Lock()
+	s.switching = false
+	if forkErr != nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, forkErr.Error())
+		return
+	}
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	s.mu.Unlock()
+
+	if snapBytes, err := json.Marshal(snap); err == nil {
+		s.mu.Lock()
+		s.broadcastRawLocked("snapshot", snapBytes)
+		s.broadcastLocked("sessions_changed", map[string]any{"id": newID})
+		s.broadcastLocked("toast", map[string]any{
+			"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID),
+		})
+		s.mu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"oldSessionId": oldID,
+		"newSessionId": newID,
+		"restoredText": restoredText,
+	})
 }
 
 type switchSessionRequest struct {

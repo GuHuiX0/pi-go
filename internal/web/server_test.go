@@ -893,3 +893,166 @@ func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	var turn atomic.Int32
+	fakeStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		n := turn.Add(1)
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			reply := "answer one"
+			if n == 2 {
+				reply = "answer two with secret_keyword_xyz"
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content:      genai.NewContentFromText(reply, genai.RoleModel),
+					FinishReason: genai.FinishReasonStop,
+				}},
+			}, nil)
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     fakeStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	const tok = "rb-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	doJSON := func(method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "http://"+host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		return resp.StatusCode, out
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+	_ = waitFrame(t, ch, 3*time.Second) // initial snapshot
+
+	runTurn := func(prompt string) {
+		t.Helper()
+		code, _ := doJSON(http.MethodPost, "/api/input", map[string]any{"text": prompt})
+		if code != http.StatusOK {
+			t.Fatalf("input %q failed with %d", prompt, code)
+		}
+		started := false
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn %q", prompt)
+			case f := <-ch:
+				if f.Event == "run_state" {
+					var rs RunStateDTO
+					_ = json.Unmarshal([]byte(f.Data), &rs)
+					if rs.Running {
+						started = true
+					} else if started {
+						return
+					}
+				}
+			}
+		}
+	}
+
+	runTurn("first prompt")
+	runTurn("second prompt")
+
+	origID := rt.Store().ID()
+	entries := rt.Store().Entries()
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries across 2 turns, got %d", len(entries))
+	}
+	u1ID := entries[0].ID
+	u2ID := entries[2].ID
+
+	// 1. Rewind preview before turn 2 reports 2 entries removed and restoredText="second prompt".
+	code, prev := doJSON(http.MethodPost, "/api/turns/rewind/preview", map[string]any{"entryId": u2ID, "mode": "before"})
+	if code != http.StatusOK || int(prev["removedEntries"].(float64)) != 2 || prev["restoredText"] != "second prompt" {
+		t.Fatalf("unexpected rewind preview: code=%d body=%+v", code, prev)
+	}
+
+	// 2. Branch before turn 2 creates a child session with parentId=origID and leaves orig untouched.
+	code, br := doJSON(http.MethodPost, "/api/turns/branch", map[string]any{"entryId": u2ID, "mode": "before"})
+	if code != http.StatusOK || br["restoredText"] != "second prompt" || br["oldSessionId"] != origID {
+		t.Fatalf("unexpected branch response: code=%d body=%+v", code, br)
+	}
+	branchID := br["newSessionId"].(string)
+	if rt.Store().ID() != branchID || rt.Store().ParentID() != origID || len(rt.Store().Entries()) != 2 {
+		t.Fatalf("unexpected branched store state: id=%s parent=%s entries=%d", rt.Store().ID(), rt.Store().ParentID(), len(rt.Store().Entries()))
+	}
+
+	// 3. Rewind branch before turn 1 restores "first prompt" and leaves 0 entries.
+	code, rw := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u1ID, "mode": "before"})
+	if code != http.StatusOK || rw["restoredText"] != "first prompt" || len(rt.Store().Entries()) != 0 {
+		t.Fatalf("unexpected rewind response: code=%d body=%+v entries=%d", code, rw, len(rt.Store().Entries()))
+	}
+
+	// 4. Rename & pin original session via PATCH /api/sessions/{id}.
+	code, _ = doJSON(http.MethodPatch, "/api/sessions/"+origID, map[string]any{"title": "Main Investigation", "pinned": true})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 on PATCH session, got %d", code)
+	}
+
+	// 5. Cross-session search finds secret_keyword_xyz in original session with exact EntryID.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions/search?q=secret_keyword_xyz", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	sResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var searchBody struct {
+		Results []SessionSearchResultDTO `json:"results"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&searchBody)
+	sResp.Body.Close()
+	if len(searchBody.Results) != 1 || searchBody.Results[0].Session.ID != origID || searchBody.Results[0].Session.Title != "Main Investigation" {
+		t.Fatalf("unexpected search results: %+v", searchBody.Results)
+	}
+	if len(searchBody.Results[0].Matches) == 0 || searchBody.Results[0].Matches[0].EntryID != entries[3].ID {
+		t.Fatalf("expected match entryId=%s, got %+v", entries[3].ID, searchBody.Results[0].Matches)
+	}
+
+	// 6. Deleting the active branch session switches cleanly to a fresh session.
+	code, del := doJSON(http.MethodDelete, "/api/sessions/"+branchID, nil)
+	if code != http.StatusOK || del["switched"] != true || rt.Store().ID() == branchID {
+		t.Fatalf("unexpected delete active session response: code=%d body=%+v active=%s", code, del, rt.Store().ID())
+	}
+}

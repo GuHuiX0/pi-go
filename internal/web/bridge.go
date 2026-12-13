@@ -14,6 +14,7 @@ import (
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
 	"pi-go/internal/llm"
+	"pi-go/internal/session"
 )
 
 // preparedInput holds a parsed user submission whose @image files and uploads have
@@ -117,6 +118,9 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
 					s.broadcastLocked("item_add", map[string]any{"item": *item})
 				}
 			}
+			if prep.parsed.Command == "rename" && outcome.Err == nil {
+				s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+			}
 			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 			return false, "command"
 		}
@@ -149,7 +153,7 @@ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 	}
-	if item := s.transcript.appendUser(prep.parsed.Raw, prep.imgLabels); item != nil {
+	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgLabels); item != nil {
 		s.broadcastLocked("item_add", map[string]any{"item": *item})
 	}
 	content := prep.content
@@ -186,6 +190,11 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
 
 func (s *Server) applyAgentEventLocked(ev agent.Event) {
 	switch ev.Kind {
+	case agent.EventTurnStart:
+		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
+			s.broadcastLocked("item_entry_id", map[string]any{"id": id, "entryId": ev.EntryID})
+		}
+
 	case agent.EventThoughtDelta:
 		prevLabel := s.runLabel
 		s.runLabel = "Thinking..."
@@ -221,14 +230,14 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		}
 
 	case agent.EventAssistantEnd:
-		if id := s.transcript.finishStreamingAssistant(); id != "" {
-			s.broadcastLocked("assistant_end", map[string]any{"id": id})
+		if id := s.transcript.finishStreamingAssistant(ev.EntryID); id != "" {
+			s.broadcastLocked("assistant_end", map[string]any{"id": id, "entryId": ev.EntryID})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
-			if item := s.transcript.startTool(s.rt, ev.CallKey, ev.FunctionCall, false); item != nil {
+			if item := s.transcript.startTool(s.rt, "", ev.CallKey, ev.FunctionCall, false); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
 			s.runLabel = s.transcript.activeToolsSummary(ev.FunctionCall.Name)
@@ -263,7 +272,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		}
 
 	case agent.EventBashEnd:
-		if item := s.transcript.finishBash(ev.Bash, ev.Err); item != nil {
+		if item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err); item != nil {
 			s.broadcastLocked("bash_end", map[string]any{"item": *item})
 		}
 		if ev.Err != nil {
@@ -281,7 +290,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 			if item := s.transcript.appendNotice("Compaction failed: "+ev.Err.Error(), true); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
-		} else if item := s.transcript.appendCompaction(ev.Compaction); item != nil {
+		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Compaction); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
@@ -290,7 +299,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		if len(s.queuedSteering) > 0 {
 			s.queuedSteering = s.queuedSteering[1:]
 		}
-		if item := s.transcript.appendUser(llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
+		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("run_state", s.buildRunStateLocked())
@@ -314,7 +323,7 @@ func (s *Server) finishRunLocked(err error) {
 	errShown := s.runErrorShown
 	s.runErrorShown = false
 
-	if id := s.transcript.finishStreamingAssistant(); id != "" {
+	if id := s.transcript.finishStreamingAssistant(""); id != "" {
 		s.broadcastLocked("assistant_end", map[string]any{"id": id})
 	}
 	s.rt.ClearSteering()
@@ -448,9 +457,17 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
 
 func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
 	st := rt.Stats()
+	var meta session.SessionMeta
+	if st.SessionPath != "" {
+		meta = session.GetSessionMeta(rt.CWD(), rt.SessionDir(), st.SessionID)
+	}
 	return StatsDTO{
 		SessionID:     st.SessionID,
 		SessionPath:   st.SessionPath,
+		Title:         meta.Title,
+		Pinned:        meta.Pinned,
+		ParentID:      st.ParentID,
+		BranchFromID:  st.BranchFromID,
 		Ephemeral:     st.SessionPath == "",
 		CWD:           filepath.ToSlash(st.CWD),
 		Model:         st.Model,
