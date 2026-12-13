@@ -388,3 +388,68 @@ func TestProbeShellEnvCachesResult(t *testing.T) {
 		t.Fatalf("expected cached ProbeShellEnv to return immediately, took %s", elapsed)
 	}
 }
+
+func TestEditFuzzyPerEditPreservesUntouchedLineBytes(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	// Line 1 has smart quotes, NBSP (\u00A0), and trailing spaces OUTSIDE the targeted substring.
+	// Line 2 has exact text alongside smart quotes & trailing spaces that should be matched EXACTLY
+	// even though edit 1 uses fuzzy matching in the same batch.
+	orig := "prefix \u201ckeep\u201d\u00A0and \u201ctarget\u201d   \n" +
+		"exact_hit with \u201csmart\u201d   \n"
+	if err := os.WriteFile(filepath.Join(dir, "preserve.txt"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := reg.Execute(context.Background(), "edit", json.RawMessage(`{
+		"path": "preserve.txt",
+		"edits": [
+			{"oldText": "\"target\"", "newText": "\"REPLACED\""},
+			{"oldText": "exact_hit", "newText": "EXACT_OK"}
+		]
+	}`), nil)
+	if err != nil {
+		t.Fatalf("mixed exact+fuzzy edit failed: %v", err)
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(dir, "preserve.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "prefix \u201ckeep\u201d\u00A0and \"REPLACED\"   \n" +
+		"EXACT_OK with \u201csmart\u201d   \n"
+	if string(gotBytes) != want {
+		t.Fatalf("fuzzy edit altered untouched characters:\ngot:  %q\nwant: %q", string(gotBytes), want)
+	}
+
+	// Whitespace-only unmatched oldText must fail instead of matching index 0 after fuzzy trim.
+	if _, err := reg.Execute(context.Background(), "edit", json.RawMessage(`{
+		"path": "preserve.txt",
+		"edits": [{"oldText": "\t\t\t", "newText": "x"}]
+	}`), nil); err == nil {
+		t.Fatalf("expected error for unmatched whitespace-only oldText")
+	}
+
+	// Mixed batch: an exact edit that uniquely matches exact text must NOT fail as ambiguous
+	// just because another edit in the batch needs fuzzy matching and normalizes a lookalike line.
+	mixed := "say \"hi\"\nsay \u201chi\u201d\nreplace \u201cthis\u201d\n"
+	if err := os.WriteFile(filepath.Join(dir, "mixed.txt"), []byte(mixed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = reg.Execute(context.Background(), "edit", json.RawMessage(`{
+		"path": "mixed.txt",
+		"edits": [
+			{"oldText": "say \"hi\"", "newText": "say \"HI\""},
+			{"oldText": "replace \"this\"", "newText": "replace \"THAT\""}
+		]
+	}`), nil)
+	if err != nil {
+		t.Fatalf("exact edit should stay exact in mixed batch: %v", err)
+	}
+	gotMixed, _ := os.ReadFile(filepath.Join(dir, "mixed.txt"))
+	wantMixed := "say \"HI\"\nsay \u201chi\u201d\nreplace \"THAT\"\n"
+	if string(gotMixed) != wantMixed {
+		t.Fatalf("unexpected mixed batch output:\ngot:  %q\nwant: %q", string(gotMixed), wantMixed)
+	}
+}

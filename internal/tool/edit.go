@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"pi-go/internal/fsutil"
 )
@@ -205,20 +206,130 @@ func normalizeToLF(s string) string {
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
-func normalizeForFuzzy(s string) string {
-	lines := strings.Split(s, "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimRight(line, " \t")
+func normalizeFuzzyRune(r rune) (byte, bool) {
+	switch r {
+	case '\u2018', '\u2019', '\u201A', '\u201B':
+		return '\'', true
+	case '\u201C', '\u201D', '\u201E', '\u201F':
+		return '"', true
+	case '\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', '\u2212':
+		return '-', true
+	case '\u00A0', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007',
+		'\u2008', '\u2009', '\u200A', '\u202F', '\u205F', '\u3000':
+		return ' ', true
+	default:
+		return 0, false
 	}
-	out := strings.Join(lines, "\n")
-	replacer := strings.NewReplacer(
-		"\u2018", "'", "\u2019", "'", "\u201A", "'", "\u201B", "'",
-		"\u201C", "\"", "\u201D", "\"", "\u201E", "\"", "\u201F", "\"",
-		"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2015", "-", "\u2212", "-",
-		"\u00A0", " ", "\u2002", " ", "\u2003", " ", "\u2004", " ", "\u2005", " ", "\u2006", " ", "\u2007", " ",
-		"\u2008", " ", "\u2009", " ", "\u200A", " ", "\u202F", " ", "\u205F", " ", "\u3000", " ",
-	)
-	return replacer.Replace(out)
+}
+
+type fuzzyIndex struct {
+	text      string
+	origStart []int // byte start in original LF content for each byte of text
+	origEnd   []int // byte end in original LF content for each byte of text
+}
+
+// buildFuzzyIndex builds a fuzzy-normalized view of original alongside a byte-accurate map back
+// to original LF offsets so fuzzy matches never rewrite untouched bytes outside the matched span.
+func buildFuzzyIndex(original string) fuzzyIndex {
+	var b strings.Builder
+	b.Grow(len(original))
+	origStart := make([]int, 0, len(original))
+	origEnd := make([]int, 0, len(original))
+
+	pos := 0
+	for pos < len(original) {
+		rel := strings.IndexByte(original[pos:], '\n')
+		hasNL := rel != -1
+		lineEnd := len(original)
+		if hasNL {
+			lineEnd = pos + rel
+		}
+
+		// Strip trailing horizontal whitespace per line.
+		trimmedEnd := lineEnd
+		for trimmedEnd > pos && (original[trimmedEnd-1] == ' ' || original[trimmedEnd-1] == '\t') {
+			trimmedEnd--
+		}
+
+		for i := pos; i < trimmedEnd; {
+			r, size := utf8.DecodeRuneInString(original[i:trimmedEnd])
+			if repl, ok := normalizeFuzzyRune(r); ok {
+				b.WriteByte(repl)
+				origStart = append(origStart, i)
+				origEnd = append(origEnd, i+size)
+			} else {
+				for k := 0; k < size; k++ {
+					b.WriteByte(original[i+k])
+					origStart = append(origStart, i+k)
+					origEnd = append(origEnd, i+k+1)
+				}
+			}
+			i += size
+		}
+
+		if hasNL {
+			b.WriteByte('\n')
+			origStart = append(origStart, lineEnd)
+			origEnd = append(origEnd, lineEnd+1)
+			pos = lineEnd + 1
+		} else {
+			pos = lineEnd
+		}
+	}
+
+	return fuzzyIndex{
+		text:      b.String(),
+		origStart: origStart,
+		origEnd:   origEnd,
+	}
+}
+
+func normalizeForFuzzy(s string) string {
+	return buildFuzzyIndex(s).text
+}
+
+// mapSpan maps a matched byte span [fStart, fEnd) in f.text back to exact bytes [oStart, oEnd)
+// in original without touching surrounding characters on the same line.
+func (f fuzzyIndex) mapSpan(original string, fStart, fEnd int, rawOldText string) (int, int) {
+	oStart := f.origStart[fStart]
+	oEnd := f.origEnd[fEnd-1]
+
+	// If rawOldText began with a whitespace-only line whose spaces were stripped before '\n',
+	// include those leading spaces on that line in the replacement span.
+	if f.text[fStart] == '\n' && startsWithWhitespaceLine(rawOldText) {
+		for oStart > 0 && (original[oStart-1] == ' ' || original[oStart-1] == '\t') {
+			oStart--
+		}
+	}
+	// If rawOldText ended with trailing horizontal whitespace at the end of a fuzzy line,
+	// consume the original line's trailing horizontal whitespace too.
+	if endsWithHorizontalSpace(rawOldText) && (fEnd == len(f.text) || f.text[fEnd] == '\n') {
+		for oEnd < len(original) && (original[oEnd] == ' ' || original[oEnd] == '\t') {
+			oEnd++
+		}
+	}
+	return oStart, oEnd
+}
+
+func startsWithWhitespaceLine(s string) bool {
+	nl := strings.IndexByte(s, '\n')
+	if nl <= 0 {
+		return false
+	}
+	for i := 0; i < nl; i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func endsWithHorizontalSpace(s string) bool {
+	if s == "" {
+		return false
+	}
+	last := s[len(s)-1]
+	return last == ' ' || last == '\t'
 }
 
 func applyEditsToNormalized(content string, edits []textEdit, path string) (string, []textReplacement, error) {
@@ -233,43 +344,60 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 		}
 	}
 
-	// Determine whether any edit requires fuzzy fallback.
-	useFuzzy := false
-	for _, e := range normEdits {
-		if !strings.Contains(content, e.OldText) {
-			useFuzzy = true
-			break
-		}
-	}
-
-	base := content
-	if useFuzzy {
-		base = normalizeForFuzzy(content)
-	}
+	var (
+		fIdx     fuzzyIndex
+		hasFuzzy bool
+	)
 
 	matched := make([]textReplacement, 0, len(normEdits))
 	for i, e := range normEdits {
-		needle := e.OldText
-		if useFuzzy {
-			needle = normalizeForFuzzy(needle)
+		// Try exact matching per edit first so one fuzzy edit never weakens other edits in the batch.
+		if idx := strings.Index(content, e.OldText); idx != -1 {
+			if count := strings.Count(content, e.OldText); count > 1 {
+				if len(normEdits) == 1 {
+					return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
+				}
+				return "", nil, fmt.Errorf("found %d occurrences of edits[%d].oldText in %s; each oldText must be unique", count, i, path)
+			}
+			matched = append(matched, textReplacement{
+				editIndex:   i,
+				matchIndex:  idx,
+				matchLength: len(e.OldText),
+				newText:     e.NewText,
+			})
+			continue
 		}
-		idx := strings.Index(base, needle)
+
+		// Per-edit fuzzy fallback mapped back to exact original byte bounds.
+		if !hasFuzzy {
+			fIdx = buildFuzzyIndex(content)
+			hasFuzzy = true
+		}
+		needle := normalizeForFuzzy(e.OldText)
+		if needle == "" {
+			if len(normEdits) == 1 {
+				return "", nil, fmt.Errorf("could not find oldText in %s; verify exact content and whitespace", path)
+			}
+			return "", nil, fmt.Errorf("could not find edits[%d].oldText in %s", i, path)
+		}
+		idx := strings.Index(fIdx.text, needle)
 		if idx == -1 {
 			if len(normEdits) == 1 {
 				return "", nil, fmt.Errorf("could not find oldText in %s; verify exact content and whitespace", path)
 			}
 			return "", nil, fmt.Errorf("could not find edits[%d].oldText in %s", i, path)
 		}
-		if count := strings.Count(base, needle); count > 1 {
+		if count := strings.Count(fIdx.text, needle); count > 1 {
 			if len(normEdits) == 1 {
 				return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
 			}
 			return "", nil, fmt.Errorf("found %d occurrences of edits[%d].oldText in %s; each oldText must be unique", count, i, path)
 		}
+		oStart, oEnd := fIdx.mapSpan(content, idx, idx+len(needle), e.OldText)
 		matched = append(matched, textReplacement{
 			editIndex:   i,
-			matchIndex:  idx,
-			matchLength: len(needle),
+			matchIndex:  oStart,
+			matchLength: oEnd - oStart,
 			newText:     e.NewText,
 		})
 	}
@@ -285,106 +413,11 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 		}
 	}
 
-	replacements := matched
-	if useFuzzy {
-		var err error
-		replacements, err = widenToOriginalLines(content, base, matched)
-		if err != nil {
-			return "", nil, err
-		}
-	}
-
-	updated := applyReplacements(content, replacements, 0)
+	updated := applyReplacements(content, matched, 0)
 	if updated == content {
 		return "", nil, fmt.Errorf("no changes made to %s: replacement produced identical content", path)
 	}
-	return updated, replacements, nil
-}
-
-type lineSpan struct {
-	start int
-	end   int
-}
-
-func getLineSpans(s string) []lineSpan {
-	if s == "" {
-		return nil
-	}
-	var spans []lineSpan
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			spans = append(spans, lineSpan{start: start, end: i + 1})
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		spans = append(spans, lineSpan{start: start, end: len(s)})
-	}
-	return spans
-}
-
-// widenToOriginalLines maps fuzzy-space replacements back to whole-line slices of the original
-// LF content so untouched lines preserve their exact bytes.
-func widenToOriginalLines(original, fuzzy string, reps []textReplacement) ([]textReplacement, error) {
-	origSpans := getLineSpans(original)
-	fuzzySpans := getLineSpans(fuzzy)
-	if len(origSpans) != len(fuzzySpans) {
-		return nil, errors.New("fuzzy normalization altered line count")
-	}
-
-	type group struct {
-		startLine int
-		endLine   int // exclusive
-		reps      []textReplacement
-	}
-	var groups []group
-
-	for _, r := range reps {
-		rStart := r.matchIndex
-		rEnd := r.matchIndex + r.matchLength
-		sLine := -1
-		for i, sp := range fuzzySpans {
-			if rStart >= sp.start && rStart < sp.end {
-				sLine = i
-				break
-			}
-		}
-		if sLine == -1 {
-			return nil, errors.New("replacement outside file bounds")
-		}
-		eLine := sLine
-		for eLine < len(fuzzySpans) && fuzzySpans[eLine].end < rEnd {
-			eLine++
-		}
-		if eLine >= len(fuzzySpans) {
-			return nil, errors.New("replacement end outside file bounds")
-		}
-		eLine++ // exclusive
-
-		if n := len(groups); n > 0 && sLine < groups[n-1].endLine {
-			if eLine > groups[n-1].endLine {
-				groups[n-1].endLine = eLine
-			}
-			groups[n-1].reps = append(groups[n-1].reps, r)
-		} else {
-			groups = append(groups, group{startLine: sLine, endLine: eLine, reps: []textReplacement{r}})
-		}
-	}
-
-	out := make([]textReplacement, 0, len(groups))
-	for _, g := range groups {
-		fStart := fuzzySpans[g.startLine].start
-		fEnd := fuzzySpans[g.endLine-1].end
-		oStart := origSpans[g.startLine].start
-		oEnd := origSpans[g.endLine-1].end
-		out = append(out, textReplacement{
-			matchIndex:  oStart,
-			matchLength: oEnd - oStart,
-			newText:     applyReplacements(fuzzy[fStart:fEnd], g.reps, fStart),
-		})
-	}
-	return out, nil
+	return updated, matched, nil
 }
 
 func applyReplacements(s string, reps []textReplacement, baseOffset int) string {
