@@ -1,0 +1,646 @@
+package web
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"iter"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/genai"
+
+	"pi-go/internal/agent"
+	"pi-go/internal/llm"
+	"pi-go/internal/session"
+	"pi-go/internal/tool"
+)
+
+func noopStream(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+	return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+}
+
+func TestValidateLoopbackAddr(t *testing.T) {
+	okAddrs := []string{
+		"127.0.0.1:0",
+		"127.0.0.1:8765",
+		"[::1]:8765",
+		"localhost:8765",
+	}
+	for _, a := range okAddrs {
+		if err := validateLoopbackAddr(a); err != nil {
+			t.Fatalf("expected %q to be allowed, got error: %v", a, err)
+		}
+	}
+
+	badAddrs := []string{
+		"0.0.0.0:8765",
+		":8765",
+		"[::]:8765",
+		"192.168.1.10:8765",
+		"example.com:8765",
+		"not-an-addr",
+	}
+	for _, a := range badAddrs {
+		if err := validateLoopbackAddr(a); err == nil {
+			t.Fatalf("expected %q to be rejected", a)
+		}
+	}
+}
+
+func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const secret = "test-secret-token-123"
+	var srv *Server
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv = NewServer(rt, secret, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Unauthenticated index and API rejected.
+	resp, err := noRedirect.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /, got %d", resp.StatusCode)
+	}
+
+	resp, err = noRedirect.Get(ts.URL + "/api/files?q=a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/files, got %d", resp.StatusCode)
+	}
+
+	// 2. Wrong query token rejected.
+	resp, err = noRedirect.Get(ts.URL + "/?token=wrong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong query token, got %d", resp.StatusCode)
+	}
+
+	// 3. Valid query token sets HttpOnly SameSite=Strict cookie and redirects to /.
+	resp, err = noRedirect.Get(ts.URL + "/?token=" + secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/" {
+		t.Fatalf("expected 303 redirect to /, got %d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	var authCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == tokenCookieName {
+			authCookie = c
+		}
+	}
+	if authCookie == nil || !authCookie.HttpOnly || authCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict auth cookie, got %+v", authCookie)
+	}
+
+	// 4. Subsequent GET / with cookie serves embedded index.html with security headers.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	req.AddCookie(authCookie)
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	_, _ = body.ReadFrom(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body.String(), "pi-go") {
+		t.Fatalf("expected 200 HTML index, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing security headers on /: %v", resp.Header)
+	}
+
+	// 5. DNS rebinding Host mismatch rejected.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/files", nil)
+	req.Host = "evil.rebind.local:1234"
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Host, got %d", resp.StatusCode)
+	}
+
+	// 6. Cross-origin Origin header rejected.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/cancel", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Origin", "https://attacker.example")
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Origin, got %d", resp.StatusCode)
+	}
+
+	// 7. Cross-site Sec-Fetch-Site rejected.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/cancel", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site=cross-site, got %d", resp.StatusCode)
+	}
+
+	// 8. Non-JSON Content-Type rejected on POST.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/input", strings.NewReader("text=hi"))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err = noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", resp.StatusCode)
+	}
+}
+
+type sseFrame struct {
+	Event string
+	Data  string
+}
+
+func openSSE(t *testing.T, ctx context.Context, url, token string) (<-chan sseFrame, func()) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("expected 200 SSE, got %d", resp.StatusCode)
+	}
+
+	ch := make(chan sseFrame, 128)
+	go func() {
+		defer close(ch)
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		var curEvent string
+		var dataLines []string
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case line == "":
+				if curEvent != "" || len(dataLines) > 0 {
+					ch <- sseFrame{Event: curEvent, Data: strings.Join(dataLines, "\n")}
+					curEvent = ""
+					dataLines = nil
+				}
+			case strings.HasPrefix(line, ":"):
+				// keepalive comment
+			case strings.HasPrefix(line, "event:"):
+				curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			}
+		}
+	}()
+	return ch, func() { resp.Body.Close() }
+}
+
+func waitFrame(t *testing.T, ch <-chan sseFrame, timeout time.Duration) sseFrame {
+	t.Helper()
+	select {
+	case f, ok := <-ch:
+		if !ok {
+			t.Fatalf("SSE stream closed unexpectedly")
+		}
+		return f
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for SSE frame")
+		return sseFrame{}
+	}
+}
+
+func TestWebSSEStreamingToolCallAndSnapshotReplay(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello from file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var callCount atomic.Int32
+	fakeStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		turn := callCount.Add(1)
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if turn == 1 {
+				// Emit thought + function call to read hello.txt.
+				if !yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								{Text: "checking file", Thought: true},
+								{FunctionCall: &genai.FunctionCall{
+									ID:   "call-read-1",
+									Name: "read",
+									Args: map[string]any{"path": "hello.txt"},
+								}},
+							},
+						},
+						FinishReason: genai.FinishReasonStop,
+					}},
+					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+						PromptTokenCount:     100,
+						CandidatesTokenCount: 25,
+						ThoughtsTokenCount:   10,
+						TotalTokenCount:      135,
+					},
+				}, nil) {
+					return
+				}
+				return
+			}
+			// Turn 2: stream final answer in two chunks.
+			if !yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content: &genai.Content{
+						Role:  genai.RoleModel,
+						Parts: []*genai.Part{genai.NewPartFromText("File says: ")},
+					},
+				}},
+			}, nil) {
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content: &genai.Content{
+						Role:  genai.RoleModel,
+						Parts: []*genai.Part{genai.NewPartFromText("hello from file!")},
+					},
+					FinishReason: genai.FinishReasonStop,
+				}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:     140,
+					CandidatesTokenCount: 15,
+					TotalTokenCount:      155,
+				},
+			}, nil)
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    fakeStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "stream-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	// Initial frame must be an atomic snapshot.
+	first := waitFrame(t, ch, 3*time.Second)
+	if first.Event != "snapshot" {
+		t.Fatalf("expected initial snapshot frame, got %q", first.Event)
+	}
+	var initSnap SnapshotDTO
+	if err := json.Unmarshal([]byte(first.Data), &initSnap); err != nil {
+		t.Fatalf("decode initial snapshot: %v", err)
+	}
+	if len(initSnap.Tools) == 0 || len(initSnap.Commands) == 0 || len(initSnap.Models) == 0 {
+		t.Fatalf("expected populated metadata in snapshot: %+v", initSnap)
+	}
+
+	// Submit prompt with an inline PNG upload.
+	pngB64 := base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	payload, _ := json.Marshal(map[string]any{
+		"text": "read hello.txt",
+		"images": []map[string]string{{
+			"name":       "shot.png",
+			"mimeType":   "image/png",
+			"dataBase64": "data:image/png;base64," + pngB64,
+		}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/input", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Origin", "http://"+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/input, got %d", resp.StatusCode)
+	}
+
+	// Collect events until run_state reports running=false after having run.
+	seenRunStart := false
+	seenToolEnd := false
+	var streamedText strings.Builder
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for run completion (seenRunStart=%v seenToolEnd=%v text=%q)", seenRunStart, seenToolEnd, streamedText.String())
+		case f := <-ch:
+			switch f.Event {
+			case "assistant_delta":
+				var d struct {
+					Kind  string `json:"kind"`
+					Delta string `json:"delta"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &d)
+				if d.Kind == "text" {
+					streamedText.WriteString(d.Delta)
+				}
+			case "tool_end":
+				var te struct {
+					Item ViewItem `json:"item"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &te)
+				if te.Item.ToolName == "read" && strings.Contains(te.Item.ToolOutput, "hello from file") {
+					seenToolEnd = true
+				}
+			case "run_state":
+				var rs RunStateDTO
+				_ = json.Unmarshal([]byte(f.Data), &rs)
+				if rs.Running {
+					seenRunStart = true
+				} else if seenRunStart {
+					goto done
+				}
+			}
+		}
+	}
+done:
+	if !seenToolEnd {
+		t.Fatalf("expected tool_end event for read tool")
+	}
+	if streamedText.String() != "File says: hello from file!" {
+		t.Fatalf("unexpected streamed text: %q", streamedText.String())
+	}
+
+	// A newly connected client (or F5 reload) must receive the full synced transcript in its snapshot.
+	ch2, closeStream2 := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream2()
+	snap2Frame := waitFrame(t, ch2, 3*time.Second)
+	var snap2 SnapshotDTO
+	if err := json.Unmarshal([]byte(snap2Frame.Data), &snap2); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.Items) < 3 {
+		t.Fatalf("expected at least 3 items in reconnect snapshot, got %d: %+v", len(snap2.Items), snap2.Items)
+	}
+	if snap2.Items[0].Kind != "user" || len(snap2.Items[0].Images) != 1 || !strings.Contains(snap2.Items[0].Images[0], "shot.png") {
+		t.Fatalf("expected uploaded image badge in snapshot item 0, got %+v", snap2.Items[0])
+	}
+}
+
+func TestWebSteeringCancelSlashConfigAndFiles(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, 1)
+	blockingStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+		}
+	}
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     blockingStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	var quitCalled atomic.Bool
+	const tok = "ctrl-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, func() { quitCalled.Store(true) })
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	postJSON := func(path string, body any) (*http.Response, map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "http://"+host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		return resp, out
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+	_ = waitFrame(t, ch, 3*time.Second) // initial snapshot
+
+	// 1. Start blocking prompt, steer while running, verify /config returns 409 while busy, then cancel.
+	resp, _ := postJSON("/api/input", map[string]any{"text": "long task"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 starting prompt, got %d", resp.StatusCode)
+	}
+	<-started
+
+	resp, res := postJSON("/api/input", map[string]any{"text": "keep it short"})
+	if resp.StatusCode != http.StatusOK || res["status"] != "steered" {
+		t.Fatalf("expected steered status, got code=%d body=%+v", resp.StatusCode, res)
+	}
+
+	resp, _ = postJSON("/api/config", map[string]any{"model": "gemini-2.5-flash"})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 changing config while running, got %d", resp.StatusCode)
+	}
+
+	resp, _ = postJSON("/api/cancel", map[string]any{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 cancel, got %d", resp.StatusCode)
+	}
+
+	// Verify restore_draft returns the unsent steering input and run stops cleanly.
+	var mu sync.Mutex
+	gotRestore := ""
+	gotIdle := false
+	deadline := time.After(5 * time.Second)
+	for !(gotRestore != "" && gotIdle) {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for restore_draft & idle (restore=%q idle=%v)", gotRestore, gotIdle)
+		case f := <-ch:
+			if f.Event == "restore_draft" {
+				var rd struct {
+					Text string `json:"text"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &rd)
+				mu.Lock()
+				gotRestore = rd.Text
+				mu.Unlock()
+			}
+			if f.Event == "run_state" {
+				var rs RunStateDTO
+				_ = json.Unmarshal([]byte(f.Data), &rs)
+				if !rs.Running {
+					gotIdle = true
+				}
+			}
+		}
+	}
+	if gotRestore != "keep it short" {
+		t.Fatalf("expected restore_draft='keep it short', got %q", gotRestore)
+	}
+
+	// 2. When idle, /api/config updates model & thinking level on shared agent.Runtime.
+	resp, _ = postJSON("/api/config", map[string]any{"model": "gemini-2.5-flash", "thinking": "high"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/config, got %d", resp.StatusCode)
+	}
+	if rt.Model() != "gemini-2.5-flash" || rt.ThinkingLevel() != llm.ThinkingHigh {
+		t.Fatalf("runtime not updated: model=%q thinking=%q", rt.Model(), rt.ThinkingLevel())
+	}
+
+	// 3. /api/files serves workspace paths from shared app.FileIndexCache.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/files?q=main", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	fResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fBody struct {
+		Files []string `json:"files"`
+	}
+	_ = json.NewDecoder(fResp.Body).Decode(&fBody)
+	fResp.Body.Close()
+	if len(fBody.Files) != 1 || fBody.Files[0] != "main.go" {
+		t.Fatalf("expected [main.go] from /api/files, got %v", fBody.Files)
+	}
+
+	// 4. /fork and /api/sessions work seamlessly.
+	origID := rt.Store().ID()
+	resp, res = postJSON("/api/input", map[string]any{"text": "/fork"})
+	if resp.StatusCode != http.StatusOK || res["status"] != "reloaded" || rt.Store().ID() == origID {
+		t.Fatalf("expected /fork to switch to new session, got code=%d res=%+v id=%s", resp.StatusCode, res, rt.Store().ID())
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	sResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sBody struct {
+		Sessions []SessionSummaryDTO `json:"sessions"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&sBody)
+	sResp.Body.Close()
+	if len(sBody.Sessions) < 2 {
+		t.Fatalf("expected at least 2 sessions after /fork, got %d", len(sBody.Sessions))
+	}
+
+	// Switch back to original session via /api/sessions/switch.
+	resp, _ = postJSON("/api/sessions/switch", map[string]any{"ref": origID})
+	if resp.StatusCode != http.StatusOK || rt.Store().ID() != origID {
+		t.Fatalf("expected switch back to %s, got code=%d id=%s", origID, resp.StatusCode, rt.Store().ID())
+	}
+
+	// 5. /quit triggers shutdown callback.
+	resp, res = postJSON("/api/input", map[string]any{"text": "/quit"})
+	if resp.StatusCode != http.StatusOK || res["quit"] != true {
+		t.Fatalf("expected quit=true on /quit, got code=%d res=%+v", resp.StatusCode, res)
+	}
+	deadlineQuit := time.After(2 * time.Second)
+	for !quitCalled.Load() {
+		select {
+		case <-deadlineQuit:
+			t.Fatalf("expected onQuit callback to be invoked")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}

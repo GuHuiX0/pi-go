@@ -2,12 +2,12 @@
 
 An ultra-clean, all-in-one Go coding agent refactored from `pi-coding-agent` for Gemini models.
 
-Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.dev/google.golang.org/genai) SDK (storing native `*genai.Content` directly in JSONL sessions so `thoughtSignature` preservation comes for free) and Charm's Bubble Tea TUI.
+Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.dev/google.golang.org/genai) SDK (storing native `*genai.Content` directly in JSONL sessions so `thoughtSignature` preservation comes for free), with both a Bubble Tea v2 terminal TUI and a zero-dependency embedded WebUI (`pi --web`) sharing one `agent.Runtime`.
 
 ## Architecture
 
 ```text
-cmd/pi/main.go               CLI flags, env config, background shell warmup, TUI bootstrap
+cmd/pi/main.go               CLI flags, env config, background shell warmup, TUI / WebUI bootstrap
 internal/
 ├── fsutil/                  Shared atomic writes (with Windows rename retry), path & size helpers
 ├── llm/                     Layer 1: Thin google.golang.org/genai streaming helper & model catalog
@@ -29,14 +29,22 @@ internal/
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
 │   └── agent.go             Runtime: streaming turns, steering queue, auto-compaction, !bash escape
-└── ui/                      Layer 5: Bubble Tea v2 interactive TUI
-    ├── model.go             Update loop, keybindings, native paste pills, steering & follow-ups
-    ├── transcript.go        Unified live/replay transcript builder, strings.Builder streaming, cache
-    ├── view.go              Header, viewport, status bar, composer box, footer
-    ├── complete.go          Tab/Shift+Tab autocomplete for /commands and @file paths
-    ├── attachments.go       @image.{png,jpg,webp,gif} multimodal InlineData attachments
-    ├── commands.go          Slash commands (/model, /thinking, /compact, /fork, /undo, /resume, ...)
-    └── styles.go            Lipgloss theme, diff highlighter, light markdown formatter
+├── app/                     Layer 5a: UI-agnostic interactive helpers shared by TUI & WebUI
+│   ├── commands.go          Input parser (!bash, /slash), HandleSlashCommand, token formatter
+│   ├── attachments.go       @image.{png,jpg,webp,gif} + uploaded image InlineData builder
+│   └── fileindex.go         .gitignore-aware stale-while-revalidate workspace file index
+├── ui/                      Layer 5b: Bubble Tea v2 interactive TUI
+│   ├── model.go             Update loop, keybindings, native paste pills, steering & follow-ups
+│   ├── transcript.go        Unified live/replay transcript builder, strings.Builder streaming, cache
+│   ├── view.go              Header, viewport, status bar, composer box, footer
+│   ├── complete.go          Tab/Shift+Tab autocomplete session for /commands and @file paths
+│   └── styles.go            Lipgloss theme, diff highlighter, light markdown formatter
+└── web/                     Layer 5c: Zero-dependency local WebUI (net/http + SSE + go:embed)
+    ├── server.go            Loopback-only HTTP/SSE server, 256-bit token + Host/Origin protection
+    ├── transcript.go        Atomic live/replay snapshot builder for SSE tabs & reloads
+    ├── browser.go           Cross-platform default browser launcher
+    ├── embed.go             go:embed static/index.html
+    └── static/index.html    Single-file dark WebUI (SSE streaming, diffs, Ctrl+V images, @file)
 ```
 
 ## Quick Start
@@ -57,12 +65,13 @@ go build -o pi.exe ./cmd/pi
 
 ## Usage
 
-- `pi` — start a new session in the current directory
+- `pi` — start a new session in the terminal TUI
+- `pi --web` — launch the local WebUI (binds `127.0.0.1:0` with a per-launch random token & auto-opens browser; pass `--web-addr 127.0.0.1:8765` or `--no-open` to customize)
 - `pi -c` — continue the most recent session for this directory
 - `pi -s <id|prefix|path>` — resume a specific session
 - `pi -m gemini-3-pro-preview --thinking high` — choose model and thinking level
 - `pi --max-turns 0` — allow unlimited model/tool turns per prompt (default: 64)
-- `pi "explain internal/agent/agent.go"` — open TUI with an initial prompt
+- `pi "explain internal/agent/agent.go"` — open TUI (or WebUI with `--web`) with an initial prompt
 
 ### Slash Commands & Shell Escapes
 

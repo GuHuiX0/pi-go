@@ -1,0 +1,1685 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-go</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1c222b;
+    --border: #30363d;
+    --border-subtle: #21262d;
+    --text: #e6edf3;
+    --text-dim: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #d29922;
+    --purple: #bc8cff;
+    --diff-add-bg: rgba(63, 185, 80, 0.14);
+    --diff-del-bg: rgba(248, 81, 73, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.55;
+    overflow: hidden;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  .header-left, .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: -0.02em;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--amber);
+    display: inline-block;
+  }
+  .dot.live { background: var(--green); }
+  .dot.error { background: var(--red); }
+
+  .cwd {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    max-width: 34vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 3px 8px;
+    white-space: nowrap;
+  }
+  select, button.ctrl {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    cursor: pointer;
+    outline: none;
+  }
+  select:hover, button.ctrl:hover { border-color: var(--accent); }
+  select:disabled, button.ctrl:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.ctrl.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(88, 166, 255, 0.1);
+  }
+
+  /* Main layout */
+  .main {
+    position: relative;
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .transcript-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 16px 28px;
+    scroll-behavior: auto;
+  }
+  .transcript {
+    max-width: 920px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .welcome {
+    padding: 26px 22px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text-dim);
+  }
+  .welcome h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    color: var(--text);
+    font-family: var(--mono);
+  }
+  .welcome code {
+    font-family: var(--mono);
+    color: var(--accent);
+    background: var(--bg);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 12.5px;
+  }
+
+  /* Cards */
+  .card-user {
+    border-left: 3px solid var(--accent);
+    padding: 4px 0 4px 12px;
+  }
+  .role-label {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: lowercase;
+    margin-bottom: 4px;
+  }
+  .role-user { color: var(--accent); }
+  .role-assistant { color: var(--green); }
+
+  .user-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .img-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .img-badge {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    background: var(--surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 2px 7px;
+  }
+
+  .card-assistant {
+    padding: 2px 0;
+  }
+  details.thought {
+    margin: 4px 0 8px;
+    border-left: 2px solid var(--purple);
+    padding-left: 10px;
+  }
+  details.thought > summary {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--purple);
+    font-style: italic;
+    user-select: none;
+    list-style: none;
+  }
+  details.thought > summary::-webkit-details-marker { display: none; }
+  .thought-body {
+    margin-top: 6px;
+    color: var(--text-dim);
+    font-style: italic;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+  }
+
+  /* Markdown */
+  .md { word-break: break-word; }
+  .md p { margin: 0 0 10px; }
+  .md p:last-child { margin-bottom: 0; }
+  .md h1, .md h2, .md h3, .md h4 {
+    margin: 14px 0 6px;
+    line-height: 1.3;
+    color: #fff;
+  }
+  .md h1 { font-size: 1.25em; }
+  .md h2 { font-size: 1.12em; }
+  .md h3 { font-size: 1.02em; }
+  .md ul, .md ol { margin: 4px 0 10px; padding-left: 22px; }
+  .md li { margin: 2px 0; }
+  .md blockquote {
+    margin: 6px 0 10px;
+    padding: 2px 0 2px 12px;
+    border-left: 2px solid var(--border);
+    color: var(--text-dim);
+  }
+  .md a { color: var(--accent); text-decoration: none; }
+  .md a:hover { text-decoration: underline; }
+  .md code.inline {
+    font-family: var(--mono);
+    font-size: 0.9em;
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .code-wrap {
+    margin: 8px 0 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 10px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .copy-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 1px 7px;
+    cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+  .code-wrap pre {
+    margin: 0;
+    padding: 10px 12px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  /* Tool & Bash cards */
+  details.box-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  details.box-card.bash-card { border-color: rgba(210, 153, 34, 0.55); }
+  details.box-card.err-card { border-color: rgba(248, 81, 73, 0.55); }
+  details.box-card > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    user-select: none;
+    list-style: none;
+    background: var(--surface-2);
+  }
+  details.box-card > summary::-webkit-details-marker { display: none; }
+  .card-status { font-weight: 700; flex-shrink: 0; }
+  .st-ok { color: var(--green); }
+  .st-err { color: var(--red); }
+  .st-run { color: var(--amber); }
+  .tool-name { color: var(--accent); font-weight: 700; flex-shrink: 0; }
+  .bash-prefix { color: var(--amber); font-weight: 700; flex-shrink: 0; }
+  .tool-arg {
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .meta-tag {
+    font-size: 11px;
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .box-body {
+    border-top: 1px solid var(--border-subtle);
+    max-height: 440px;
+    overflow: auto;
+  }
+  .box-pre {
+    margin: 0;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #c9d1d9;
+  }
+  .box-pre.err-text { color: #ffa198; }
+  .diff-pre {
+    margin: 0;
+    padding: 8px 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .diff-line { padding: 0 12px; white-space: pre-wrap; word-break: break-word; }
+  .diff-add { background: var(--diff-add-bg); color: #7ee787; }
+  .diff-del { background: var(--diff-del-bg); color: #ffa198; }
+  .diff-ctx { color: var(--text-dim); }
+  .spill-note {
+    padding: 5px 12px 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-dim);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  /* Compaction & Notices */
+  .card-compact {
+    border-left: 3px solid var(--amber);
+    padding: 6px 12px;
+    background: rgba(210, 153, 34, 0.08);
+    border-radius: 0 6px 6px 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--amber);
+  }
+  .card-compact details { margin-top: 6px; color: var(--text-dim); }
+  .card-compact summary { cursor: pointer; color: var(--amber); }
+  .card-notice {
+    border-left: 2px solid var(--border);
+    padding: 5px 12px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .card-notice.err {
+    border-left: 3px solid var(--red);
+    color: #ffa198;
+    background: rgba(248, 81, 73, 0.08);
+    border-radius: 0 6px 6px 0;
+  }
+
+  /* Spinner */
+  .spin {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border: 2px solid rgba(210, 153, 34, 0.3);
+    border-top-color: var(--amber);
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+    vertical-align: -1px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Jump to bottom */
+  .jump-btn {
+    position: absolute;
+    right: 24px;
+    bottom: 14px;
+    background: var(--surface-2);
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 16px;
+    padding: 5px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    display: none;
+    z-index: 5;
+  }
+  .jump-btn.show { display: block; }
+
+  /* Sessions drawer */
+  aside.drawer {
+    width: 310px;
+    max-width: 82vw;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    display: none;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  aside.drawer.open { display: flex; }
+  .drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .drawer-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sess-item {
+    text-align: left;
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 8px 10px;
+    color: var(--text);
+    cursor: pointer;
+    font-family: var(--sans);
+  }
+  .sess-item:hover { border-color: var(--accent); }
+  .sess-item.current { border-color: var(--green); }
+  .sess-meta {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-bottom: 3px;
+  }
+  .sess-preview {
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Composer */
+  footer.composer-area {
+    flex-shrink: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--border-subtle);
+    padding: 8px 14px 10px;
+  }
+  .composer-inner {
+    max-width: 920px;
+    margin: 0 auto;
+    position: relative;
+  }
+  .status-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 7px;
+    padding: 5px 10px;
+    background: rgba(210, 153, 34, 0.1);
+    border: 1px solid rgba(210, 153, 34, 0.35);
+    border-radius: 7px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--amber);
+  }
+  .status-bar.show { display: flex; }
+  .stop-btn {
+    background: rgba(248, 81, 73, 0.16);
+    border: 1px solid var(--red);
+    color: #ffa198;
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 2px 9px;
+    cursor: pointer;
+  }
+  .stop-btn:hover { background: rgba(248, 81, 73, 0.3); }
+
+  .pending-imgs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 7px;
+  }
+  .pending-imgs:empty { display: none; }
+  .img-chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 7px 3px 4px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .img-chip img {
+    width: 26px;
+    height: 26px;
+    object-fit: cover;
+    border-radius: 4px;
+  }
+  .img-chip button {
+    background: none;
+    border: none;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 14px;
+    padding: 0 2px;
+  }
+  .img-chip button:hover { color: var(--red); }
+
+  .input-box {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 10px;
+    transition: border-color 0.15s;
+  }
+  .input-box:focus-within { border-color: var(--accent); }
+  .input-box.drag { border-color: var(--green); background: rgba(63, 185, 80, 0.06); }
+  .input-box textarea {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13.5px;
+    line-height: 1.45;
+    resize: none;
+    outline: none;
+    min-height: 22px;
+    max-height: 200px;
+    overflow-y: auto;
+  }
+  .icon-btn {
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-dim);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); }
+  .send-btn {
+    background: var(--accent);
+    color: #0d1117;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 13px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .send-btn:hover { filter: brightness(1.08); }
+
+  .composer-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  /* Autocomplete popup */
+  .ac-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 6px);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    max-height: 230px;
+    overflow-y: auto;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    display: none;
+    z-index: 20;
+  }
+  .ac-menu.open { display: block; }
+  .ac-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 11px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .ac-item:hover, .ac-item.selected {
+    background: rgba(88, 166, 255, 0.16);
+    color: #fff;
+  }
+  .ac-desc { color: var(--text-dim); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="header-left">
+      <span class="brand"><span id="connDot" class="dot"></span>pi-go</span>
+      <span id="cwdLabel" class="cwd" title=""></span>
+      <span id="sessionPill" class="pill">session:-</span>
+    </div>
+    <div class="header-right">
+      <select id="modelSelect" title="Gemini model"></select>
+      <select id="thinkingSelect" title="Thinking effort"></select>
+      <span id="ctxPill" class="pill">ctx 0/1.0M</span>
+      <button id="btnThink" class="ctrl" title="Toggle thinking blocks">Think</button>
+      <button id="btnExpand" class="ctrl" title="Expand/collapse tool details">Expand</button>
+      <button id="btnSessions" class="ctrl" title="Browse saved sessions">Sessions</button>
+      <button id="btnUndo" class="ctrl" title="/undo last turn">Undo</button>
+      <button id="btnFork" class="ctrl" title="/fork session">Fork</button>
+      <button id="btnCompact" class="ctrl" title="/compact context">Compact</button>
+      <button id="btnNew" class="ctrl" title="/new session">New</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <div id="transcriptWrap" class="transcript-wrap">
+      <div id="transcript" class="transcript"></div>
+    </div>
+    <button id="jumpBtn" class="jump-btn">↓ Jump to latest</button>
+
+    <aside id="sessionsDrawer" class="drawer">
+      <div class="drawer-head">
+        <span>Saved Sessions</span>
+        <button id="closeDrawer" class="ctrl">✕</button>
+      </div>
+      <div id="sessionsList" class="drawer-list"></div>
+    </aside>
+  </div>
+
+  <footer class="composer-area">
+    <div class="composer-inner">
+      <div id="acMenu" class="ac-menu"></div>
+      <div id="statusBar" class="status-bar">
+        <span id="statusText"><span class="spin"></span> Working...</span>
+        <button id="stopBtn" class="stop-btn">Stop (Esc)</button>
+      </div>
+      <div id="pendingImgs" class="pending-imgs"></div>
+      <div id="inputBox" class="input-box">
+        <button id="attachBtn" class="icon-btn" title="Attach image (or Ctrl+V / drag-drop)">+ Img</button>
+        <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <textarea id="composer" rows="1" placeholder="Ask anything... (/help for commands, !cmd for bash, @file, Ctrl+V image)"></textarea>
+        <button id="sendBtn" class="send-btn">Send</button>
+      </div>
+      <div class="composer-foot">
+        <span id="usageFoot">tok 0</span>
+        <span>Enter send · Shift+Enter newline · Tab autocomplete · Ctrl+V paste image · Esc stop</span>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    connDot: $('connDot'),
+    cwdLabel: $('cwdLabel'),
+    sessionPill: $('sessionPill'),
+    modelSelect: $('modelSelect'),
+    thinkingSelect: $('thinkingSelect'),
+    ctxPill: $('ctxPill'),
+    btnThink: $('btnThink'),
+    btnExpand: $('btnExpand'),
+    btnSessions: $('btnSessions'),
+    btnUndo: $('btnUndo'),
+    btnFork: $('btnFork'),
+    btnCompact: $('btnCompact'),
+    btnNew: $('btnNew'),
+    transcriptWrap: $('transcriptWrap'),
+    transcript: $('transcript'),
+    jumpBtn: $('jumpBtn'),
+    sessionsDrawer: $('sessionsDrawer'),
+    sessionsList: $('sessionsList'),
+    closeDrawer: $('closeDrawer'),
+    acMenu: $('acMenu'),
+    statusBar: $('statusBar'),
+    statusText: $('statusText'),
+    stopBtn: $('stopBtn'),
+    pendingImgs: $('pendingImgs'),
+    inputBox: $('inputBox'),
+    attachBtn: $('attachBtn'),
+    filePicker: $('filePicker'),
+    composer: $('composer'),
+    sendBtn: $('sendBtn'),
+    usageFoot: $('usageFoot'),
+  };
+
+  const state = {
+    items: new Map(), // id -> { item, node, refs }
+    stats: null,
+    runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },
+    models: [],
+    thinkingLevels: [],
+    commands: [],
+    tools: [],
+    showThinking: false,
+    expandTools: false,
+    followTail: true,
+    history: [],
+    historyIdx: -1,
+    draft: '',
+    pendingImages: [], // { name, mimeType, dataBase64, previewUrl }
+    ac: { open: false, items: [], selected: 0, start: 0, end: 0, addSpace: false },
+    acTimer: null,
+    dirtyAssistants: new Set(),
+    rafScheduled: false,
+  };
+
+  // --- Formatting helpers ---
+
+  function fmtTokens(n) {
+    n = Number(n) || 0;
+    if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
+    if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
+    return String(n);
+  }
+
+  function escHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderInlineMd(raw) {
+    let s = escHtml(raw);
+    const codeSpans = [];
+    s = s.replace(/`([^`]+)`/g, (_, code) => {
+      const idx = codeSpans.push(`<code class="inline">${code}</code>`) - 1;
+      return `\x00C${idx}\x00`;
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    s = s.replace(/\x00C(\d+)\x00/g, (_, i) => codeSpans[Number(i)]);
+    return s;
+  }
+
+  function renderMarkdown(text) {
+    if (!text) return '';
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const fence = line.match(/^```(\S*)\s*$/);
+      if (fence) {
+        const lang = fence[1] || 'text';
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].startsWith('```')) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const rawCode = codeLines.join('\n');
+        out.push(
+          `<div class="code-wrap"><div class="code-head"><span>${escHtml(lang)}</span>` +
+          `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
+          `<pre><code>${escHtml(rawCode)}</code></pre></div>`
+        );
+        continue;
+      }
+
+      if (line.trim() === '') { i++; continue; }
+
+      const h = line.match(/^(#{1,4})\s+(.+)$/);
+      if (h) {
+        const lvl = h[1].length;
+        out.push(`<h${lvl}>${renderInlineMd(h[2])}</h${lvl}>`);
+        i++;
+        continue;
+      }
+
+      if (/^>\s?/.test(line)) {
+        const bq = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          bq.push(renderInlineMd(lines[i].replace(/^>\s?/, '')));
+          i++;
+        }
+        out.push(`<blockquote>${bq.join('<br>')}</blockquote>`);
+        continue;
+      }
+
+      if (/^\s*[-*]\s+/.test(line)) {
+        const lis = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          lis.push(`<li>${renderInlineMd(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`);
+          i++;
+        }
+        out.push(`<ul>${lis.join('')}</ul>`);
+        continue;
+      }
+
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const lis = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          lis.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+          i++;
+        }
+        out.push(`<ol>${lis.join('')}</ol>`);
+        continue;
+      }
+
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== '' &&
+        !lines[i].startsWith('```') &&
+        !/^#{1,4}\s+/.test(lines[i]) &&
+        !/^>\s?/.test(lines[i]) &&
+        !/^\s*[-*]\s+/.test(lines[i]) &&
+        !/^\s*\d+\.\s+/.test(lines[i])
+      ) {
+        para.push(renderInlineMd(lines[i]));
+        i++;
+      }
+      out.push(`<p>${para.join('<br>')}</p>`);
+    }
+    return out.join('');
+  }
+
+  function renderDiffHtml(diff) {
+    return String(diff).replace(/\n$/, '').split('\n').map((line) => {
+      let cls = 'diff-ctx';
+      if (line.startsWith('+')) cls = 'diff-add';
+      else if (line.startsWith('-')) cls = 'diff-del';
+      return `<div class="diff-line ${cls}">${escHtml(line)}</div>`;
+    }).join('');
+  }
+
+  // --- Scroll management ---
+
+  function isNearBottom() {
+    const w = el.transcriptWrap;
+    return w.scrollHeight - w.scrollTop - w.clientHeight < 52;
+  }
+
+  function scrollToBottom(force) {
+    if (!force && !state.followTail) return;
+    el.transcriptWrap.scrollTop = el.transcriptWrap.scrollHeight;
+    el.jumpBtn.classList.remove('show');
+  }
+
+  el.transcriptWrap.addEventListener('scroll', () => {
+    state.followTail = isNearBottom();
+    el.jumpBtn.classList.toggle('show', !state.followTail);
+  });
+
+  el.jumpBtn.addEventListener('click', () => {
+    state.followTail = true;
+    scrollToBottom(true);
+  });
+
+  // Delegate copy buttons inside markdown code blocks.
+  el.transcript.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-copy]');
+    if (!btn) return;
+    const code = btn.closest('.code-wrap')?.querySelector('pre code')?.textContent || '';
+    navigator.clipboard?.writeText(code).then(() => {
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+    });
+  });
+
+  // --- Card rendering ---
+
+  function removeWelcome() {
+    const w = el.transcript.querySelector('.welcome');
+    if (w) w.remove();
+  }
+
+  function ensureWelcome() {
+    if (state.items.size > 0) return;
+    const toolsStr = state.tools.length ? state.tools.join(', ') : '(none)';
+    el.transcript.innerHTML =
+      `<div class="welcome">` +
+      `<h2>pi-go · minimal Gemini coding agent (WebUI)</h2>` +
+      `<p>Tools: <code>${escHtml(toolsStr)}</code></p>` +
+      `<p>Type a prompt, <code>/help</code> for slash commands, <code>!cmd</code> for bash, ` +
+      `<code>@file</code> for workspace completion, or paste/drop images directly.</p>` +
+      `</div>`;
+  }
+
+  function createCard(item) {
+    const wrap = document.createElement('div');
+    wrap.dataset.id = item.id;
+    const refs = {};
+
+    if (item.kind === 'user') {
+      wrap.className = 'card-user';
+      let html = `<div class="role-label role-user">you</div>`;
+      if (item.text) html += `<div class="user-text">${escHtml(item.text)}</div>`;
+      if (item.images && item.images.length) {
+        html += `<div class="img-badges">${item.images.map((img) => `<span class="img-badge">📎 ${escHtml(img)}</span>`).join('')}</div>`;
+      }
+      wrap.innerHTML = html;
+    } else if (item.kind === 'assistant') {
+      wrap.className = 'card-assistant';
+      wrap.innerHTML =
+        `<div class="role-label role-assistant">gemini</div>` +
+        `<details class="thought" style="display:none"><summary></summary><div class="thought-body"></div></details>` +
+        `<div class="md"></div>`;
+      refs.thoughtWrap = wrap.querySelector('details.thought');
+      refs.thoughtWrap.open = state.showThinking;
+      refs.thoughtSum = refs.thoughtWrap.querySelector('summary');
+      refs.thoughtBody = refs.thoughtWrap.querySelector('.thought-body');
+      refs.md = wrap.querySelector('.md');
+      updateAssistantDOM(item, refs);
+    } else if (item.kind === 'tool') {
+      populateToolCard(wrap, item, refs);
+    } else if (item.kind === 'bash') {
+      populateBashCard(wrap, item, refs);
+    } else if (item.kind === 'compaction') {
+      wrap.className = 'card-compact';
+      const bits = [`Context compacted (~${fmtTokens(item.compactBefore)} tokens summarized)`];
+      if (item.compactMod?.length) bits.push(`Modified: ${item.compactMod.join(', ')}`);
+      if (item.compactRead?.length) bits.push(`Read: ${item.compactRead.join(', ')}`);
+      let html = `<div>${bits.map(escHtml).join('<br>')}</div>`;
+      if (item.compactSummary) {
+        html += `<details${state.expandTools ? ' open' : ''}><summary>Checkpoint summary</summary><div class="box-pre">${escHtml(item.compactSummary)}</div></details>`;
+      }
+      wrap.innerHTML = html;
+    } else if (item.kind === 'notice') {
+      wrap.className = 'card-notice' + (item.isError ? ' err' : '');
+      wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
+    }
+
+    return { item, node: wrap, refs };
+  }
+
+  function updateAssistantDOM(item, refs) {
+    if (item.thought) {
+      refs.thoughtWrap.style.display = '';
+      refs.thoughtSum.textContent = `thinking · ${item.thought.length} chars`;
+      refs.thoughtBody.textContent = item.thought.trim();
+    } else {
+      refs.thoughtWrap.style.display = 'none';
+    }
+    refs.md.innerHTML = renderMarkdown(item.text || '');
+  }
+
+  function populateToolCard(wrap, item, refs) {
+    const hasBody = Boolean(item.toolDiff || item.toolOutput);
+    const shouldOpen = state.expandTools || Boolean(item.toolDiff) || (!item.toolDone && hasBody);
+    const statusHtml = !item.toolDone
+      ? `<span class="card-status st-run"><span class="spin"></span></span>`
+      : item.isError
+        ? `<span class="card-status st-err">✗</span>`
+        : `<span class="card-status st-ok">✓</span>`;
+
+    const details = document.createElement('details');
+    details.className = 'box-card' + (item.isError ? ' err-card' : '');
+    details.open = shouldOpen;
+    details.innerHTML =
+      `<summary>${statusHtml}<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
+      `<span class="tool-arg" title="${escHtml(item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
+      `<span class="meta-tag">${item.toolDiff ? 'diff' : item.toolDone ? (item.isError ? 'error' : 'done') : 'running'}</span></summary>`;
+
+    const body = document.createElement('div');
+    body.className = 'box-body';
+    if (item.toolDiff) {
+      body.innerHTML = `<div class="diff-pre">${renderDiffHtml(item.toolDiff)}</div>`;
+    } else if (item.toolOutput) {
+      const pre = document.createElement('pre');
+      pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+      pre.textContent = item.toolOutput;
+      body.appendChild(pre);
+      refs.outputPre = pre;
+    } else {
+      body.style.display = 'none';
+    }
+    refs.body = body;
+    refs.details = details;
+    details.appendChild(body);
+    wrap.innerHTML = '';
+    wrap.appendChild(details);
+  }
+
+  function populateBashCard(wrap, item, refs) {
+    const prefix = item.bashExcluded ? '!!' : '!';
+    const scope = item.bashExcluded ? 'local only' : 'in context';
+    let statusHtml = `<span class="card-status st-run"><span class="spin"></span></span>`;
+    let errCls = '';
+    if (item.bashDone) {
+      if (item.isError || item.bashExitCode !== 0) {
+        statusHtml = `<span class="card-status st-err">exit ${item.bashExitCode}</span>`;
+        errCls = ' err-card';
+      } else if (item.bashCancelled) {
+        statusHtml = `<span class="card-status st-run">cancelled</span>`;
+      } else {
+        statusHtml = `<span class="card-status st-ok">✓</span>`;
+      }
+    }
+
+    const details = document.createElement('details');
+    details.className = 'box-card bash-card' + errCls;
+    details.open = state.expandTools || !item.bashDone || Boolean(item.bashOutput);
+    details.innerHTML =
+      `<summary>${statusHtml}<span class="bash-prefix">${prefix}</span>` +
+      `<span class="tool-arg" title="${escHtml(item.bashCmd || '')}">${escHtml(item.bashCmd || '')}</span>` +
+      `<span class="meta-tag">${scope}</span></summary>`;
+
+    const body = document.createElement('div');
+    body.className = 'box-body';
+    if (item.bashOutput) {
+      const pre = document.createElement('pre');
+      pre.className = 'box-pre';
+      pre.textContent = item.bashOutput;
+      body.appendChild(pre);
+      refs.outputPre = pre;
+    } else {
+      body.style.display = 'none';
+    }
+    if (item.bashTruncated && item.bashSpill) {
+      const spill = document.createElement('div');
+      spill.className = 'spill-note';
+      spill.textContent = 'Full output: ' + item.bashSpill;
+      body.appendChild(spill);
+      body.style.display = '';
+    }
+    refs.body = body;
+    refs.details = details;
+    details.appendChild(body);
+    wrap.innerHTML = '';
+    wrap.appendChild(details);
+  }
+
+  function addItem(item) {
+    removeWelcome();
+    const rec = createCard(item);
+    state.items.set(item.id, rec);
+    el.transcript.appendChild(rec.node);
+    scrollToBottom(false);
+  }
+
+  function scheduleAssistantFlush(id) {
+    state.dirtyAssistants.add(id);
+    if (state.rafScheduled) return;
+    state.rafScheduled = true;
+    requestAnimationFrame(() => {
+      state.rafScheduled = false;
+      for (const dirtyId of state.dirtyAssistants) {
+        const rec = state.items.get(dirtyId);
+        if (rec) updateAssistantDOM(rec.item, rec.refs);
+      }
+      state.dirtyAssistants.clear();
+      scrollToBottom(false);
+    });
+  }
+
+  // --- Header & RunState UI ---
+
+  function applyStats(st) {
+    if (!st) return;
+    state.stats = st;
+    el.cwdLabel.textContent = st.cwd || '';
+    el.cwdLabel.title = st.cwd || '';
+    el.sessionPill.textContent = 'session:' + (st.sessionId || '-');
+
+    const pct = st.contextWindow > 0 ? ((st.contextTokens * 100) / st.contextWindow).toFixed(1) : '0.0';
+    el.ctxPill.textContent = `ctx ${fmtTokens(st.contextTokens)}/${fmtTokens(st.contextWindow)} (${pct}%)`;
+    const u = st.totalUsage || {};
+    el.usageFoot.textContent = `tok ${fmtTokens(u.totalTokens)} (in ${fmtTokens(u.inputTokens)} · out ${fmtTokens(u.outputTokens)} · thought ${fmtTokens(u.thoughtTokens)})`;
+
+    syncSelectValue(el.modelSelect, st.model);
+    syncSelectValue(el.thinkingSelect, st.thinkingLevel);
+  }
+
+  function syncSelectValue(sel, val) {
+    if (!val) return;
+    if (![...sel.options].some((o) => o.value === val)) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = val;
+      sel.appendChild(opt);
+    }
+    sel.value = val;
+  }
+
+  function applyRunState(rs) {
+    state.runState = rs || { running: false };
+    const busy = Boolean(state.runState.running);
+    el.statusBar.classList.toggle('show', busy);
+    el.modelSelect.disabled = busy;
+    el.thinkingSelect.disabled = busy;
+    el.btnUndo.disabled = busy;
+    el.btnFork.disabled = busy;
+    el.btnCompact.disabled = busy;
+    el.btnNew.disabled = busy;
+    el.composer.placeholder = busy
+      ? 'Type steering guidance while running (Enter to steer, Esc to stop)...'
+      : 'Ask anything... (/help for commands, !cmd for bash, @file, Ctrl+V image)';
+    el.sendBtn.textContent = busy ? 'Steer' : 'Send';
+    renderStatusText();
+  }
+
+  function renderStatusText() {
+    if (!state.runState.running) return;
+    const secs = state.runState.startedAtMs
+      ? Math.max(0, Math.floor((Date.now() - state.runState.startedAtMs) / 1000))
+      : 0;
+    let q = '';
+    if (state.runState.queuedCount > 0) {
+      const preview = (state.runState.queuedPreview || '').replace(/\s+/g, ' ').slice(0, 36);
+      q = ` · queued(${state.runState.queuedCount}): "${preview}"`;
+    }
+    el.statusText.innerHTML = `<span class="spin"></span> ${escHtml(state.runState.runLabel || 'Working...')} (${secs}s)${escHtml(q)}`;
+  }
+
+  setInterval(renderStatusText, 1000);
+
+  function applySnapshot(snap) {
+    state.models = snap.models || [];
+    state.thinkingLevels = snap.thinkingLevels || [];
+    state.commands = snap.commands || [];
+    state.tools = snap.tools || [];
+
+    el.modelSelect.innerHTML = state.models
+      .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.id)}</option>`)
+      .join('');
+    el.thinkingSelect.innerHTML = state.thinkingLevels
+      .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
+      .join('');
+
+    state.items.clear();
+    el.transcript.innerHTML = '';
+    for (const item of snap.items || []) {
+      const rec = createCard(item);
+      state.items.set(item.id, rec);
+      el.transcript.appendChild(rec.node);
+    }
+    ensureWelcome();
+    applyStats(snap.stats);
+    applyRunState(snap.runState);
+    scrollToBottom(true);
+  }
+
+  // --- API calls ---
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  async function submitInput(rawText, images) {
+    try {
+      await apiPost('/api/input', { text: rawText, images: images || [] });
+    } catch (err) {
+      addItem({ id: 'local-' + Date.now(), kind: 'notice', text: err.message, isError: true });
+    }
+  }
+
+  // --- SSE connection ---
+
+  let es = null;
+  function connectSSE() {
+    if (es) es.close();
+    el.connDot.className = 'dot';
+    es = new EventSource('/api/events');
+
+    es.onopen = () => { el.connDot.className = 'dot live'; };
+    es.onerror = () => { el.connDot.className = 'dot error'; };
+
+    es.addEventListener('snapshot', (e) => {
+      el.connDot.className = 'dot live';
+      applySnapshot(JSON.parse(e.data));
+    });
+    es.addEventListener('item_add', (e) => {
+      const { item } = JSON.parse(e.data);
+      if (item) addItem(item);
+    });
+    es.addEventListener('assistant_delta', (e) => {
+      const { id, kind, delta } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec) return;
+      if (kind === 'thought') rec.item.thought = (rec.item.thought || '') + delta;
+      else rec.item.text = (rec.item.text || '') + delta;
+      scheduleAssistantFlush(id);
+    });
+    es.addEventListener('assistant_end', (e) => {
+      const { id } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec) return;
+      rec.item.streaming = false;
+      updateAssistantDOM(rec.item, rec.refs);
+      scrollToBottom(false);
+    });
+    es.addEventListener('tool_update', (e) => {
+      const { id, output } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec) return;
+      rec.item.toolOutput = output;
+      if (!rec.refs.outputPre) {
+        populateToolCard(rec.node, rec.item, rec.refs);
+      } else {
+        rec.refs.outputPre.textContent = output;
+        rec.refs.body.style.display = '';
+      }
+      scrollToBottom(false);
+    });
+    es.addEventListener('tool_end', (e) => {
+      const { item } = JSON.parse(e.data);
+      const rec = state.items.get(item.id);
+      if (!rec) { addItem(item); return; }
+      rec.item = item;
+      populateToolCard(rec.node, rec.item, rec.refs);
+      scrollToBottom(false);
+    });
+    es.addEventListener('bash_update', (e) => {
+      const { id, output } = JSON.parse(e.data);
+      const rec = state.items.get(id);
+      if (!rec) return;
+      rec.item.bashOutput = output;
+      if (!rec.refs.outputPre) {
+        populateBashCard(rec.node, rec.item, rec.refs);
+      } else {
+        rec.refs.outputPre.textContent = output;
+        rec.refs.body.style.display = '';
+      }
+      scrollToBottom(false);
+    });
+    es.addEventListener('bash_end', (e) => {
+      const { item } = JSON.parse(e.data);
+      const rec = state.items.get(item.id);
+      if (!rec) { addItem(item); return; }
+      rec.item = item;
+      populateBashCard(rec.node, rec.item, rec.refs);
+      scrollToBottom(false);
+    });
+    es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
+    es.addEventListener('run_state', (e) => applyRunState(JSON.parse(e.data)));
+    es.addEventListener('restore_draft', (e) => {
+      const { text } = JSON.parse(e.data);
+      if (!text) return;
+      const cur = el.composer.value;
+      el.composer.value = cur.trim() ? `${text}\n${cur}` : text;
+      autoSizeComposer();
+    });
+    es.addEventListener('shutdown', (e) => {
+      const { reason } = JSON.parse(e.data);
+      addItem({ id: 'shutdown', kind: 'notice', text: reason || 'Server stopped.' });
+      el.connDot.className = 'dot error';
+      es.close();
+    });
+  }
+
+  // --- Controls ---
+
+  el.modelSelect.addEventListener('change', async () => {
+    try { await apiPost('/api/config', { model: el.modelSelect.value }); }
+    catch (err) { addItem({ id: 'cfg-' + Date.now(), kind: 'notice', text: err.message, isError: true }); }
+  });
+  el.thinkingSelect.addEventListener('change', async () => {
+    try { await apiPost('/api/config', { thinking: el.thinkingSelect.value }); }
+    catch (err) { addItem({ id: 'cfg-' + Date.now(), kind: 'notice', text: err.message, isError: true }); }
+  });
+
+  el.btnThink.addEventListener('click', () => {
+    state.showThinking = !state.showThinking;
+    el.btnThink.classList.toggle('active', state.showThinking);
+    el.transcript.querySelectorAll('details.thought').forEach((d) => { d.open = state.showThinking; });
+  });
+  el.btnExpand.addEventListener('click', () => {
+    state.expandTools = !state.expandTools;
+    el.btnExpand.classList.toggle('active', state.expandTools);
+    el.transcript.querySelectorAll('details.box-card, .card-compact details').forEach((d) => { d.open = state.expandTools; });
+  });
+
+  el.btnUndo.addEventListener('click', () => submitInput('/undo'));
+  el.btnFork.addEventListener('click', () => submitInput('/fork'));
+  el.btnCompact.addEventListener('click', () => submitInput('/compact'));
+  el.btnNew.addEventListener('click', () => submitInput('/new'));
+  el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
+
+  // Sessions drawer
+  async function loadSessions() {
+    el.sessionsList.innerHTML = '<div class="card-notice">Loading...</div>';
+    try {
+      const res = await fetch('/api/sessions', { credentials: 'same-origin' });
+      const data = await res.json();
+      const list = data.sessions || [];
+      if (!list.length) {
+        el.sessionsList.innerHTML = '<div class="card-notice">No saved sessions yet.</div>';
+        return;
+      }
+      el.sessionsList.innerHTML = '';
+      for (const s of list) {
+        const btn = document.createElement('button');
+        btn.className = 'sess-item' + (s.current ? ' current' : '');
+        const count = s.messageCount ? `${s.messageCount} msgs` : `${(s.fileSize / 1024).toFixed(1)}KB`;
+        btn.innerHTML =
+          `<div class="sess-meta"><span>${escHtml(s.id)}${s.current ? ' · current' : ''}</span><span>${escHtml(s.updatedAt)} · ${count}</span></div>` +
+          `<div class="sess-preview">${escHtml(s.preview || '(empty)')}</div>`;
+        btn.addEventListener('click', async () => {
+          if (s.current) return;
+          try {
+            await apiPost('/api/sessions/switch', { ref: s.id });
+            el.sessionsDrawer.classList.remove('open');
+          } catch (err) {
+            addItem({ id: 'sw-' + Date.now(), kind: 'notice', text: err.message, isError: true });
+          }
+        });
+        el.sessionsList.appendChild(btn);
+      }
+    } catch (err) {
+      el.sessionsList.innerHTML = `<div class="card-notice err">${escHtml(err.message)}</div>`;
+    }
+  }
+  el.btnSessions.addEventListener('click', () => {
+    const open = el.sessionsDrawer.classList.toggle('open');
+    if (open) loadSessions();
+  });
+  el.closeDrawer.addEventListener('click', () => el.sessionsDrawer.classList.remove('open'));
+
+  // --- Image attachments (paste / drop / file picker) ---
+
+  function addImageFiles(fileList) {
+    for (const file of fileList) {
+      if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) continue;
+      if (file.size > 15 * 1024 * 1024) {
+        addItem({ id: 'img-' + Date.now(), kind: 'notice', text: `Skipped ${file.name}: exceeds 15MB limit`, isError: true });
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        state.pendingImages.push({
+          name: file.name || `paste-${Date.now()}.png`,
+          mimeType: file.type || 'image/png',
+          dataBase64: dataUrl,
+          previewUrl: dataUrl,
+        });
+        renderPendingImages();
+      };
+      reader.readAsDataURL(file);
+    }
+  }
+
+  function renderPendingImages() {
+    el.pendingImgs.innerHTML = '';
+    state.pendingImages.forEach((img, idx) => {
+      const chip = document.createElement('div');
+      chip.className = 'img-chip';
+      const thumb = document.createElement('img');
+      thumb.src = img.previewUrl;
+      thumb.alt = '';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = img.name;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.title = 'Remove';
+      rm.textContent = '×';
+      rm.addEventListener('click', () => {
+        state.pendingImages.splice(idx, 1);
+        renderPendingImages();
+      });
+      chip.append(thumb, nameSpan, rm);
+      el.pendingImgs.appendChild(chip);
+    });
+  }
+
+  el.attachBtn.addEventListener('click', () => el.filePicker.click());
+  el.filePicker.addEventListener('change', () => {
+    if (el.filePicker.files?.length) addImageFiles(el.filePicker.files);
+    el.filePicker.value = '';
+  });
+  el.composer.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.items || [])]
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      e.preventDefault();
+      addImageFiles(files);
+    }
+  });
+  el.inputBox.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    el.inputBox.classList.add('drag');
+  });
+  el.inputBox.addEventListener('dragleave', () => el.inputBox.classList.remove('drag'));
+  el.inputBox.addEventListener('drop', (e) => {
+    e.preventDefault();
+    el.inputBox.classList.remove('drag');
+    if (e.dataTransfer?.files?.length) addImageFiles(e.dataTransfer.files);
+  });
+
+  // --- Autocomplete (/slash & @file) ---
+
+  function closeAC() {
+    state.ac.open = false;
+    state.ac.items = [];
+    el.acMenu.classList.remove('open');
+  }
+
+  function renderAC() {
+    if (!state.ac.open || !state.ac.items.length) { closeAC(); return; }
+    el.acMenu.innerHTML = '';
+    state.ac.items.forEach((it, idx) => {
+      const row = document.createElement('div');
+      row.className = 'ac-item' + (idx === state.ac.selected ? ' selected' : '');
+      row.innerHTML = `<span>${escHtml(it.label)}</span><span class="ac-desc">${escHtml(it.desc || '')}</span>`;
+      row.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        acceptAC(idx);
+      });
+      el.acMenu.appendChild(row);
+    });
+    el.acMenu.classList.add('open');
+    el.acMenu.querySelector('.selected')?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function acceptAC(idx) {
+    const chosen = state.ac.items[idx ?? state.ac.selected];
+    if (!chosen) return;
+    const v = el.composer.value;
+    const rep = chosen.insert + (chosen.addSpace ? ' ' : '');
+    el.composer.value = v.slice(0, state.ac.start) + rep + v.slice(state.ac.end);
+    const pos = state.ac.start + rep.length;
+    el.composer.setSelectionRange(pos, pos);
+    closeAC();
+    autoSizeComposer();
+  }
+
+  function updateAC() {
+    clearTimeout(state.acTimer);
+    const pos = el.composer.selectionStart;
+    const before = el.composer.value.slice(0, pos);
+
+    // 1. Slash command at start of input
+    if (before.startsWith('/') && !before.includes('\n')) {
+      const sp = before.indexOf(' ');
+      if (sp === -1) {
+        const q = before.slice(1).toLowerCase();
+        const items = state.commands
+          .filter((c) => !q || c.name.startsWith(q))
+          .map((c) => ({ label: '/' + c.name, desc: c.description, insert: '/' + c.name, addSpace: Boolean(c.hasArgs) }));
+        state.ac = { open: items.length > 0, items, selected: 0, start: 0, end: pos };
+        renderAC();
+        return;
+      }
+      const cmd = before.slice(1, sp).toLowerCase();
+      const argStart = sp + 1;
+      const arg = before.slice(argStart).trimStart();
+      if (!arg.includes(' ')) {
+        const q = arg.toLowerCase();
+        let items = [];
+        if (cmd === 'model') {
+          items = state.models
+            .filter((m) => !q || m.id.toLowerCase().includes(q))
+            .map((m) => ({ label: m.id, desc: m.description, insert: m.id, addSpace: false }));
+        } else if (cmd === 'thinking') {
+          items = state.thinkingLevels
+            .filter((l) => !q || l.startsWith(q))
+            .map((l) => ({ label: l, desc: 'thinking effort', insert: l, addSpace: false }));
+        }
+        state.ac = { open: items.length > 0, items, selected: 0, start: argStart, end: pos };
+        renderAC();
+        return;
+      }
+    }
+
+    // 2. @file completion anywhere
+    const m = before.match(/(^|\s)@([^\s]*)$/);
+    if (m) {
+      const query = m[2].replace(/^"/, '');
+      const tokStart = pos - m[2].length - 1;
+      state.acTimer = setTimeout(async () => {
+        try {
+          const res = await fetch('/api/files?q=' + encodeURIComponent(query), { credentials: 'same-origin' });
+          if (!res.ok) return;
+          const { files } = await res.json();
+          const items = (files || []).map((p) => ({
+            label: p,
+            desc: '',
+            insert: p.includes(' ') ? `@"${p}"` : `@${p}`,
+            addSpace: true,
+          }));
+          if (el.composer.selectionStart !== pos) return;
+          state.ac = { open: items.length > 0, items, selected: 0, start: tokStart, end: pos };
+          renderAC();
+        } catch (_) {}
+      }, 70);
+      return;
+    }
+
+    closeAC();
+  }
+
+  // --- Composer sizing, submit & keys ---
+
+  function autoSizeComposer() {
+    el.composer.style.height = 'auto';
+    el.composer.style.height = Math.min(200, el.composer.scrollHeight) + 'px';
+  }
+
+  async function doSend() {
+    const text = el.composer.value.trim();
+    const imgs = state.pendingImages.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }));
+    if (!text && !imgs.length) return;
+
+    if (text && (state.history.length === 0 || state.history[state.history.length - 1] !== text)) {
+      state.history.push(text);
+      if (state.history.length > 100) state.history.shift();
+    }
+    state.historyIdx = -1;
+    state.draft = '';
+    el.composer.value = '';
+    state.pendingImages = [];
+    renderPendingImages();
+    closeAC();
+    autoSizeComposer();
+    state.followTail = true;
+    await submitInput(text, imgs);
+  }
+
+  el.composer.addEventListener('input', () => {
+    autoSizeComposer();
+    updateAC();
+  });
+
+  el.composer.addEventListener('keydown', (e) => {
+    if (state.ac.open) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.ac.selected = (state.ac.selected + 1) % state.ac.items.length;
+        renderAC();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.ac.selected = (state.ac.selected - 1 + state.ac.items.length) % state.ac.items.length;
+        renderAC();
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        acceptAC();
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        const chosen = state.ac.items[state.ac.selected];
+        const currentTok = el.composer.value.slice(state.ac.start, state.ac.end);
+        if (chosen && chosen.insert !== currentTok) {
+          e.preventDefault();
+          acceptAC();
+          return;
+        }
+        closeAC();
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAC();
+        return;
+      }
+    }
+
+    if (e.key === 'Escape') {
+      if (state.runState.running) {
+        e.preventDefault();
+        apiPost('/api/cancel', {}).catch(() => {});
+      }
+      return;
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      doSend();
+      return;
+    }
+
+    if (e.key === 'ArrowUp' && el.composer.selectionStart === 0 && el.composer.selectionEnd === 0 && state.history.length) {
+      e.preventDefault();
+      if (state.historyIdx === -1) {
+        state.draft = el.composer.value;
+        state.historyIdx = state.history.length - 1;
+      } else if (state.historyIdx > 0) {
+        state.historyIdx--;
+      }
+      el.composer.value = state.history[state.historyIdx];
+      autoSizeComposer();
+      return;
+    }
+
+    if (e.key === 'ArrowDown' && state.historyIdx !== -1 && el.composer.selectionStart === el.composer.value.length) {
+      e.preventDefault();
+      if (state.historyIdx < state.history.length - 1) {
+        state.historyIdx++;
+        el.composer.value = state.history[state.historyIdx];
+      } else {
+        state.historyIdx = -1;
+        el.composer.value = state.draft;
+      }
+      autoSizeComposer();
+    }
+  });
+
+  el.sendBtn.addEventListener('click', doSend);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.runState.running && document.activeElement !== el.composer) {
+      apiPost('/api/cancel', {}).catch(() => {});
+    }
+  });
+
+  connectSSE();
+  el.composer.focus();
+})();
+</script>
+</body>
+</html>
