@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"pi-go/internal/fsutil"
 )
 
 // WriteTool creates or overwrites files, creating parent directories automatically.
@@ -73,7 +75,7 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 		return Result{}, ctx.Err()
 	}
 
-	targetPath, err := resolveWriteTarget(absPath)
+	targetPath, err := fsutil.ResolveWriteTarget(absPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -88,7 +90,7 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	if info, err := os.Stat(targetPath); err == nil {
 		perm = info.Mode().Perm()
 	}
-	if err := atomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
+	if err := fsutil.AtomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
 	}
 

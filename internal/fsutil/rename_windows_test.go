@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package fsutil
 
 import (
 	"os"
@@ -37,8 +37,8 @@ func TestRenameWithRetryRecoversTransientSharingViolation(t *testing.T) {
 		return origRename(oldPath, newPath)
 	}
 
-	if err := renameWithRetry(src, dst); err != nil {
-		t.Fatalf("renameWithRetry failed: %v", err)
+	if err := RenameWithRetry(src, dst); err != nil {
+		t.Fatalf("RenameWithRetry failed: %v", err)
 	}
 	if attempts != 3 {
 		t.Fatalf("expected 3 attempts, got %d", attempts)

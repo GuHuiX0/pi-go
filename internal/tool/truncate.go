@@ -1,9 +1,10 @@
 package tool
 
 import (
-	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"pi-go/internal/fsutil"
 )
 
 const (
@@ -27,14 +28,7 @@ type TruncationResult struct {
 
 // FormatSize formats a byte count as B, KB, or MB.
 func FormatSize(n int) string {
-	switch {
-	case n < 1024:
-		return fmt.Sprintf("%dB", n)
-	case n < 1024*1024:
-		return fmt.Sprintf("%.1fKB", float64(n)/1024)
-	default:
-		return fmt.Sprintf("%.1fMB", float64(n)/(1024*1024))
-	}
+	return fsutil.FormatSize(int64(n))
 }
 
 func splitLinesForCounting(content string) []string {

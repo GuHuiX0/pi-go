@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"pi-go/internal/fsutil"
 )
 
 const utf8BOM = "\xef\xbb\xbf"
@@ -148,7 +150,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		return Result{}, ctx.Err()
 	}
 
-	targetPath, err := resolveWriteTarget(absPath)
+	targetPath, err := fsutil.ResolveWriteTarget(absPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -179,7 +181,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
-	if err := atomicWriteFile(targetPath, []byte(finalBody), perm); err != nil {
+	if err := fsutil.AtomicWriteFile(targetPath, []byte(finalBody), perm); err != nil {
 		return Result{}, err
 	}
 

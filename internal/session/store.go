@@ -18,6 +18,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"pi-go/internal/fsutil"
 	"pi-go/internal/llm"
 )
 
@@ -709,57 +710,28 @@ func (s *Store) UndoLastTurn() (int, error) {
 }
 
 func writeSessionFile(path string, hdr Entry, entries []Entry) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".pi-session-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+	return fsutil.AtomicWrite(path, 0o600, ".pi-session-*", func(w io.Writer) error {
+		writeLine := func(e Entry) error {
+			b, merr := json.Marshal(e)
+			if merr != nil {
+				return merr
+			}
+			_, werr := w.Write(append(b, '\n'))
+			return werr
 		}
-	}()
-
-	writeLine := func(e Entry) error {
-		b, merr := json.Marshal(e)
-		if merr != nil {
-			return merr
-		}
-		_, werr := tmp.Write(append(b, '\n'))
-		return werr
-	}
-
-	if err := writeLine(hdr); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	for _, e := range entries {
-		if err := writeLine(e); err != nil {
-			_ = tmp.Close()
+		if err := writeLine(hdr); err != nil {
 			return err
 		}
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+		for _, e := range entries {
+			if err := writeLine(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) AppendBash(rec BashRecord) (Entry, error) {

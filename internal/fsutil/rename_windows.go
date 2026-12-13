@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package fsutil
 
 import (
 	"errors"
@@ -41,9 +41,9 @@ func isTransientRenameError(err error) bool {
 	return false
 }
 
-// renameWithRetry retries transient Windows sharing/access errors (e.g. Defender, git, gopls)
+// RenameWithRetry retries transient Windows sharing/access errors (e.g. Defender, git, gopls)
 // when atomically replacing an existing file.
-func renameWithRetry(oldPath, newPath string) error {
+func RenameWithRetry(oldPath, newPath string) error {
 	err := osRename(oldPath, newPath)
 	for _, delay := range renameRetryDelays {
 		if !isTransientRenameError(err) {

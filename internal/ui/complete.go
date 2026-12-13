@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"pi-go/internal/fsutil"
 	"pi-go/internal/llm"
 )
 
@@ -335,7 +336,7 @@ func buildUserContentWithImages(cwd, userText string) (content *genai.Content, l
 			continue
 		}
 		if info.Size() > maxInlineImageBytes {
-			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, formatBytesCompact(info.Size())))
+			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, fsutil.FormatSize(info.Size())))
 			continue
 		}
 		data, err := os.ReadFile(absPath)
@@ -344,7 +345,7 @@ func buildUserContentWithImages(cwd, userText string) (content *genai.Content, l
 			continue
 		}
 		parts = append(parts, genai.NewPartFromBytes(data, mimeType))
-		labels = append(labels, fmt.Sprintf("%s (%s, %s)", filepath.Base(absPath), mimeType, formatBytesCompact(int64(len(data)))))
+		labels = append(labels, fmt.Sprintf("%s (%s, %s)", filepath.Base(absPath), mimeType, fsutil.FormatSize(int64(len(data)))))
 	}
 
 	return &genai.Content{Role: genai.RoleUser, Parts: parts}, labels, warnings
@@ -402,29 +403,12 @@ func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
 		if _, ok := supportedImageMIME[ext]; !ok {
 			continue
 		}
-		p := resolveLocalPath(cwd, c)
+		p := fsutil.ResolvePath(cwd, c)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p, true
 		}
 	}
 	return "", false
-}
-
-func resolveLocalPath(cwd, raw string) string {
-	p := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
-	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil {
-			if p == "~" {
-				p = home
-			} else {
-				p = filepath.Join(home, p[2:])
-			}
-		}
-	}
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(cwd, p)
-	}
-	return filepath.Clean(p)
 }
 
 func inlineImageLabelsFromContent(c *genai.Content) []string {
@@ -438,19 +422,8 @@ func inlineImageLabelsFromContent(c *genai.Content) []string {
 			if mime == "" {
 				mime = "application/octet-stream"
 			}
-			out = append(out, fmt.Sprintf("image (%s, %s)", mime, formatBytesCompact(int64(len(p.InlineData.Data)))))
+			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
 		}
 	}
 	return out
-}
-
-func formatBytesCompact(n int64) string {
-	switch {
-	case n >= 1024*1024:
-		return fmt.Sprintf("%.1fMB", float64(n)/(1024*1024))
-	case n >= 1024:
-		return fmt.Sprintf("%.1fKB", float64(n)/1024)
-	default:
-		return fmt.Sprintf("%dB", n)
-	}
 }
