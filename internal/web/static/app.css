@@ -985,6 +985,32 @@ details.box-card[open] > summary .chev { transform: rotate(90deg); }
   max-height: 420px;
   overflow: auto;
 }
+.cmd-block {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.cmd-block:last-child { border-bottom: none; }
+.cmd-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 14px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.cmd-pre {
+  margin: 0;
+  padding: 9px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
 .box-pre {
   margin: 0;
   padding: 10px 14px;

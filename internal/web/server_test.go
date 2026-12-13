@@ -1056,3 +1056,67 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 		t.Fatalf("unexpected delete active session response: code=%d body=%+v active=%s", code, del, rt.Store().ID())
 	}
 }
+
+func TestWebBashToolPreservesFullMultilineCommand(t *testing.T) {
+	dir := t.TempDir()
+	longCmd := "set -euo pipefail\n# multi-line script exceeding 90 character summary limit\necho \"line-one-marker\"\necho \"line-two-tail-marker\""
+
+	store := session.NewMemory(dir)
+	_, _ = store.AppendContent(llm.UserContent("run script"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{
+				ID:   "bash-ml-1",
+				Name: "bash",
+				Args: map[string]any{"command": longCmd + "\n"},
+			}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContent(genai.NewContentFromParts([]*genai.Part{
+		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "bash-ml-1", Name: "bash"}, "line-one-marker\nline-two-tail-marker", nil),
+	}, genai.RoleUser), "", "", nil)
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "cmd-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	srv := NewServer(rt, tok, ts.Listener.Addr().String(), nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	snapFrame := waitFrame(t, ch, 3*time.Second)
+	var snap SnapshotDTO
+	if err := json.Unmarshal([]byte(snapFrame.Data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range snap.Items {
+		if it.Kind == "tool" && it.ToolKey == "bash-ml-1" {
+			found = true
+			if it.ToolCmd != longCmd {
+				t.Fatalf("expected full multiline ToolCmd:\ngot:  %q\nwant: %q", it.ToolCmd, longCmd)
+			}
+			if !strings.HasSuffix(it.ToolArg, "...") {
+				t.Fatalf("expected truncated 1-line ToolArg summary, got %q", it.ToolArg)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("bash-ml-1 tool item not found in snapshot: %+v", snap.Items)
+	}
+}

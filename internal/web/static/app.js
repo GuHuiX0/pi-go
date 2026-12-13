@@ -540,6 +540,15 @@
       });
       return;
     }
+    const copyCmdBtn = e.target.closest('button[data-copy-cmd]');
+    if (copyCmdBtn) {
+      const cmd = copyCmdBtn.closest('.cmd-block')?.querySelector('.cmd-pre')?.textContent || '';
+      navigator.clipboard?.writeText(cmd).then(() => {
+        copyCmdBtn.textContent = 'Copied';
+        setTimeout(() => { copyCmdBtn.textContent = 'Copy'; }, 1200);
+      });
+      return;
+    }
     const chip = e.target.closest('button[data-starter]');
     if (chip) {
       el.composer.value = chip.dataset.starter || '';
@@ -681,13 +690,31 @@
     return { item, node: wrap, refs };
   }
 
+  function buildCommandBlock(cmdText) {
+    const block = document.createElement('div');
+    block.className = 'cmd-block';
+    block.innerHTML =
+      `<div class="cmd-head"><span>command</span><button type="button" class="copy-btn" data-copy-cmd>Copy</button></div>`;
+    const pre = document.createElement('pre');
+    pre.className = 'cmd-pre';
+    pre.textContent = cmdText;
+    block.appendChild(pre);
+    return block;
+  }
+
   function hydrateToolBody(item, refs) {
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
+    refs.outputPre = null;
+    if (item.toolCmd) {
+      refs.body.appendChild(buildCommandBlock(item.toolCmd));
+    }
     if (item.toolDiff) {
-      refs.body.innerHTML = `<div class="diff-pre">${renderDiffHtml(item.toolDiff)}</div>`;
-      refs.outputPre = null;
+      const diffWrap = document.createElement('div');
+      diffWrap.className = 'diff-pre';
+      diffWrap.innerHTML = renderDiffHtml(item.toolDiff);
+      refs.body.appendChild(diffWrap);
     } else if (item.toolOutput) {
       const pre = document.createElement('pre');
       pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
@@ -698,8 +725,8 @@
   }
 
   function populateToolCard(wrap, item, refs) {
-    const hasBody = Boolean(item.toolDiff || item.toolOutput);
-    const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && hasBody);
+    const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
+    const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
     const statusHtml = !item.toolDone
       ? `<span class="spin"></span>`
       : item.isError
@@ -711,7 +738,7 @@
     details.open = shouldOpen;
     details.innerHTML =
       `<summary>${ICON_CHEV}${statusHtml}<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
-      `<span class="tool-arg" title="${escHtml(item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
+      `<span class="tool-arg" title="${escHtml(item.toolCmd || item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
       `<span class="meta-tag">${item.toolDiff ? 'diff' : item.toolDone ? (item.isError ? 'error' : '') : 'running'}</span></summary>`;
 
     const body = document.createElement('div');
@@ -728,7 +755,7 @@
       hydrateToolBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (item.toolDiff || item.toolOutput)) {
+      if (details.open && (item.toolCmd || item.toolDiff || item.toolOutput)) {
         body.classList.remove('is-hidden');
         hydrateToolBody(item, refs);
       }
@@ -742,6 +769,10 @@
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
+    refs.outputPre = null;
+    if (item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80)) {
+      refs.body.appendChild(buildCommandBlock(item.bashCmd));
+    }
     if (item.bashOutput) {
       const pre = document.createElement('pre');
       pre.className = 'box-pre';
@@ -773,7 +804,8 @@
       }
     }
 
-    const hasBody = Boolean(item.bashOutput || (item.bashTruncated && item.bashSpill));
+    const hasLongCmd = Boolean(item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80));
+    const hasBody = Boolean(hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill));
     const details = document.createElement('details');
     details.className = 'box-card' + errCls;
     details.open = state.expandTools || !item.bashDone || Boolean(item.isError) || (item.bashExitCode !== 0 && item.bashDone);
@@ -796,7 +828,7 @@
       hydrateBashBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (item.bashOutput || (item.bashTruncated && item.bashSpill))) {
+      if (details.open && (hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill))) {
         body.classList.remove('is-hidden');
         hydrateBashBody(item, refs);
       }
@@ -1138,7 +1170,7 @@
     }
     if (item.kind === 'tool') {
       const inHead = has(item.toolName) || has(item.toolArg);
-      const inBody = has(item.toolOutput) || has(item.toolDiff);
+      const inBody = has(item.toolCmd) || has(item.toolOutput) || has(item.toolDiff);
       if (inHead || inBody) return { openBox: inBody };
       return null;
     }
@@ -1669,6 +1701,12 @@
       if (rec.refs.details?.open) {
         rec.refs.body.classList.remove('is-hidden');
         if (!rec.refs.bodyHydrated) hydrateToolBody(rec.item, rec.refs);
+        if (!rec.refs.outputPre && output) {
+          const pre = document.createElement('pre');
+          pre.className = 'box-pre' + (rec.item.isError ? ' err-text' : '');
+          rec.refs.body.appendChild(pre);
+          rec.refs.outputPre = pre;
+        }
         if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);
@@ -1689,6 +1727,12 @@
       if (rec.refs.details?.open) {
         rec.refs.body.classList.remove('is-hidden');
         if (!rec.refs.bodyHydrated) hydrateBashBody(rec.item, rec.refs);
+        if (!rec.refs.outputPre && output) {
+          const pre = document.createElement('pre');
+          pre.className = 'box-pre';
+          rec.refs.body.appendChild(pre);
+          rec.refs.outputPre = pre;
+        }
         if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
       }
       scrollToBottom(false);

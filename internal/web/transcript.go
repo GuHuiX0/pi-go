@@ -30,6 +30,7 @@ type ViewItem struct {
 	ToolKey      string `json:"toolKey,omitempty"`
 	ToolName     string `json:"toolName,omitempty"`
 	ToolArg      string `json:"toolArg,omitempty"`
+	ToolCmd      string `json:"toolCmd,omitempty"`
 	ToolOutput   string `json:"toolOutput,omitempty"`
 	ToolDiff     string `json:"toolDiff,omitempty"`
 	ToolDone     bool   `json:"toolDone,omitempty"`
@@ -237,6 +238,10 @@ func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *
 	if key == "" {
 		key = call.ID
 	}
+	var toolCmd string
+	if rawCmd, ok := call.Args["command"].(string); ok {
+		toolCmd = strings.TrimRight(rawCmd, "\r\n")
+	}
 	idx := len(t.items)
 	item := ViewItem{
 		ID:           t.nextID(),
@@ -245,6 +250,7 @@ func (t *webTranscript) startTool(rt *agent.Runtime, entryID, key string, call *
 		ToolKey:      key,
 		ToolName:     call.Name,
 		ToolArg:      rt.SummarizeToolCall(call),
+		ToolCmd:      toolCmd,
 		ToolDone:     done,
 		ToolReadOnly: rt.IsReadOnlyTool(call.Name),
 	}
