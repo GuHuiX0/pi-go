@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"iter"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,11 +148,41 @@ func TestWebSecurityAuthHostAndOrigin(t *testing.T) {
 	var body bytes.Buffer
 	_, _ = body.ReadFrom(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body.String(), "pi-go") {
-		t.Fatalf("expected 200 HTML index, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body.String(), "/static/app.js") {
+		t.Fatalf("expected 200 HTML index referencing /static/app.js, got %d", resp.StatusCode)
 	}
-	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("Content-Security-Policy") == "" {
-		t.Fatalf("missing security headers on /: %v", resp.Header)
+	csp := resp.Header.Get("Content-Security-Policy")
+	if resp.Header.Get("X-Frame-Options") != "DENY" || csp == "" || strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("expected strict CSP without unsafe-inline, got headers: %v", resp.Header)
+	}
+
+	// 4b. Static assets require auth and serve clean CSS/JS MIME types.
+	resp, err = noRedirect.Get(ts.URL + "/static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /static/app.js, got %d", resp.StatusCode)
+	}
+	for _, tc := range []struct {
+		path string
+		mime string
+	}{
+		{"/static/app.css", "text/css"},
+		{"/static/app.js", "text/javascript"},
+	} {
+		req, _ = http.NewRequest(http.MethodGet, ts.URL+tc.path, nil)
+		req.AddCookie(authCookie)
+		resp, err = noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), tc.mime) || len(b) == 0 {
+			t.Fatalf("unexpected static asset %s: status=%d ct=%q len=%d", tc.path, resp.StatusCode, resp.Header.Get("Content-Type"), len(b))
+		}
 	}
 
 	// 5. DNS rebinding Host mismatch rejected, while localhost:<same-port> is accepted.
@@ -709,5 +742,154 @@ func TestWebPanicRecovery(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 after recovered panic, got %d", rec.Code)
+	}
+}
+
+func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Interrupted tool call in stored session must replay with IsError=true (not ✓).
+	store := session.NewMemory(dir)
+	_, _ = store.AppendContent(llm.UserContent("run something"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "orphan-1", Name: "bash", Args: map[string]any{"command": "sleep 99"}}},
+		},
+	}, "gemini-2.5-pro", "stop", nil)
+
+	started := make(chan struct{}, 1)
+	blockingStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    blockingStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     store,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "mp-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+
+	snapFrame := waitFrame(t, ch, 3*time.Second)
+	var snap SnapshotDTO
+	if err := json.Unmarshal([]byte(snapFrame.Data), &snap); err != nil {
+		t.Fatal(err)
+	}
+	foundInterrupted := false
+	for _, it := range snap.Items {
+		if it.Kind == "tool" && it.ToolKey == "orphan-1" {
+			if !it.ToolDone || !it.IsError || !strings.Contains(it.ToolOutput, "interrupted") {
+				t.Fatalf("expected interrupted orphan tool marked as error, got %+v", it)
+			}
+			foundInterrupted = true
+		}
+	}
+	if !foundInterrupted {
+		t.Fatalf("expected orphan-1 tool item in replay snapshot: %+v", snap.Items)
+	}
+
+	// 2. Submit a multipart/form-data prompt with a raw binary PNG, then steer with another binary PNG and cancel.
+	sendMultipart := func(text, fileName string, pngData []byte) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("text", text)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", `form-data; name="images"; filename="`+fileName+`"`)
+		h.Set("Content-Type", "image/png")
+		pw, err := mw.CreatePart(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = pw.Write(pngData)
+		_ = mw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/input", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "http://"+host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
+	resp := sendMultipart("inspect screenshot", "first.png", pngHeader)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on multipart prompt, got %d", resp.StatusCode)
+	}
+	<-started
+
+	resp = sendMultipart("follow up with image", "steer.png", pngHeader)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on multipart steering, got %d", resp.StatusCode)
+	}
+
+	reqCancel, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/cancel", strings.NewReader("{}"))
+	reqCancel.Header.Set("Content-Type", "application/json")
+	reqCancel.Header.Set("Authorization", "Bearer "+tok)
+	reqCancel.Header.Set("Origin", "http://"+host)
+	cResp, err := http.DefaultClient.Do(reqCancel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cResp.Body.Close()
+
+	// Verify initial multipart user card carried first.png and restore_draft reports dropped steer.png.
+	sawFirstImg := false
+	sawDroppedSteer := false
+	deadline := time.After(5 * time.Second)
+	for !(sawFirstImg && sawDroppedSteer) {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out (sawFirstImg=%v sawDroppedSteer=%v)", sawFirstImg, sawDroppedSteer)
+		case f := <-ch:
+			if f.Event == "item_add" {
+				var add struct {
+					Item ViewItem `json:"item"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &add)
+				if add.Item.Kind == "user" && len(add.Item.Images) == 1 && strings.Contains(add.Item.Images[0], "first.png") {
+					sawFirstImg = true
+				}
+			}
+			if f.Event == "restore_draft" {
+				var rd struct {
+					Text          string   `json:"text"`
+					DroppedImages []string `json:"droppedImages"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &rd)
+				if rd.Text == "follow up with image" && len(rd.DroppedImages) == 1 && rd.DroppedImages[0] == "steer.png" {
+					sawDroppedSteer = true
+				}
+			}
+		}
 	}
 }

@@ -395,34 +395,55 @@ func (t *webTranscript) appendCompaction(rec *session.CompactionRecord) *ViewIte
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) loadEntries(rt *agent.Runtime, entries []session.Entry) {
+func (t *webTranscript) loadFromStore(rt *agent.Runtime, store *session.Store) {
 	t.reset()
-	for _, e := range entries {
-		switch e.Type {
-		case session.EntryContent:
-			if e.Content == nil {
-				continue
+	if store == nil {
+		return
+	}
+	store.ForEachEntry(func(e session.Entry) bool {
+		t.applyStoredEntry(rt, e)
+		return true
+	})
+	// Any tool call left without a matching FunctionResponse (e.g. process crash mid-tool)
+	// must be marked as errored/interrupted rather than displaying a misleading ✓ checkmark.
+	for _, idx := range t.pendingToolIndices {
+		if idx >= 0 && idx < len(t.items) {
+			it := &t.items[idx].item
+			it.ToolDone = true
+			it.IsError = true
+			if it.ToolOutput == "" {
+				it.ToolOutput = "(interrupted — no tool response recorded)"
 			}
-			switch e.Content.Role {
-			case genai.RoleUser:
-				if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-					t.applyToolResponses(responses, e.ToolDiffs)
-				}
-				t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
-			case genai.RoleModel:
-				t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
-				for _, call := range llm.ContentFunctionCalls(e.Content) {
-					t.startTool(rt, call.ID, call, true)
-				}
-			}
-		case session.EntryBash:
-			if e.Bash != nil {
-				t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
-				t.finishBash(e.Bash, nil)
-			}
-		case session.EntryCompaction:
-			t.appendCompaction(e.Compaction)
 		}
+	}
+	t.pendingToolIndices = nil
+}
+
+func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
+	switch e.Type {
+	case session.EntryContent:
+		if e.Content == nil {
+			return
+		}
+		switch e.Content.Role {
+		case genai.RoleUser:
+			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+				t.applyToolResponses(responses, e.ToolDiffs)
+			}
+			t.appendUser(llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
+		case genai.RoleModel:
+			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
+			for _, call := range llm.ContentFunctionCalls(e.Content) {
+				t.startTool(rt, call.ID, call, false)
+			}
+		}
+	case session.EntryBash:
+		if e.Bash != nil {
+			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
+			t.finishBash(e.Bash, nil)
+		}
+	case session.EntryCompaction:
+		t.appendCompaction(e.Compaction)
 	}
 }
 
