@@ -7,27 +7,32 @@ Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.d
 ## Architecture
 
 ```text
-cmd/pi/main.go               CLI flags, env config, TUI bootstrap
+cmd/pi/main.go               CLI flags, env config, background shell warmup, TUI bootstrap
 internal/
+├── fsutil/                  Shared atomic writes (with Windows rename retry), path & size helpers
 ├── llm/                     Layer 1: Thin google.golang.org/genai streaming helper & model catalog
-│   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers
+│   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers, APIError checks
 │   └── models.go            Gemini 2.5 (thinkingBudget) & 3.x (thinkingLevel) configs
-├── tool/                    Layer 2: Tool interface, Registry, truncation, and 4 built-in tools
-│   ├── tool.go              Tool interface, GenAITools() declarations, per-file mutex
-│   ├── truncate.go          Head/tail line+byte truncation (2000 lines / 50KB) + temp spill
-│   ├── read.go              Streaming file reader with offset/limit and continuation hints
-│   ├── write.go             File creation/overwrite with automatic parent directory creation
-│   ├── edit.go              Batch disjoint exact+fuzzy replacements, BOM/CRLF preservation, diff
-│   └── bash.go              Cross-platform bash (Git Bash on Windows, /bin/bash on Unix), live streaming
-├── session/                 Layer 3: Append-only JSONL persistence (native genai.Content) & compaction
-│   ├── store.go             JSONL session store, -c continue latest, --session resume, listing
+├── tool/                    Layer 2: Tool interfaces, Registry, truncation, and 4 built-in tools
+│   ├── tool.go              Tool, ReadOnlyTool, FileTool, ArgSummarizer, per-file mutex
+│   ├── truncate.go          Tail line+byte truncation (2000 lines / 50KB)
+│   ├── read.go              Streaming file reader with offset/limit and early stop on large files
+│   ├── write.go             Atomic symlink-preserving file creation/overwrite
+│   ├── edit.go              Per-edit exact/fuzzy replacements, BOM/CRLF preservation, diff
+│   └── bash.go              Pre-resolved cross-platform bash, rolling tail + spill, rg/git probe
+├── session/                 Layer 3: Append-only JSONL persistence, side-file image blobs & compaction
+│   ├── store.go             JSONL store, blobs/<sha256>, -c/--session, /fork, /undo, single-copy API view
 │   └── compaction.go        Token estimation, turn-safe cut points, file tracking, LLM checkpointing
-├── agent/                   Layer 4: Core ReAct loop, Hooks middleware, and session runtime
-│   ├── prompt.go            Structured system prompt builder
-│   └── agent.go             Runtime: streaming turns, tool execution, auto-compaction, !bash escape
-└── ui/                      Layer 5: Bubble Tea interactive TUI
-    ├── tui.go               Full-screen TUI (streaming, diffs, collapsible thoughts, footer)
-    ├── commands.go          Slash commands (/model, /thinking, /compact, /clear, /sessions, /resume) + !cmd
+├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
+│   ├── prompt.go            Structured system prompt builder with shell tool hints
+│   └── agent.go             Runtime: streaming turns, steering queue, auto-compaction, !bash escape
+└── ui/                      Layer 5: Bubble Tea v2 interactive TUI
+    ├── model.go             Update loop, keybindings, native paste pills, steering & follow-ups
+    ├── transcript.go        Unified live/replay transcript builder, strings.Builder streaming, cache
+    ├── view.go              Header, viewport, status bar, composer box, footer
+    ├── complete.go          Tab/Shift+Tab autocomplete for /commands and @file paths
+    ├── attachments.go       @image.{png,jpg,webp,gif} multimodal InlineData attachments
+    ├── commands.go          Slash commands (/model, /thinking, /compact, /fork, /undo, /resume, ...)
     └── styles.go            Lipgloss theme, diff highlighter, light markdown formatter
 ```
 
@@ -53,6 +58,7 @@ go build -o pi.exe ./cmd/pi
 - `pi -c` — continue the most recent session for this directory
 - `pi -s <id|prefix|path>` — resume a specific session
 - `pi -m gemini-3-pro-preview --thinking high` — choose model and thinking level
+- `pi --max-turns 0` — allow unlimited model/tool turns per prompt (default: 64)
 - `pi "explain internal/agent/agent.go"` — open TUI with an initial prompt
 
 ### Slash Commands & Shell Escapes
@@ -61,6 +67,8 @@ go build -o pi.exe ./cmd/pi
 - `/model [index|id]` — list or switch Gemini model (any valid Gemini model ID works)
 - `/thinking [off|minimal|low|medium|high]` — adjust reasoning effort
 - `/compact [instructions]` — manually compact older conversation turns into a structured summary
+- `/fork` — clone the current session into a new independent branch
+- `/undo` — remove the most recent turn from session history
 - `/clear` or `/new` — start a fresh session
 - `/sessions` / `/resume <index|id>` — list and switch between saved sessions
 - `/stats` — show context window usage, cumulative tokens, and session file path
@@ -70,7 +78,8 @@ go build -o pi.exe ./cmd/pi
 
 ### TUI Keybindings
 
-- `Enter` — submit prompt (`Alt+Enter` or `Ctrl+J` for newline)
+- `Enter` — submit prompt (or queue steering while running); `Shift+Enter` / `Alt+Enter` / `Ctrl+J` for newline
+- `Tab` / `Shift+Tab` — autocomplete `/commands` and `@file` paths (`@image.png` attaches inline images)
 - `Up` / `Down` — browse prompt history
 - `PgUp` / `PgDn` / Mouse wheel — scroll transcript
 - `Ctrl+T` — toggle thinking blocks
@@ -79,5 +88,5 @@ go build -o pi.exe ./cmd/pi
 
 ## Customizing
 
-- **Add a tool**: implement `tool.Tool` and register it on `tool.Registry`.
+- **Add a tool**: implement `tool.Tool` (plus optional `tool.ReadOnlyTool`, `tool.FileTool`, and `tool.ArgSummarizer`) and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
