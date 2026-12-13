@@ -96,7 +96,21 @@ func TestCompactionProjectionAndFileTracking(t *testing.T) {
 		fakeStream("## Goal\nRefactor project."),
 		"gemini-2.5-flash",
 		store.Entries(),
-		CompactionConfig{Enabled: true, ReserveTokens: 1000, KeepRecentTokens: 10},
+		CompactionConfig{
+			Enabled:          true,
+			ReserveTokens:    1000,
+			KeepRecentTokens: 10,
+			FileOps: func(call *genai.FunctionCall) (readPaths, modifiedPaths []string) {
+				p, _ := call.Args["path"].(string)
+				switch call.Name {
+				case "read":
+					return []string{p}, nil
+				case "edit":
+					return nil, []string{p}
+				}
+				return nil, nil
+			},
+		},
 		"",
 	)
 	if err != nil {

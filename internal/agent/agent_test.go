@@ -821,3 +821,92 @@ func TestWarmupShellEnvRunsAsynchronouslyAndPopulatesPrompt(t *testing.T) {
 		t.Fatalf("expected warmed shell probe results in system prompt:\n%s", sys)
 	}
 }
+
+type customPatchTool struct{}
+
+func (customPatchTool) Name() string               { return "apply_patch" }
+func (customPatchTool) Description() string        { return "custom patch tool" }
+func (customPatchTool) PromptSnippet() string      { return "" }
+func (customPatchTool) PromptGuidelines() []string { return nil }
+func (customPatchTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (customPatchTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) (tool.Result, error) {
+	return tool.Result{Output: "patched"}, nil
+}
+func (customPatchTool) FileOps(args map[string]any) tool.FileOp {
+	target, _ := args["target"].(string)
+	ref, _ := args["ref"].(string)
+	return tool.FileOp{Read: []string{ref}, Modified: []string{target}}
+}
+func (customPatchTool) SummarizeArgs(args map[string]any) string {
+	target, _ := args["target"].(string)
+	return "patch -> " + target
+}
+
+func TestCustomToolFileOpsAndArgSummarizer(t *testing.T) {
+	dir := t.TempDir()
+	reg := tool.NewRegistry()
+	reg.Register(customPatchTool{})
+
+	store := session.NewMemory(dir)
+	_, _ = store.AppendContent(llm.UserContent("patch app.go using ref.go"), "", "", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{
+				ID:   "p1",
+				Name: "apply_patch",
+				Args: map[string]any{"target": "app.go", "ref": "ref.go"},
+			},
+		}},
+	}, "gemini-2.5-pro", "stop", nil)
+	_, _ = store.AppendContent(&genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{ID: "p1", Name: "apply_patch", Response: map[string]any{"output": "patched"}},
+		}},
+	}, "", "", nil)
+	_, _ = store.AppendContent(llm.UserContent("Now proceed to the next verification step"), "", "", nil)
+	_, _ = store.AppendContent(genai.NewContentFromText("Working on the next verification step.", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+
+	mockSummary := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					FinishReason: genai.FinishReasonStop,
+					Content:      genai.NewContentFromText("## Goal\nPatched app.go.", genai.RoleModel),
+				}},
+			}, nil)
+		}
+	}
+
+	rt := NewRuntime(Config{
+		Stream:     mockSummary,
+		Tools:      reg,
+		Store:      store,
+		CWD:        dir,
+		Model:      "gemini-2.5-pro",
+		Compaction: session.CompactionConfig{Enabled: true, ReserveTokens: 1000, KeepRecentTokens: 10},
+		NoSession:  true,
+	})
+
+	// ArgSummarizer drives SummarizeToolCall without hardcoding tool names.
+	gotSum := rt.SummarizeToolCall(&genai.FunctionCall{
+		Name: "apply_patch",
+		Args: map[string]any{"target": "app.go", "ref": "ref.go"},
+	})
+	if gotSum != "patch -> app.go" {
+		t.Fatalf("SummarizeToolCall = %q, want %q", gotSum, "patch -> app.go")
+	}
+
+	// FileTool drives compaction ReadFiles/ModifiedFiles without hardcoding tool names.
+	rec, err := rt.Compact(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if len(rec.ReadFiles) != 1 || rec.ReadFiles[0] != "ref.go" {
+		t.Fatalf("ReadFiles = %v, want [ref.go]", rec.ReadFiles)
+	}
+	if len(rec.ModifiedFiles) != 1 || rec.ModifiedFiles[0] != "app.go" {
+		t.Fatalf("ModifiedFiles = %v, want [app.go]", rec.ModifiedFiles)
+	}
+}

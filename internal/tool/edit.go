@@ -31,6 +31,17 @@ func NewEditTool(cwd string, locker *fileLocker) *EditTool {
 }
 
 func (t *EditTool) Name() string { return "edit" }
+func (t *EditTool) FileOps(args map[string]any) FileOp {
+	if p, _ := args["path"].(string); p != "" {
+		return FileOp{Modified: []string{p}}
+	}
+	return FileOp{}
+}
+
+func (t *EditTool) SummarizeArgs(args map[string]any) string {
+	p, _ := args["path"].(string)
+	return p
+}
 func (t *EditTool) PromptSnippet() string {
 	return "Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
 }

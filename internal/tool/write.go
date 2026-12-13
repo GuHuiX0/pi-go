@@ -28,6 +28,18 @@ func NewWriteTool(cwd string, locker *fileLocker) *WriteTool {
 
 func (t *WriteTool) Name() string          { return "write" }
 func (t *WriteTool) PromptSnippet() string { return "Create or overwrite files" }
+
+func (t *WriteTool) FileOps(args map[string]any) FileOp {
+	if p, _ := args["path"].(string); p != "" {
+		return FileOp{Modified: []string{p}}
+	}
+	return FileOp{}
+}
+
+func (t *WriteTool) SummarizeArgs(args map[string]any) string {
+	p, _ := args["path"].(string)
+	return p
+}
 func (t *WriteTool) PromptGuidelines() []string {
 	return []string{"Use write only for new files or complete rewrites."}
 }

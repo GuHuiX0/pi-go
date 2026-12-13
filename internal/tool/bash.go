@@ -114,6 +114,16 @@ func (t *BashTool) ResolvedShell() (ResolvedShell, error) {
 }
 
 func (t *BashTool) Name() string { return "bash" }
+
+func (t *BashTool) SummarizeArgs(args map[string]any) string {
+	cmd, _ := args["command"].(string)
+	cmd = strings.Join(strings.Fields(cmd), " ")
+	runes := []rune(cmd)
+	if len(runes) <= 90 {
+		return cmd
+	}
+	return string(runes[:87]) + "..."
+}
 func (t *BashTool) PromptSnippet() string {
 	return "Execute bash commands (ls, rg, find, git, tests, etc.)"
 }

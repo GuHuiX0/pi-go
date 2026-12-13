@@ -1206,9 +1206,13 @@ func (m *tuiModel) refreshViewport() {
 func (m *tuiModel) renderTranscript() string {
 	contentWidth := max(24, m.width-2)
 	if len(m.items) == 0 {
+		toolsLine := "Tools: (none)"
+		if names := m.rt.ToolNames(); len(names) > 0 {
+			toolsLine = "Tools: " + strings.Join(names, ", ")
+		}
 		welcome := strings.Join([]string{
 			m.styles.heading.Render("pi-go · minimal Gemini coding agent"),
-			m.styles.dim.Render("Tools: read, write, edit, bash"),
+			m.styles.dim.Render(toolsLine),
 			m.styles.dim.Render("Type a prompt, /help for commands, or !<cmd> to run bash."),
 		}, "\n")
 		return "\n" + m.styles.itemPad.Render(welcome)
@@ -1297,7 +1301,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 		header := fmt.Sprintf("%s %s %s",
 			status,
 			m.styles.toolName.Render(toolName),
-			m.styles.toolArg.Render(formatToolCallArg(it.toolCall)),
+			m.styles.toolArg.Render(m.rt.SummarizeToolCall(it.toolCall)),
 		)
 		var body string
 		switch {
@@ -1308,7 +1312,7 @@ func (m *tuiModel) renderItem(it chatItem, width int) string {
 				body = m.styles.diffDel.Render(wrapLine(strings.TrimSpace(it.toolOutput), max(20, width-6)))
 			} else {
 				maxLines := 10
-				if toolName == "read" && !m.expandTools {
+				if m.rt.IsReadOnlyTool(toolName) && !m.expandTools {
 					maxLines = 6
 				}
 				body = m.styles.renderSnippet(it.toolOutput, maxLines, m.expandTools)

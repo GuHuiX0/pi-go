@@ -37,6 +37,24 @@ type ReadOnlyTool interface {
 	ReadOnly() bool
 }
 
+// FileOp reports workspace paths read or modified by a single tool invocation.
+type FileOp struct {
+	Read     []string
+	Modified []string
+}
+
+// FileTool may be implemented by tools that read or modify workspace files so compaction
+// checkpoints can track touched files without hardcoding tool names.
+type FileTool interface {
+	FileOps(args map[string]any) FileOp
+}
+
+// ArgSummarizer may be implemented by tools to return a concise 1-line summary of call arguments
+// for display in the UI.
+type ArgSummarizer interface {
+	SummarizeArgs(args map[string]any) string
+}
+
 // Registry stores tools in deterministic registration order.
 type Registry struct {
 	order []string
@@ -82,6 +100,37 @@ func (r *Registry) IsReadOnly(name string) bool {
 	}
 	ro, ok := t.(ReadOnlyTool)
 	return ok && ro.ReadOnly()
+}
+
+// FileOps returns the workspace paths read or modified by a tool call if the tool implements FileTool.
+func (r *Registry) FileOps(name string, args map[string]any) FileOp {
+	t, ok := r.tools[name]
+	if !ok {
+		return FileOp{}
+	}
+	ft, ok := t.(FileTool)
+	if !ok {
+		return FileOp{}
+	}
+	return ft.FileOps(args)
+}
+
+// SummarizeArgs returns a concise 1-line argument summary if the tool implements ArgSummarizer.
+func (r *Registry) SummarizeArgs(name string, args map[string]any) (string, bool) {
+	t, ok := r.tools[name]
+	if !ok {
+		return "", false
+	}
+	as, ok := t.(ArgSummarizer)
+	if !ok {
+		return "", false
+	}
+	return as.SummarizeArgs(args), true
+}
+
+// Names returns all registered tool names in registration order.
+func (r *Registry) Names() []string {
+	return append([]string(nil), r.order...)
 }
 
 // All returns all registered tools in registration order.

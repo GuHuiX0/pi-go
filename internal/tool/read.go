@@ -29,6 +29,28 @@ func NewReadTool(cwd string) *ReadTool {
 func (t *ReadTool) Name() string          { return "read" }
 func (t *ReadTool) ReadOnly() bool        { return true }
 func (t *ReadTool) PromptSnippet() string { return "Read file contents" }
+
+func (t *ReadTool) FileOps(args map[string]any) FileOp {
+	if p, _ := args["path"].(string); p != "" {
+		return FileOp{Read: []string{p}}
+	}
+	return FileOp{}
+}
+
+func (t *ReadTool) SummarizeArgs(args map[string]any) string {
+	p, _ := args["path"].(string)
+	var extra []string
+	if v, ok := args["offset"]; ok {
+		extra = append(extra, fmt.Sprintf("offset=%v", v))
+	}
+	if v, ok := args["limit"]; ok {
+		extra = append(extra, fmt.Sprintf("limit=%v", v))
+	}
+	if len(extra) > 0 {
+		return fmt.Sprintf("%s (%s)", p, strings.Join(extra, ", "))
+	}
+	return p
+}
 func (t *ReadTool) PromptGuidelines() []string {
 	return []string{"Use read to examine files instead of cat or sed."}
 }

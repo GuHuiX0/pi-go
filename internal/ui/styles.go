@@ -1,12 +1,10 @@
 package ui
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"google.golang.org/genai"
 )
 
 type themeStyles struct {
@@ -176,38 +174,6 @@ func formatTokens(n int) string {
 		return fmt.Sprintf("%.1fk", float64(n)/1_000)
 	default:
 		return fmt.Sprintf("%d", n)
-	}
-}
-
-// formatToolCallArg extracts a concise 1-line argument summary for a FunctionCall header.
-func formatToolCallArg(call *genai.FunctionCall) string {
-	if call == nil {
-		return ""
-	}
-	m := call.Args
-	switch call.Name {
-	case "read":
-		p, _ := m["path"].(string)
-		var extra []string
-		if v, ok := m["offset"]; ok {
-			extra = append(extra, fmt.Sprintf("offset=%v", v))
-		}
-		if v, ok := m["limit"]; ok {
-			extra = append(extra, fmt.Sprintf("limit=%v", v))
-		}
-		if len(extra) > 0 {
-			return fmt.Sprintf("%s (%s)", p, strings.Join(extra, ", "))
-		}
-		return p
-	case "write", "edit":
-		p, _ := m["path"].(string)
-		return p
-	case "bash":
-		cmd, _ := m["command"].(string)
-		return truncateOneLine(cmd, 90)
-	default:
-		b, _ := json.Marshal(m)
-		return truncateOneLine(string(b), 80)
 	}
 }
 

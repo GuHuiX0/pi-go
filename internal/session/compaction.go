@@ -19,11 +19,15 @@ const (
 	summaryToolMaxChars     = 2_000
 )
 
+// FileOpExtractor inspects a model FunctionCall and reports workspace file paths read or modified.
+type FileOpExtractor func(call *genai.FunctionCall) (readPaths, modifiedPaths []string)
+
 // CompactionConfig controls automatic and manual context compaction.
 type CompactionConfig struct {
 	Enabled          bool
 	ReserveTokens    int
 	KeepRecentTokens int
+	FileOps          FileOpExtractor
 }
 
 // DefaultCompactionConfig returns standard compaction thresholds.
@@ -235,7 +239,7 @@ func PrepareCompaction(entries []Entry, cfg CompactionConfig) CompactionPlan {
 
 	toSummarize := active[:cutIdx]
 	firstKeptID := active[cutIdx].ID
-	readFiles, modifiedFiles := collectFileOps(toSummarize, prevComp)
+	readFiles, modifiedFiles := collectFileOps(toSummarize, prevComp, cfg.FileOps)
 
 	return CompactionPlan{
 		ToSummarize:   toSummarize,
@@ -281,7 +285,7 @@ func estimateEntryTokens(e Entry) int {
 	return 0
 }
 
-func collectFileOps(entries []Entry, prev *CompactionRecord) (readFiles []string, modifiedFiles []string) {
+func collectFileOps(entries []Entry, prev *CompactionRecord, extract FileOpExtractor) (readFiles []string, modifiedFiles []string) {
 	readSet := make(map[string]struct{})
 	modSet := make(map[string]struct{})
 
@@ -294,20 +298,23 @@ func collectFileOps(entries []Entry, prev *CompactionRecord) (readFiles []string
 		}
 	}
 
-	for _, e := range entries {
-		if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel {
-			continue
-		}
-		for _, call := range llm.ContentFunctionCalls(e.Content) {
-			path, _ := call.Args["path"].(string)
-			if path == "" {
+	if extract != nil {
+		for _, e := range entries {
+			if e.Type != EntryContent || e.Content == nil || e.Content.Role != genai.RoleModel {
 				continue
 			}
-			switch call.Name {
-			case "read":
-				readSet[path] = struct{}{}
-			case "write", "edit":
-				modSet[path] = struct{}{}
+			for _, call := range llm.ContentFunctionCalls(e.Content) {
+				rPaths, mPaths := extract(call)
+				for _, p := range rPaths {
+					if p != "" {
+						readSet[p] = struct{}{}
+					}
+				}
+				for _, p := range mPaths {
+					if p != "" {
+						modSet[p] = struct{}{}
+					}
+				}
 			}
 		}
 	}

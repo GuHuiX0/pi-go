@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -220,6 +221,42 @@ func (r *Runtime) Store() *session.Store {
 
 func (r *Runtime) CWD() string        { return r.cwd }
 func (r *Runtime) SessionDir() string { return r.sessionDir }
+
+// ToolNames returns the names of all registered tools in deterministic order.
+func (r *Runtime) ToolNames() []string {
+	if r.tools == nil {
+		return nil
+	}
+	return r.tools.Names()
+}
+
+// IsReadOnlyTool reports whether name refers to a registered read-only tool.
+func (r *Runtime) IsReadOnlyTool(name string) bool {
+	return r.tools != nil && r.tools.IsReadOnly(name)
+}
+
+// SummarizeToolCall returns a concise 1-line summary of call's arguments using the tool's
+// optional ArgSummarizer interface, falling back to compact JSON.
+func (r *Runtime) SummarizeToolCall(call *genai.FunctionCall) string {
+	if call == nil {
+		return ""
+	}
+	if r.tools != nil {
+		if s, ok := r.tools.SummarizeArgs(call.Name, call.Args); ok {
+			return s
+		}
+	}
+	if len(call.Args) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(call.Args)
+	s := strings.Join(strings.Fields(string(b)), " ")
+	runes := []rune(s)
+	if len(runes) <= 80 {
+		return s
+	}
+	return string(runes[:77]) + "..."
+}
 
 func (r *Runtime) Model() string {
 	r.mu.RLock()
@@ -780,7 +817,17 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 	r.mu.RUnlock()
 
 	send(Event{Kind: EventCompactionStart, Reason: reason})
-	rec, err := session.Compact(ctx, r.stream, model, store.Entries(), r.compaction, custom)
+	compCfg := r.compaction
+	if compCfg.FileOps == nil && r.tools != nil {
+		compCfg.FileOps = func(call *genai.FunctionCall) (readPaths, modifiedPaths []string) {
+			if call == nil {
+				return nil, nil
+			}
+			op := r.tools.FileOps(call.Name, call.Args)
+			return op.Read, op.Modified
+		}
+	}
+	rec, err := session.Compact(ctx, r.stream, model, store.Entries(), compCfg, custom)
 	if err != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
