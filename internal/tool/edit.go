@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -180,7 +179,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 	body := strings.TrimPrefix(rawStr, utf8BOM)
 
 	normalized := normalizeToLF(body)
-	newNormalized, replacements, err := applyEditsToNormalized(normalized, edits, path)
+	_, replacements, err := applyEditsToNormalized(normalized, edits, path)
 	if err != nil {
 		return Result{}, err
 	}
@@ -197,7 +196,7 @@ func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		return Result{}, err
 	}
 
-	diffText := generateDisplayDiff(normalized, newNormalized, 3)
+	diffText := generateDisplayDiffForReplacements(normalized, replacements, 3)
 	return Result{
 		Output: fmt.Sprintf("Successfully edited %s (%d edit(s) applied).", path, len(edits)),
 		Diff:   diffText,
@@ -364,7 +363,8 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 	for i, e := range normEdits {
 		// Try exact matching per edit first so one fuzzy edit never weakens other edits in the batch.
 		if idx := strings.Index(content, e.OldText); idx != -1 {
-			if count := strings.Count(content, e.OldText); count > 1 {
+			if strings.Index(content[idx+len(e.OldText):], e.OldText) != -1 {
+				count := strings.Count(content, e.OldText)
 				if len(normEdits) == 1 {
 					return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
 				}
@@ -398,7 +398,8 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 			}
 			return "", nil, fmt.Errorf("could not find edits[%d].oldText in %s", i, path)
 		}
-		if count := strings.Count(fIdx.text, needle); count > 1 {
+		if strings.Index(fIdx.text[idx+len(needle):], needle) != -1 {
+			count := strings.Count(fIdx.text, needle)
 			if len(normEdits) == 1 {
 				return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
 			}
@@ -494,146 +495,4 @@ func detectLineEndingAt(content string, offset int) string {
 		return "\r\n"
 	}
 	return "\n"
-}
-
-// --- Clean line-level diff formatter (zero external dependencies) ---
-
-type diffOpKind int
-
-const (
-	diffEqual diffOpKind = iota
-	diffDelete
-	diffInsert
-)
-
-type diffLine struct {
-	kind   diffOpKind
-	oldNum int
-	newNum int
-	text   string
-}
-
-func generateDisplayDiff(oldContent, newContent string, contextLines int) string {
-	oldLines := splitLinesForCounting(oldContent)
-	newLines := splitLinesForCounting(newContent)
-
-	// Trim identical prefix & suffix to keep DP matrix tiny even on large files.
-	prefix := 0
-	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
-		prefix++
-	}
-	oldEnd := len(oldLines)
-	newEnd := len(newLines)
-	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
-		oldEnd--
-		newEnd--
-	}
-
-	var ops []diffLine
-	for i := 0; i < prefix; i++ {
-		ops = append(ops, diffLine{kind: diffEqual, oldNum: i + 1, newNum: i + 1, text: oldLines[i]})
-	}
-
-	midOld := oldLines[prefix:oldEnd]
-	midNew := newLines[prefix:newEnd]
-	// Fall back to direct delete+insert if middle section is huge (>2000x2000) to stay O(1) memory.
-	if len(midOld)*len(midNew) > 4_000_000 {
-		for i, l := range midOld {
-			ops = append(ops, diffLine{kind: diffDelete, oldNum: prefix + i + 1, text: l})
-		}
-		for i, l := range midNew {
-			ops = append(ops, diffLine{kind: diffInsert, newNum: prefix + i + 1, text: l})
-		}
-	} else {
-		ops = append(ops, lcsDiff(midOld, midNew, prefix+1, prefix+1)...)
-	}
-
-	for i := 0; i < len(oldLines)-oldEnd; i++ {
-		ops = append(ops, diffLine{
-			kind:   diffEqual,
-			oldNum: oldEnd + i + 1,
-			newNum: newEnd + i + 1,
-			text:   oldLines[oldEnd+i],
-		})
-	}
-
-	return formatDiffWithContext(ops, max(len(oldLines), len(newLines)), contextLines)
-}
-
-func lcsDiff(a, b []string, oldStart, newStart int) []diffLine {
-	m, n := len(a), len(b)
-	dp := make([][]int, m+1)
-	for i := range dp {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
-		}
-	}
-
-	var out []diffLine
-	i, j := 0, 0
-	for i < m || j < n {
-		switch {
-		case i < m && j < n && a[i] == b[j]:
-			out = append(out, diffLine{kind: diffEqual, oldNum: oldStart + i, newNum: newStart + j, text: a[i]})
-			i++
-			j++
-		case i < m && (j == n || dp[i+1][j] >= dp[i][j+1]):
-			out = append(out, diffLine{kind: diffDelete, oldNum: oldStart + i, text: a[i]})
-			i++
-		default:
-			out = append(out, diffLine{kind: diffInsert, newNum: newStart + j, text: b[j]})
-			j++
-		}
-	}
-	return out
-}
-
-func formatDiffWithContext(ops []diffLine, maxLineNum, ctxLines int) string {
-	keep := make([]bool, len(ops))
-	for i, op := range ops {
-		if op.kind != diffEqual {
-			lo := max(0, i-ctxLines)
-			hi := min(len(ops)-1, i+ctxLines)
-			for k := lo; k <= hi; k++ {
-				keep[k] = true
-			}
-		}
-	}
-
-	width := len(strconv.Itoa(max(1, maxLineNum)))
-	var lines []string
-	skipping := false
-	seenAny := false
-
-	for i, op := range ops {
-		if !keep[i] {
-			if seenAny && !skipping {
-				skipping = true
-			}
-			continue
-		}
-		if skipping {
-			lines = append(lines, fmt.Sprintf(" %*s ...", width, ""))
-			skipping = false
-		}
-		seenAny = true
-		switch op.kind {
-		case diffEqual:
-			lines = append(lines, fmt.Sprintf(" %*d %s", width, op.oldNum, op.text))
-		case diffDelete:
-			lines = append(lines, fmt.Sprintf("-%*d %s", width, op.oldNum, op.text))
-		case diffInsert:
-			lines = append(lines, fmt.Sprintf("+%*d %s", width, op.newNum, op.text))
-		}
-	}
-	return strings.Join(lines, "\n")
 }

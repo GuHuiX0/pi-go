@@ -21,7 +21,37 @@ const (
 	windowsEnvCommandRunner  = `: "${PI_BASH_COMMAND?pi: missing PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"`
 	bashTailBufferBytes      = 256 * 1024 // rolling tail window kept in RAM (>5x DefaultMaxBytes)
 	bashStreamUpdateInterval = 100 * time.Millisecond
+	bashSpillMaxAge          = 7 * 24 * time.Hour
 )
+
+var spillPruneOnce sync.Once
+
+func createBashSpillFile() (*os.File, error) {
+	dir := filepath.Join(os.TempDir(), "pi-go-bash")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	spillPruneOnce.Do(func() {
+		go pruneOldSpillFiles(dir, bashSpillMaxAge)
+	})
+	return os.CreateTemp(dir, "bash-*.log")
+}
+
+func pruneOldSpillFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".log") {
+			continue
+		}
+		if info, err := de.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, de.Name()))
+		}
+	}
+}
 
 // bashWaitDelay limits how long cmd.Wait waits for inherited stdio pipes after
 // the shell process exits (e.g. when a command spawns a background daemon).
@@ -467,9 +497,12 @@ func (s *streamingBuffer) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		emitSnap string
+		emitFn   func(string)
+	)
 
+	s.mu.Lock()
 	s.totalBytes += len(p)
 	s.newlines += bytes.Count(p, []byte{'\n'})
 	s.lastByte = p[len(p)-1]
@@ -478,7 +511,7 @@ func (s *streamingBuffer) Write(p []byte) (int, error) {
 	// Since tailCap > maxBytes, s.tail still holds 100% of prior bytes on first trigger.
 	needSpill := s.totalBytes > s.maxBytes || s.lineCountLocked() > s.maxLines
 	if needSpill && !s.spilled && s.spillErr == nil {
-		f, err := os.CreateTemp("", "pi-go-bash-*.log")
+		f, err := createBashSpillFile()
 		if err != nil {
 			s.spillErr = err
 		} else {
@@ -517,8 +550,13 @@ func (s *streamingBuffer) Write(p []byte) (int, error) {
 	if s.onUpdate != nil && time.Since(s.lastUpdate) >= bashStreamUpdateInterval {
 		s.lastUpdate = time.Now()
 		s.dirty = false
-		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
-		s.onUpdate(snap)
+		emitSnap = tailSnippetBytes(s.tail, 40, 8*1024)
+		emitFn = s.onUpdate
+	}
+	s.mu.Unlock()
+
+	if emitFn != nil {
+		emitFn(emitSnap)
 	}
 	return len(p), nil
 }
@@ -545,12 +583,15 @@ func (s *streamingBuffer) Close() {
 }
 
 func (s *streamingBuffer) Finish() (tail string, spillPath string) {
+	var (
+		emitSnap string
+		emitFn   func(string)
+	)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.onUpdate != nil && s.dirty {
 		s.dirty = false
-		snap := TruncateTail(string(s.tail), 40, 8*1024).Content
-		s.onUpdate(snap)
+		emitSnap = tailSnippetBytes(s.tail, 40, 8*1024)
+		emitFn = s.onUpdate
 	}
 	if s.spillFile != nil {
 		if err := s.spillFile.Close(); err != nil {
@@ -560,7 +601,61 @@ func (s *streamingBuffer) Finish() (tail string, spillPath string) {
 			s.spillFile = nil
 		}
 	}
-	return string(s.tail), s.spillPath
+	tail = string(s.tail)
+	spillPath = s.spillPath
+	s.mu.Unlock()
+
+	if emitFn != nil {
+		emitFn(emitSnap)
+	}
+	return tail, spillPath
+}
+
+// tailSnippetBytes scans backwards at most maxBytes / maxLines from the end of b
+// without allocating a full-buffer string or splitting all lines.
+func tailSnippetBytes(b []byte, maxLines, maxBytes int) string {
+	end := len(b)
+	if end == 0 {
+		return ""
+	}
+	if b[end-1] == '\n' {
+		end--
+	}
+	if end == 0 {
+		return ""
+	}
+	minStart := 0
+	if maxBytes > 0 && end > maxBytes {
+		minStart = end - maxBytes
+	}
+	lines := 0
+	pos := end
+	start := end
+	for pos > minStart && lines < maxLines {
+		nl := bytes.LastIndexByte(b[minStart:pos], '\n')
+		var lineStart int
+		if nl == -1 {
+			lineStart = minStart
+		} else {
+			lineStart = minStart + nl + 1
+		}
+		if end-lineStart > maxBytes {
+			if lines == 0 {
+				return string(trimLeadingPartialUTF8(b[minStart:end]))
+			}
+			break
+		}
+		start = lineStart
+		lines++
+		if nl == -1 {
+			break
+		}
+		pos = lineStart - 1
+	}
+	if start == end {
+		return string(trimLeadingPartialUTF8(b[minStart:end]))
+	}
+	return string(trimLeadingPartialUTF8(b[start:end]))
 }
 
 func trimLeadingPartialUTF8(b []byte) []byte {

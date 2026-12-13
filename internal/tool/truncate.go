@@ -42,7 +42,8 @@ func splitLinesForCounting(content string) []string {
 	return lines
 }
 
-// TruncateTail keeps the trailing lines up to maxLines or maxBytes (whichever hits first).
+// TruncateTail keeps the trailing lines up to maxLines or maxBytes (whichever hits first)
+// using a reverse scan without splitting the entire input string.
 func TruncateTail(content string, maxLines, maxBytes int) TruncationResult {
 	if maxLines <= 0 {
 		maxLines = DefaultMaxLines
@@ -52,8 +53,13 @@ func TruncateTail(content string, maxLines, maxBytes int) TruncationResult {
 	}
 
 	totalBytes := len(content)
-	lines := splitLinesForCounting(content)
-	totalLines := len(lines)
+	totalLines := 0
+	if totalBytes > 0 {
+		totalLines = strings.Count(content, "\n")
+		if content[totalBytes-1] != '\n' {
+			totalLines++
+		}
+	}
 
 	if totalLines <= maxLines && totalBytes <= maxBytes {
 		return TruncationResult{
@@ -67,42 +73,65 @@ func TruncateTail(content string, maxLines, maxBytes int) TruncationResult {
 		}
 	}
 
-	rev := make([]string, 0, min(len(lines), maxLines))
+	end := totalBytes
+	if end > 0 && content[end-1] == '\n' {
+		end--
+	}
+
+	outLines := 0
 	outBytes := 0
 	truncatedBy := "lines"
 	lastLinePartial := false
+	start := end
+	cursor := end
 
-	for i := len(lines) - 1; i >= 0 && len(rev) < maxLines; i-- {
-		line := lines[i]
-		lineBytes := len(line)
-		if len(rev) > 0 {
-			lineBytes++ // '\n'
+	for cursor >= 0 && outLines < maxLines {
+		nl := -1
+		if cursor > 0 {
+			nl = strings.LastIndexByte(content[:cursor], '\n')
 		}
-		if outBytes+lineBytes > maxBytes {
+		lineStart := nl + 1
+		lineBytes := cursor - lineStart
+		addBytes := lineBytes
+		if outLines > 0 {
+			addBytes++ // '\n'
+		}
+		if outBytes+addBytes > maxBytes {
 			truncatedBy = "bytes"
-			if len(rev) == 0 {
-				rev = append(rev, tailBytesUTF8(line, maxBytes))
-				lastLinePartial = true
+			if outLines == 0 {
+				partial := tailBytesUTF8(content[lineStart:cursor], maxBytes)
+				return TruncationResult{
+					Content:         partial,
+					Truncated:       true,
+					TruncatedBy:     "bytes",
+					TotalLines:      totalLines,
+					TotalBytes:      totalBytes,
+					OutputLines:     1,
+					OutputBytes:     len(partial),
+					LastLinePartial: true,
+					MaxLines:        maxLines,
+					MaxBytes:        maxBytes,
+				}
 			}
 			break
 		}
-		rev = append(rev, line)
-		outBytes += lineBytes
+		start = lineStart
+		outLines++
+		outBytes += addBytes
+		if nl < 0 {
+			break
+		}
+		cursor = nl
 	}
 
-	// Reverse into chronological order.
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-
-	joined := strings.Join(rev, "\n")
+	joined := content[start:end]
 	return TruncationResult{
 		Content:         joined,
 		Truncated:       true,
 		TruncatedBy:     truncatedBy,
 		TotalLines:      totalLines,
 		TotalBytes:      totalBytes,
-		OutputLines:     len(rev),
+		OutputLines:     outLines,
 		OutputBytes:     len(joined),
 		LastLinePartial: lastLinePartial,
 		MaxLines:        maxLines,

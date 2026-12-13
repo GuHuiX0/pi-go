@@ -453,3 +453,37 @@ func TestEditFuzzyPerEditPreservesUntouchedLineBytes(t *testing.T) {
 		t.Fatalf("unexpected mixed batch output:\ngot:  %q\nwant: %q", string(gotMixed), wantMixed)
 	}
 }
+
+func TestAnchoredDiffLargeFileDisjointEditsAndByteTruncateTail(t *testing.T) {
+	// 1. Anchored diff on a 2,000-line file with disjoint edits near top and bottom
+	// must produce exact line numbers and a separator without quadratic DP work.
+	var sb strings.Builder
+	for i := 1; i <= 2000; i++ {
+		sb.WriteString("line-" + string(rune('0'+(i/1000)%10)) + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10)) + "\n")
+	}
+	content := sb.String()
+	_, reps, err := applyEditsToNormalized(content, []textEdit{
+		{OldText: "line-0050", NewText: "FIFTY-A\nFIFTY-B"},
+		{OldText: "line-1950", NewText: "NINETEEN-FIFTY"},
+	}, "big.txt")
+	if err != nil {
+		t.Fatalf("applyEditsToNormalized: %v", err)
+	}
+	diff := generateDisplayDiffForReplacements(content, reps, 3)
+	for _, want := range []string{"-  50 line-0050", "+  50 FIFTY-A", "+  51 FIFTY-B", " ...", "-1950 line-1950", "+1951 NINETEEN-FIFTY"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("expected %q in anchored diff:\n%s", want, diff)
+		}
+	}
+
+	// 2. TruncateTail reverse-scan matches exact UTF-8 byte truncation and single oversized line behavior.
+	res := TruncateTail("first\nsecond\nthird\n", 2, 100)
+	if !res.Truncated || res.Content != "second\nthird" || res.TotalLines != 3 || res.OutputLines != 2 {
+		t.Fatalf("unexpected TruncateTail lines result: %+v", res)
+	}
+	bigLine := strings.Repeat("中文", 20) // 120 bytes
+	resBytes := TruncateTail(bigLine, 10, 10)
+	if !resBytes.Truncated || !resBytes.LastLinePartial || !utf8.ValidString(resBytes.Content) || len(resBytes.Content) > 10 {
+		t.Fatalf("unexpected TruncateTail single oversized line: %+v", resBytes)
+	}
+}
