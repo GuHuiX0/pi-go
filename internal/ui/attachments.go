@@ -11,6 +11,7 @@ import (
 	"google.golang.org/genai"
 
 	"pi-go/internal/fsutil"
+	"pi-go/internal/session"
 )
 
 const maxInlineImageBytes = 15 * 1024 * 1024
@@ -140,6 +141,31 @@ func inlineImageLabelsFromContent(c *genai.Content) []string {
 				mime = "application/octet-stream"
 			}
 			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
+		}
+	}
+	return out
+}
+
+// inlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
+// parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
+func inlineImageLabelsFromEntry(e session.Entry) []string {
+	if e.Content == nil {
+		return nil
+	}
+	var out []string
+	for i, p := range e.Content.Parts {
+		if p != nil && p.InlineData != nil {
+			mime := p.InlineData.MIMEType
+			if mime == "" {
+				mime = "application/octet-stream"
+			}
+			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
+		} else if ref, ok := e.BlobRefs[i]; ok {
+			mime := ref.MIMEType
+			if mime == "" {
+				mime = "application/octet-stream"
+			}
+			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(ref.Size))))
 		}
 	}
 	return out

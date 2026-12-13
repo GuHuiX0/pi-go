@@ -58,7 +58,8 @@ func FormatCompactionContextMessage(c CompactionRecord) string {
 	return sb.String()
 }
 
-// EstimateContentTokens conservatively estimates tokens for a native *genai.Content (chars / 4).
+// EstimateContentTokens conservatively estimates tokens for a native *genai.Content (chars / 4)
+// without allocating intermediate JSON buffers.
 func EstimateContentTokens(c *genai.Content) int {
 	if c == nil {
 		return 0
@@ -77,15 +78,11 @@ func EstimateContentTokens(c *genai.Content) int {
 		}
 		if p.FunctionCall != nil {
 			chars += len(p.FunctionCall.Name)
-			if b, err := json.Marshal(p.FunctionCall.Args); err == nil {
-				chars += len(b)
-			}
+			chars += estimateJSONValueChars(p.FunctionCall.Args)
 		}
 		if p.FunctionResponse != nil {
 			chars += len(p.FunctionResponse.Name)
-			if b, err := json.Marshal(p.FunctionResponse.Response); err == nil {
-				chars += len(b)
-			}
+			chars += estimateJSONValueChars(p.FunctionResponse.Response)
 		}
 	}
 	tokens := mediaTokens
@@ -93,6 +90,44 @@ func EstimateContentTokens(c *genai.Content) int {
 		tokens += (chars + 3) / 4
 	}
 	return tokens
+}
+
+// estimateJSONValueChars estimates the marshaled JSON byte length of a map/slice/primitive value
+// with zero heap allocations.
+func estimateJSONValueChars(v any) int {
+	switch x := v.(type) {
+	case nil:
+		return 4 // null
+	case string:
+		return len(x) + 2
+	case bool:
+		if x {
+			return 4
+		}
+		return 5
+	case int, int64, int32, uint, uint64, uint32, float64, float32, json.Number:
+		return 8
+	case map[string]any:
+		n := 2 // {}
+		for k, val := range x {
+			n += len(k) + 4 + estimateJSONValueChars(val) // "k":v,
+		}
+		return n
+	case []any:
+		n := 2 // []
+		for _, elem := range x {
+			n += estimateJSONValueChars(elem) + 1
+		}
+		return n
+	case []string:
+		n := 2
+		for _, s := range x {
+			n += len(s) + 3
+		}
+		return n
+	default:
+		return 16
+	}
 }
 
 // entryModelContextTokens returns the reported context token count for a completed model turn,
@@ -131,8 +166,27 @@ func EstimateContextTokens(entries []Entry) int {
 
 	if lastUsageEntry == -1 {
 		total := 0
-		for _, c := range view.Contents {
-			total += EstimateContentTokens(c)
+		if view.LastCompactionIndex >= 0 {
+			comp := entries[view.LastCompactionIndex].Compaction
+			total += EstimateContentTokens(llm.UserContent(FormatCompactionContextMessage(*comp)))
+			if comp.FirstKeptID != "" {
+				found := false
+				for i := 0; i < view.LastCompactionIndex; i++ {
+					if entries[i].ID == comp.FirstKeptID {
+						found = true
+					}
+					if found {
+						total += estimateEntryTokens(entries[i])
+					}
+				}
+			}
+			for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
+				total += estimateEntryTokens(entries[i])
+			}
+			return total
+		}
+		for _, e := range entries {
+			total += estimateEntryTokens(e)
 		}
 		return total
 	}
@@ -276,7 +330,12 @@ func isValidCutBoundary(e Entry) bool {
 func estimateEntryTokens(e Entry) int {
 	switch e.Type {
 	case EntryContent:
-		return EstimateContentTokens(e.Content)
+		tokens := EstimateContentTokens(e.Content)
+		if len(e.BlobRefs) > 0 {
+			// Unhydrated side-file blobs still contribute media tokens even before disk hydration.
+			tokens += len(e.BlobRefs) * 258
+		}
+		return tokens
 	case EntryBash:
 		if e.Bash != nil && !e.Bash.ExcludeFromContext {
 			return EstimateContentTokens(llm.UserContent(e.Bash.ToLLMText()))
@@ -401,9 +460,11 @@ func serializeEntriesForSummary(entries []Entry) string {
 				if txt := strings.TrimSpace(llm.ContentText(e.Content)); txt != "" {
 					parts = append(parts, "[User]: "+txt)
 				}
-				for _, p := range e.Content.Parts {
+				for i, p := range e.Content.Parts {
 					if p != nil && p.InlineData != nil {
 						parts = append(parts, fmt.Sprintf("[User attached %s]", p.InlineData.MIMEType))
+					} else if ref, ok := e.BlobRefs[i]; ok {
+						parts = append(parts, fmt.Sprintf("[User attached %s]", ref.MIMEType))
 					}
 				}
 			case genai.RoleModel:

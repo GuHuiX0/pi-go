@@ -439,6 +439,10 @@ func CloneContent(c *genai.Content) *genai.Content {
 
 // ClonePart returns a deep copy of p safe to mutate independently.
 func ClonePart(p *genai.Part) *genai.Part {
+	return clonePart(p, true)
+}
+
+func clonePart(p *genai.Part, copyMedia bool) *genai.Part {
 	if p == nil {
 		return nil
 	}
@@ -454,7 +458,7 @@ func ClonePart(p *genai.Part) *genai.Part {
 	}
 	if p.InlineData != nil {
 		blob := *p.InlineData
-		if len(blob.Data) > 0 {
+		if copyMedia && len(blob.Data) > 0 {
 			blob.Data = append([]byte(nil), blob.Data...)
 		}
 		cp.InlineData = &blob
@@ -568,8 +572,9 @@ func cloneAny(v any) any {
 
 // PrepareContentsForAPI merges adjacent same-role turns (e.g. !bash + user prompt),
 // drops unsigned display-only thought summaries while preserving every ThoughtSignature,
-// and synthesizes "interrupted" FunctionResponses for any unanswered FunctionCalls
-// (e.g. from older or abruptly crashed sessions).
+// and synthesizes "interrupted" FunctionResponses for any unanswered FunctionCalls.
+// InlineData.Data byte slices are treated as immutable and shared read-only to avoid
+// repeatedly copying multi-MB image buffers across multi-turn tool loops.
 func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 	var out []*genai.Content
 	for _, c := range in {
@@ -585,7 +590,7 @@ func PrepareContentsForAPI(in []*genai.Content) []*genai.Content {
 			if p.Thought && len(p.ThoughtSignature) == 0 && p.FunctionCall == nil {
 				continue
 			}
-			kept = append(kept, ClonePart(p))
+			kept = append(kept, clonePart(p, false))
 		}
 		if len(kept) == 0 {
 			continue

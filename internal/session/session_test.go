@@ -499,31 +499,22 @@ func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
 		t.Fatalf("blob file contents mismatch")
 	}
 
-	// Open rehydrates native InlineData bytes cleanly and clears BlobRefs.
+	// Open keeps BlobRefs lazily unhydrated in RAM until BuildAPIContents/BuildContext needs active turns,
+	// while still accounting for media tokens accurately in Stats().
 	reopened, err := Open(store.FilePath())
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	entries := reopened.Entries()
-	if len(entries) != 2 || len(entries[0].BlobRefs) != 0 {
-		t.Fatalf("unexpected reopened entries: len=%d blobRefs=%v", len(entries), entries[0].BlobRefs)
+	if len(entries) != 2 || len(entries[0].BlobRefs) != 1 || entries[0].Content.Parts[1].InlineData != nil {
+		t.Fatalf("expected Open to defer blob hydration: len=%d blobRefs=%v inline=%v",
+			len(entries), entries[0].BlobRefs, entries[0].Content.Parts[1].InlineData)
 	}
-	gotBlob := entries[0].Content.Parts[1].InlineData
-	if gotBlob == nil || gotBlob.MIMEType != "image/png" || !bytes.Equal(gotBlob.Data, imgBytes) {
-		t.Fatalf("rehydrated InlineData mismatch: %+v", gotBlob)
-	}
-
-	// BuildAPIContents isolates returned buffers so hook mutations never corrupt Store.
-	apiContents := reopened.BuildAPIContents()
-	if len(apiContents) != 1 || len(apiContents[0].Parts) != 4 { // 2 merged user turns x (text+image)
-		t.Fatalf("unexpected merged API contents: %+v", apiContents)
-	}
-	apiContents[0].Parts[1].InlineData.Data[0] ^= 0xff
-	if !bytes.Equal(reopened.Entries()[0].Content.Parts[1].InlineData.Data, imgBytes) {
-		t.Fatalf("BuildAPIContents aliased Store InlineData bytes")
+	if reopened.Stats().ContextTokens != store.Stats().ContextTokens {
+		t.Fatalf("unhydrated stats mismatch: reopened=%d live=%d", reopened.Stats().ContextTokens, store.Stats().ContextTokens)
 	}
 
-	// Fork into a different session directory copies side-file blobs cleanly.
+	// Fork into a different session directory copies still-unhydrated blobs cleanly.
 	otherDir := filepath.Join(t.TempDir(), "forked")
 	forked, err := reopened.Fork(otherDir)
 	if err != nil {
@@ -533,11 +524,44 @@ func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open forked: %v", err)
 	}
-	if !bytes.Equal(forkedReopened.Entries()[0].Content.Parts[1].InlineData.Data, imgBytes) {
-		t.Fatalf("forked session lost side-file image blob")
+	forkedAPI := forkedReopened.BuildAPIContents()
+	if len(forkedAPI) != 1 || len(forkedAPI[0].Parts) != 4 || !bytes.Equal(forkedAPI[0].Parts[1].InlineData.Data, imgBytes) {
+		t.Fatalf("forked session failed to copy/hydrate side-file image blob")
 	}
 
-	// Missing blob file on disk degrades gracefully to a text placeholder instead of failing Open.
+	// BuildAPIContents lazily hydrates active entries, isolates mutable Text, and shares read-only InlineData.Data.
+	apiContents := reopened.BuildAPIContents()
+	if len(apiContents) != 1 || len(apiContents[0].Parts) != 4 { // 2 merged user turns x (text+image)
+		t.Fatalf("unexpected merged API contents: %+v", apiContents)
+	}
+	if !bytes.Equal(apiContents[0].Parts[1].InlineData.Data, imgBytes) {
+		t.Fatalf("lazily hydrated InlineData mismatch")
+	}
+	apiContents[0].Parts[0].Text = "HOOK_MUTATED_TEXT"
+	if reopened.Entries()[0].Content.Parts[0].Text != "inspect this screenshot" {
+		t.Fatalf("BuildAPIContents aliased mutable Text")
+	}
+
+	// Pre-compaction image blobs must stay unhydrated when BuildAPIContents only needs post-compaction history.
+	if _, err := store.AppendCompaction(CompactionRecord{Summary: "compacted old image", TokensBefore: 600}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendContent(llm.UserContent("after compaction"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	compReopened, err := Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	postCompAPI := compReopened.BuildAPIContents()
+	if len(postCompAPI) != 1 || !strings.Contains(llm.ContentText(postCompAPI[0]), "after compaction") {
+		t.Fatalf("unexpected post-compaction API contents: %+v", postCompAPI)
+	}
+	if compEntries := compReopened.Entries(); len(compEntries[0].BlobRefs) != 1 || compEntries[0].Content.Parts[1].InlineData != nil {
+		t.Fatalf("pre-compaction blob should remain lazily unhydrated in RAM")
+	}
+
+	// Missing blob file on disk degrades gracefully to a text placeholder on hydration instead of failing.
 	if err := os.Remove(filepath.Join(blobsDir, blobEntries[0].Name())); err != nil {
 		t.Fatal(err)
 	}
@@ -545,6 +569,10 @@ func TestStoreSideFileImageBlobsAndSingleCopyAPIContents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open with missing blob failed: %v", err)
 	}
+	// Undo compaction + post-compaction user turn so the missing-blob entry becomes active again.
+	_, _ = degraded.UndoLastTurn()
+	_, _ = degraded.UndoLastTurn()
+	_ = degraded.BuildAPIContents()
 	p1 := degraded.Entries()[0].Content.Parts[1]
 	if p1.InlineData != nil || !strings.Contains(p1.Text, "missing attached image/png") {
 		t.Fatalf("expected missing attachment placeholder, got %+v", p1)

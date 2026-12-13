@@ -414,7 +414,7 @@ func (t *transcript) applyEntry(e session.Entry) {
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
 				t.applyToolResponses(responses, e.ToolDiffs)
 			}
-			t.appendUserContent(e.Content)
+			t.appendUser(llm.ContentText(e.Content), inlineImageLabelsFromEntry(e))
 		case genai.RoleModel:
 			t.appendAssistant(llm.ContentThoughts(e.Content), llm.ContentText(e.Content))
 			for _, call := range llm.ContentFunctionCalls(e.Content) {

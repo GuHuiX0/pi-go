@@ -3,7 +3,6 @@ package session
 import (
 	"bufio"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -88,14 +86,6 @@ type ConfigRecord struct {
 	ThinkingLevel llm.ThinkingLevel `json:"thinking_level,omitempty"`
 }
 
-// BlobRef references an external content-addressed binary attachment (e.g. inline image)
-// stored under <sessionDir>/blobs/<sha256> instead of base64 inside JSONL lines.
-type BlobRef struct {
-	SHA256   string `json:"sha256"`
-	MIMEType string `json:"mime_type"`
-	Size     int    `json:"size"`
-}
-
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
 	Type       EntryType         `json:"type"`
@@ -148,96 +138,16 @@ type ContextView struct {
 
 // Store manages one append-only JSONL session (or an in-memory ephemeral session).
 type Store struct {
-	mu            sync.RWMutex
-	id            string
-	cwd           string
-	filePath      string // empty when in-memory (--no-session)
-	headerSaved   bool
-	createdAt     time.Time
-	entries       []Entry
-	totalUsage    llm.Usage
-	contextTokens int
-}
-
-// DefaultSessionsRoot returns ~/.pi-go/sessions.
-func DefaultSessionsRoot() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".pi-go", "sessions"), nil
-}
-
-// EncodeCWD turns a working directory path into a short, collision-free, filesystem-safe
-// directory name (<slug>-<12-hex-sha256>).
-func EncodeCWD(cwd string) string {
-	canon := canonicalCWD(cwd)
-	sum := sha256.Sum256([]byte(canon))
-	hashHex := hex.EncodeToString(sum[:6])
-
-	slug := sanitizeSlug(cwdSlugBase(canon), 48)
-	if slug == "" {
-		slug = "root"
-	}
-	return slug + "-" + hashHex
-}
-
-func canonicalCWD(cwd string) string {
-	clean := filepath.Clean(cwd)
-	slash := strings.ReplaceAll(clean, "\\", "/")
-	if len(slash) >= 2 && slash[1] == ':' && isASCIIAlpha(slash[0]) {
-		slash = strings.ToLower(slash[:1]) + slash[1:]
-	}
-	return slash
-}
-
-func cwdSlugBase(canon string) string {
-	trimmed := strings.TrimRight(canon, "/")
-	if trimmed == "" {
-		return ""
-	}
-	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
-		trimmed = trimmed[idx+1:]
-	}
-	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.HasSuffix(trimmed, ":") {
-		return ""
-	}
-	return trimmed
-}
-
-func sanitizeSlug(s string, maxLen int) string {
-	var b strings.Builder
-	prevSep := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
-			b.WriteByte(c)
-			prevSep = false
-		} else if !prevSep {
-			b.WriteByte('_')
-			prevSep = true
-		}
-		if b.Len() >= maxLen {
-			break
-		}
-	}
-	return strings.Trim(b.String(), "-._")
-}
-
-func isASCIIAlpha(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-// ResolveSessionDir resolves the directory storing sessions for cwd.
-func ResolveSessionDir(cwd, customDir string) (string, error) {
-	if strings.TrimSpace(customDir) != "" {
-		return filepath.Clean(customDir), nil
-	}
-	root, err := DefaultSessionsRoot()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(root, EncodeCWD(cwd)), nil
+	mu                sync.RWMutex
+	id                string
+	cwd               string
+	filePath          string // empty when in-memory (--no-session)
+	headerSaved       bool
+	createdAt         time.Time
+	entries           []Entry
+	lastCompactionIdx int
+	totalUsage        llm.Usage
+	contextTokens     int
 }
 
 // New creates a fresh persistent session store (file is created lazily on first entry).
@@ -250,23 +160,26 @@ func New(cwd, sessionDir string) (*Store, error) {
 	now := time.Now().UTC()
 	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
 	return &Store{
-		id:        id,
-		cwd:       cwd,
-		filePath:  filepath.Join(dir, filename),
-		createdAt: now,
+		id:                id,
+		cwd:               cwd,
+		filePath:          filepath.Join(dir, filename),
+		createdAt:         now,
+		lastCompactionIdx: -1,
 	}, nil
 }
 
 // NewMemory creates an ephemeral session store that never writes to disk.
 func NewMemory(cwd string) *Store {
 	return &Store{
-		id:        newID(),
-		cwd:       cwd,
-		createdAt: time.Now().UTC(),
+		id:                newID(),
+		cwd:               cwd,
+		createdAt:         time.Now().UTC(),
+		lastCompactionIdx: -1,
 	}
 }
 
-// Open loads an existing JSONL session file.
+// Open loads an existing JSONL session file. Externalized BlobRefs remain unhydrated until
+// active entries are requested by BuildAPIContents or BuildContext.
 func Open(path string) (*Store, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -275,8 +188,9 @@ func Open(path string) (*Store, error) {
 	defer f.Close()
 
 	s := &Store{
-		filePath:    path,
-		headerSaved: true,
+		filePath:          path,
+		headerSaved:       true,
+		lastCompactionIdx: -1,
 	}
 
 	scanner := bufio.NewScanner(f)
@@ -297,7 +211,6 @@ func Open(path string) (*Store, error) {
 			s.createdAt = e.Timestamp
 			continue
 		}
-		hydrateEntryBlobs(path, &e)
 		s.entries = append(s.entries, e)
 	}
 	if err := scanner.Err(); err != nil {
@@ -308,211 +221,6 @@ func Open(path string) (*Store, error) {
 	}
 	s.recomputeStatsLocked()
 	return s, nil
-}
-
-// ContinueLatest opens the most recently updated session for cwd, or creates a new one if none exists.
-func ContinueLatest(cwd, sessionDir string) (*Store, error) {
-	dir, err := ResolveSessionDir(cwd, sessionDir)
-	if err != nil {
-		return New(cwd, sessionDir)
-	}
-	dirEntries, err := os.ReadDir(dir)
-	if err != nil {
-		return New(cwd, sessionDir)
-	}
-	var (
-		newestPath string
-		newestTime time.Time
-	)
-	for _, de := range dirEntries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
-			continue
-		}
-		info, ierr := de.Info()
-		if ierr != nil {
-			continue
-		}
-		if newestPath == "" || info.ModTime().After(newestTime) {
-			newestPath = filepath.Join(dir, de.Name())
-			newestTime = info.ModTime()
-		}
-	}
-	if newestPath == "" {
-		return New(cwd, sessionDir)
-	}
-	return Open(newestPath)
-}
-
-// FindSession locates a session file by path, exact ID, or unique ID prefix.
-func FindSession(cwd, sessionDir, ref string) (string, error) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return "", errors.New("empty session reference")
-	}
-	if info, err := os.Stat(ref); err == nil && !info.IsDir() {
-		return ref, nil
-	}
-
-	list, err := ListSessions(cwd, sessionDir)
-	if err != nil {
-		return "", err
-	}
-	var matches []SessionSummary
-	for _, s := range list {
-		if s.ID == ref {
-			return s.Path, nil
-		}
-		if strings.HasPrefix(s.ID, ref) {
-			matches = append(matches, s)
-		}
-	}
-	if len(matches) == 1 {
-		return matches[0].Path, nil
-	}
-	if len(matches) > 1 {
-		return "", fmt.Errorf("ambiguous session prefix %q (%d matches)", ref, len(matches))
-	}
-	return "", fmt.Errorf("session %q not found", ref)
-}
-
-// ListSessions lists saved sessions for cwd sorted newest-first.
-func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
-	dir, err := ResolveSessionDir(cwd, sessionDir)
-	if err != nil {
-		return nil, err
-	}
-	dirEntries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var out []SessionSummary
-	for _, de := range dirEntries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
-			continue
-		}
-		fullPath := filepath.Join(dir, de.Name())
-		info, err := de.Info()
-		if err != nil {
-			continue
-		}
-		out = append(out, summarizeSessionFile(fullPath, info.Size(), info.ModTime()))
-	}
-
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
-	})
-	return out, nil
-}
-
-const (
-	sessionSummaryFullScanMaxBytes = 128 * 1024
-	sessionSummarySampleBytes      = 64 * 1024
-)
-
-type summaryLine struct {
-	Type      EntryType       `json:"type"`
-	ID        string          `json:"id"`
-	CWD       string          `json:"cwd"`
-	Timestamp time.Time       `json:"timestamp"`
-	Model     string          `json:"model"`
-	Config    *ConfigRecord   `json:"config"`
-	Content   json.RawMessage `json:"content"`
-}
-
-func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
-	var e summaryLine
-	if json.Unmarshal(raw, &e) != nil {
-		return
-	}
-	switch e.Type {
-	case EntryHeader:
-		if e.ID != "" {
-			sum.ID = e.ID
-		}
-		sum.CWD = e.CWD
-		sum.CreatedAt = e.Timestamp
-	case EntryConfig:
-		if e.Config != nil && e.Config.Model != "" {
-			sum.Model = e.Config.Model
-		}
-	case EntryContent:
-		if len(e.Content) == 0 || string(e.Content) == "null" {
-			return
-		}
-		if countMessages {
-			sum.MessageCount++
-		}
-		if e.Model != "" {
-			sum.Model = e.Model
-		}
-		if sum.Preview == "" {
-			var c genai.Content
-			if json.Unmarshal(e.Content, &c) == nil && c.Role == genai.RoleUser && !llm.IsFunctionResponseContent(&c) {
-				txt := strings.Join(strings.Fields(llm.ContentText(&c)), " ")
-				if runes := []rune(txt); len(runes) > 80 {
-					txt = string(runes[:77]) + "..."
-				}
-				sum.Preview = txt
-			}
-		}
-	}
-}
-
-func summarizeSessionFile(path string, fileSize int64, modTime time.Time) SessionSummary {
-	sum := SessionSummary{
-		ID:        strings.TrimSuffix(filepath.Base(path), ".jsonl"),
-		Path:      path,
-		UpdatedAt: modTime,
-		FileSize:  fileSize,
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return sum
-	}
-	defer f.Close()
-
-	if fileSize <= sessionSummaryFullScanMaxBytes {
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
-		for scanner.Scan() {
-			applySummaryLine(&sum, scanner.Bytes(), true)
-		}
-		return sum
-	}
-
-	// Large session file: read head for header + initial user preview, then seek to tail for latest model.
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
-	headBytes := 0
-	for lines := 0; scanner.Scan(); lines++ {
-		raw := scanner.Bytes()
-		headBytes += len(raw) + 1
-		applySummaryLine(&sum, raw, false)
-		if sum.Preview != "" && headBytes >= sessionSummarySampleBytes {
-			break
-		}
-		if lines >= 20 && headBytes >= sessionSummarySampleBytes {
-			break
-		}
-	}
-
-	if offset := fileSize - sessionSummarySampleBytes; offset > 0 {
-		if _, err := f.Seek(offset, io.SeekStart); err == nil {
-			tailScanner := bufio.NewScanner(f)
-			tailScanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
-			// Skip the first partial line landed on by the raw byte seek.
-			if tailScanner.Scan() {
-				for tailScanner.Scan() {
-					applySummaryLine(&sum, tailScanner.Bytes(), false)
-				}
-			}
-		}
-	}
-	return sum
 }
 
 func (s *Store) ID() string       { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
@@ -627,8 +335,9 @@ func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason
 func (s *Store) Fork(sessionDir string) (*Store, error) {
 	s.mu.RLock()
 	cwd := s.cwd
-	persistent := s.filePath != ""
-	origDir := filepath.Dir(s.filePath)
+	srcPath := s.filePath
+	persistent := srcPath != ""
+	origDir := filepath.Dir(srcPath)
 	cloned := make([]Entry, len(s.entries))
 	for i, e := range s.entries {
 		cloned[i] = cloneEntry(e)
@@ -638,10 +347,11 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 	id := newID()
 	now := time.Now().UTC()
 	forked := &Store{
-		id:        id,
-		cwd:       cwd,
-		createdAt: now,
-		entries:   cloned,
+		id:                id,
+		cwd:               cwd,
+		createdAt:         now,
+		entries:           cloned,
+		lastCompactionIdx: -1,
 	}
 	forked.recomputeStatsLocked()
 
@@ -673,7 +383,7 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 		CWD:       forked.cwd,
 		Timestamp: forked.createdAt,
 	}
-	if err := writeSessionFile(forked.filePath, hdr, forked.entries); err != nil {
+	if err := writeSessionFile(srcPath, forked.filePath, hdr, forked.entries); err != nil {
 		return nil, err
 	}
 	forked.headerSaved = true
@@ -716,7 +426,7 @@ func (s *Store) UndoLastTurn() (int, error) {
 			CWD:       s.cwd,
 			Timestamp: s.createdAt,
 		}
-		if err := writeSessionFile(s.filePath, hdr, remaining); err != nil {
+		if err := writeSessionFile(s.filePath, s.filePath, hdr, remaining); err != nil {
 			return 0, err
 		}
 	}
@@ -726,13 +436,13 @@ func (s *Store) UndoLastTurn() (int, error) {
 	return removed, nil
 }
 
-func writeSessionFile(path string, hdr Entry, entries []Entry) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 		return err
 	}
-	return fsutil.AtomicWrite(path, 0o600, ".pi-session-*", func(w io.Writer) error {
+	return fsutil.AtomicWrite(dstPath, 0o600, ".pi-session-*", func(w io.Writer) error {
 		writeLine := func(e Entry) error {
-			b, merr := marshalEntryForDisk(path, e)
+			b, merr := marshalEntryForDisk(srcPath, dstPath, e)
 			if merr != nil {
 				return merr
 			}
@@ -749,114 +459,6 @@ func writeSessionFile(path string, hdr Entry, entries []Entry) error {
 		}
 		return nil
 	})
-}
-
-func hasInlineBlob(c *genai.Content) bool {
-	if c == nil {
-		return false
-	}
-	for _, p := range c.Parts {
-		if p != nil && p.InlineData != nil && len(p.InlineData.Data) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// marshalEntryForDisk externalizes InlineData binary payloads to content-addressed files under
-// <sessionDir>/blobs/<sha256> so JSONL lines remain compact while keeping in-memory entries untouched.
-func marshalEntryForDisk(sessionFilePath string, e Entry) ([]byte, error) {
-	if e.Type != EntryContent || !hasInlineBlob(e.Content) || sessionFilePath == "" {
-		return json.Marshal(e)
-	}
-
-	blobsDir := filepath.Join(filepath.Dir(sessionFilePath), "blobs")
-	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create session blobs dir: %w", err)
-	}
-
-	diskEntry := e
-	partsCopy := make([]*genai.Part, len(e.Content.Parts))
-	refs := make(map[int]BlobRef)
-
-	for i, p := range e.Content.Parts {
-		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
-			partsCopy[i] = p
-			continue
-		}
-		sum := sha256.Sum256(p.InlineData.Data)
-		hashHex := hex.EncodeToString(sum[:])
-		blobPath := filepath.Join(blobsDir, hashHex)
-		if _, err := os.Stat(blobPath); errors.Is(err, os.ErrNotExist) {
-			if werr := fsutil.AtomicWriteFile(blobPath, p.InlineData.Data, 0o600); werr != nil {
-				return nil, fmt.Errorf("write session blob %s: %w", hashHex, werr)
-			}
-		} else if err != nil {
-			return nil, fmt.Errorf("stat session blob %s: %w", hashHex, err)
-		}
-
-		pCopy := *p
-		pCopy.InlineData = nil
-		partsCopy[i] = &pCopy
-		refs[i] = BlobRef{
-			SHA256:   hashHex,
-			MIMEType: p.InlineData.MIMEType,
-			Size:     len(p.InlineData.Data),
-		}
-	}
-
-	diskEntry.Content = &genai.Content{
-		Role:  e.Content.Role,
-		Parts: partsCopy,
-	}
-	diskEntry.BlobRefs = refs
-	return json.Marshal(diskEntry)
-}
-
-func hydrateEntryBlobs(sessionFilePath string, e *Entry) {
-	if e == nil || len(e.BlobRefs) == 0 || e.Content == nil {
-		return
-	}
-	blobsDir := filepath.Join(filepath.Dir(sessionFilePath), "blobs")
-	for idx, ref := range e.BlobRefs {
-		if idx < 0 || idx >= len(e.Content.Parts) {
-			continue
-		}
-		if e.Content.Parts[idx] == nil {
-			e.Content.Parts[idx] = &genai.Part{}
-		}
-		if !isValidSHA256Hex(ref.SHA256) {
-			e.Content.Parts[idx].Text = fmt.Sprintf("[invalid attachment ref %s]", ref.MIMEType)
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(blobsDir, ref.SHA256))
-		if err != nil {
-			mime := ref.MIMEType
-			if mime == "" {
-				mime = "attachment"
-			}
-			e.Content.Parts[idx].Text = fmt.Sprintf("[missing attached %s (%s)]", mime, fsutil.FormatSize(int64(ref.Size)))
-			continue
-		}
-		e.Content.Parts[idx].InlineData = &genai.Blob{
-			MIMEType: ref.MIMEType,
-			Data:     data,
-		}
-	}
-	e.BlobRefs = nil
-}
-
-func isValidSHA256Hex(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
@@ -890,10 +492,7 @@ func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, e
 		Type:      EntryConfig,
 		ID:        newID(),
 		Timestamp: time.Now().UTC(),
-		Config: &ConfigRecord{
-			Model:         model,
-			ThinkingLevel: thinking,
-		},
+		Config:    &ConfigRecord{Model: model, ThinkingLevel: thinking},
 	})
 }
 
@@ -907,6 +506,9 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 		}
 	}
 	s.entries = append(s.entries, e)
+	if e.Type == EntryCompaction && e.Compaction != nil {
+		s.lastCompactionIdx = len(s.entries) - 1
+	}
 	s.applyStatsEntryLocked(e)
 	return cloneEntry(e), nil
 }
@@ -934,11 +536,16 @@ func (s *Store) applyStatsEntryLocked(e Entry) {
 
 func (s *Store) recomputeStatsLocked() {
 	var total llm.Usage
-	for _, e := range s.entries {
+	lastComp := -1
+	for i, e := range s.entries {
 		if e.Type == EntryContent && e.Usage != nil {
 			total.Add(*e.Usage)
 		}
+		if e.Type == EntryCompaction && e.Compaction != nil {
+			lastComp = i
+		}
 	}
+	s.lastCompactionIdx = lastComp
 	s.totalUsage = total
 	s.contextTokens = EstimateContextTokens(s.entries)
 }
@@ -971,7 +578,7 @@ func (s *Store) persistLocked(e Entry) error {
 		s.headerSaved = true
 	}
 
-	b, err := marshalEntryForDisk(s.filePath, e)
+	b, err := marshalEntryForDisk(s.filePath, s.filePath, e)
 	if err != nil {
 		return err
 	}
@@ -1003,17 +610,111 @@ func (s *Store) LastConfig() (model string, thinking llm.ThinkingLevel) {
 	return model, thinking
 }
 
-// BuildAPIContents constructs API-ready []*genai.Content in a single copy pass, avoiding the
-// double deep-copy of calling BuildContext followed by llm.PrepareContentsForAPI.
+// activeEntryIndicesLocked returns the indices of entries active in the current context window
+// (starting at the last compaction's FirstKeptID if compacted, skipping pre-compaction turns).
+func (s *Store) activeEntryIndicesLocked() (keptStart int, compIdx int) {
+	compIdx = s.lastCompactionIdx
+	if compIdx < 0 || compIdx >= len(s.entries) || s.entries[compIdx].Compaction == nil {
+		return 0, -1
+	}
+	firstKeptID := s.entries[compIdx].Compaction.FirstKeptID
+	if firstKeptID == "" {
+		return compIdx + 1, compIdx
+	}
+	for i := compIdx - 1; i >= 0; i-- {
+		if s.entries[i].ID == firstKeptID {
+			return i, compIdx
+		}
+	}
+	return compIdx + 1, compIdx
+}
+
+func (s *Store) needsActiveHydrationLocked() bool {
+	if s.filePath == "" {
+		return false
+	}
+	keptStart, compIdx := s.activeEntryIndicesLocked()
+	if compIdx < 0 {
+		for i := range s.entries {
+			if len(s.entries[i].BlobRefs) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := keptStart; i < len(s.entries); i++ {
+		if i != compIdx && len(s.entries[i].BlobRefs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) ensureActiveBlobsHydrated() {
+	s.mu.RLock()
+	need := s.needsActiveHydrationLocked()
+	s.mu.RUnlock()
+	if !need {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.filePath == "" {
+		return
+	}
+	keptStart, compIdx := s.activeEntryIndicesLocked()
+	for i := keptStart; i < len(s.entries); i++ {
+		if i != compIdx && len(s.entries[i].BlobRefs) > 0 {
+			hydrateEntryBlobs(s.filePath, &s.entries[i])
+		}
+	}
+}
+
+// BuildAPIContents constructs API-ready []*genai.Content starting directly from the latest
+// compaction boundary, lazily hydrating only active inline media blobs and copying mutable
+// fields once (sharing immutable InlineData.Data slices read-only).
 func (s *Store) BuildAPIContents() []*genai.Content {
+	s.ensureActiveBlobsHydrated()
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	view := buildContextFromEntries(s.entries, false)
-	return llm.PrepareContentsForAPI(view.Contents)
+
+	keptStart, compIdx := s.activeEntryIndicesLocked()
+	var active []*genai.Content
+
+	appendActive := func(e Entry) {
+		switch e.Type {
+		case EntryContent:
+			if e.Content != nil {
+				active = append(active, e.Content)
+			}
+		case EntryBash:
+			if e.Bash != nil && !e.Bash.ExcludeFromContext {
+				active = append(active, llm.UserContent(e.Bash.ToLLMText()))
+			}
+		}
+	}
+
+	if compIdx >= 0 {
+		active = append(active, llm.UserContent(FormatCompactionContextMessage(*s.entries[compIdx].Compaction)))
+		for i := keptStart; i < compIdx; i++ {
+			appendActive(s.entries[i])
+		}
+		for i := compIdx + 1; i < len(s.entries); i++ {
+			appendActive(s.entries[i])
+		}
+	} else {
+		for _, e := range s.entries {
+			appendActive(e)
+		}
+	}
+
+	return llm.PrepareContentsForAPI(active)
 }
 
 // BuildContext reconstructs active native []*genai.Content, config, and cumulative usage.
 func (s *Store) BuildContext() ContextView {
+	s.ensureActiveBlobsHydrated()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return buildContextFromEntries(s.entries, true)

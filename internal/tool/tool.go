@@ -57,8 +57,10 @@ type ArgSummarizer interface {
 
 // Registry stores tools in deterministic registration order.
 type Registry struct {
-	order []string
-	tools map[string]Tool
+	mu          sync.RWMutex
+	order       []string
+	tools       map[string]Tool
+	cachedGenAI []*genai.Tool
 }
 
 // NewRegistry creates an empty tool registry.
@@ -79,11 +81,14 @@ func DefaultRegistry(cwd string, shellPath string) *Registry {
 
 // Register adds or replaces a tool by name.
 func (r *Registry) Register(t Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	name := t.Name()
 	if _, exists := r.tools[name]; !exists {
 		r.order = append(r.order, name)
 	}
 	r.tools[name] = t
+	r.cachedGenAI = nil
 }
 
 // Get retrieves a tool by name.
@@ -142,8 +147,25 @@ func (r *Registry) All() []Tool {
 	return out
 }
 
-// GenAITools returns native Gemini tool declarations in registration order.
+// GenAITools returns cached native Gemini tool declarations in registration order.
 func (r *Registry) GenAITools() []*genai.Tool {
+	r.mu.RLock()
+	if r.cachedGenAI != nil {
+		cached := r.cachedGenAI
+		r.mu.RUnlock()
+		return cached
+	}
+	if len(r.order) == 0 {
+		r.mu.RUnlock()
+		return nil
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cachedGenAI != nil {
+		return r.cachedGenAI
+	}
 	if len(r.order) == 0 {
 		return nil
 	}
@@ -156,7 +178,8 @@ func (r *Registry) GenAITools() []*genai.Tool {
 			ParametersJsonSchema: t.Parameters(),
 		})
 	}
-	return []*genai.Tool{{FunctionDeclarations: decls}}
+	r.cachedGenAI = []*genai.Tool{{FunctionDeclarations: decls}}
+	return r.cachedGenAI
 }
 
 // Execute dispatches a tool invocation by name with raw JSON arguments.
