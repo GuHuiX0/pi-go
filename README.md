@@ -14,15 +14,18 @@ internal/
 │   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers, APIError checks
 │   └── models.go            Gemini 2.5 (thinkingBudget) & 3.x (thinkingLevel) configs
 ├── tool/                    Layer 2: Tool interfaces, Registry, truncation, and 4 built-in tools
-│   ├── tool.go              Tool, ReadOnlyTool, FileTool, ArgSummarizer, per-file mutex
-│   ├── truncate.go          Tail line+byte truncation (2000 lines / 50KB)
+│   ├── tool.go              Tool, ReadOnlyTool, FileTool, ArgSummarizer, cached GenAITools, file mutex
+│   ├── truncate.go          Reverse-scan tail line+byte truncation (2000 lines / 50KB)
 │   ├── read.go              Streaming file reader with offset/limit and early stop on large files
 │   ├── write.go             Atomic symlink-preserving file creation/overwrite
-│   ├── edit.go              Per-edit exact/fuzzy replacements, BOM/CRLF preservation, diff
-│   └── bash.go              Pre-resolved cross-platform bash, rolling tail + spill, rg/git probe
-├── session/                 Layer 3: Append-only JSONL persistence, side-file image blobs & compaction
-│   ├── store.go             JSONL store, blobs/<sha256>, -c/--session, /fork, /undo, single-copy API view
-│   └── compaction.go        Token estimation, turn-safe cut points, file tracking, LLM checkpointing
+│   ├── edit.go              Per-edit exact/fuzzy replacements, BOM/CRLF preservation
+│   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
+│   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
+├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
+│   ├── store.go             JSONL store, /fork, /undo, single-copy API context view
+│   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
+│   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, head/tail session summaries
+│   └── compaction.go        Zero-alloc token estimation, turn-safe cut points, file tracking, checkpointing
 ├── agent/                   Layer 4: Core ReAct loop, parallel read-only tools, steering & Hooks
 │   ├── prompt.go            Structured system prompt builder with shell tool hints
 │   └── agent.go             Runtime: streaming turns, steering queue, auto-compaction, !bash escape
