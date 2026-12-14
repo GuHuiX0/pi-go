@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -22,6 +23,7 @@ type preparedInput struct {
 	parsed      app.ParsedInput
 	content     *genai.Content
 	imgRefs     []app.ImageAttachmentRef
+	blobs       []memBlob
 	warnings    []string
 	uploadNames []string
 }
@@ -37,6 +39,7 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
 		var imgLabels []string
 		prep.content, imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
 		prep.imgRefs = app.InlineImageRefsFromContent(prep.content, imgLabels)
+		prep.blobs = extractBlobsWithRefs(prep.content, prep.imgRefs)
 		for i, u := range uploads {
 			name := strings.TrimSpace(u.Name)
 			if name == "" {
@@ -55,12 +58,17 @@ func (s *Server) SubmitInitial(raw string) {
 		return
 	}
 	prep := prepareInput(s.rt.CWD(), raw, nil)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.submitPreparedLocked(prep)
+	_, _ = s.submitPrepared(prep)
 }
 
-func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status string) {
+func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
+	if prep.parsed.Kind == app.InputSlash {
+		return s.submitSlashCommand(prep)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.switching {
 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
 		return false, "busy"
@@ -90,42 +98,6 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
 	}
 
 	switch prep.parsed.Kind {
-	case app.InputSlash:
-		outcome := app.HandleSlashCommand(s.rt, prep.parsed.Command, prep.parsed.Args)
-		switch outcome.Action {
-		case app.ActionQuit:
-			s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
-			return true, "quit"
-		case app.ActionCompact:
-			s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
-				_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
-				return err
-			})
-			return false, "compacting"
-		case app.ActionReloadHistory:
-			s.transcript.loadFromStore(s.rt, s.rt.Store())
-			s.broadcastLocked("snapshot", s.buildSnapshotLocked())
-			if outcome.Notice != "" {
-				s.broadcastLocked("toast", map[string]any{"message": outcome.Notice})
-			}
-			return false, "reloaded"
-		default:
-			if outcome.Err != nil {
-				if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
-					s.broadcastLocked("item_add", map[string]any{"item": *item})
-				}
-			} else if outcome.Notice != "" {
-				if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
-					s.broadcastLocked("item_add", map[string]any{"item": *item})
-				}
-			}
-			if prep.parsed.Command == "rename" && outcome.Err == nil {
-				s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
-			}
-			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
-			return false, "command"
-		}
-
 	case app.InputBashContext:
 		cmd := prep.parsed.Command
 		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
@@ -148,13 +120,119 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
 	}
 }
 
+func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status string) {
+	s.mu.Lock()
+	if s.switching {
+		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
+		s.mu.Unlock()
+		return false, "busy"
+	}
+	if s.running {
+		s.broadcastLocked("toast", map[string]any{
+			"message": "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
+		})
+		s.mu.Unlock()
+		return false, "busy"
+	}
+
+	switch prep.parsed.Command {
+	case "quit", "exit", "q":
+		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
+		s.mu.Unlock()
+		return true, "quit"
+	case "compact":
+		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
+			_, err := s.rt.Compact(ctx, prep.parsed.Args, emit)
+			return err
+		})
+		s.mu.Unlock()
+		return false, "compacting"
+	}
+
+	s.switching = true
+	baseSeq := s.transcript.seq
+	s.mu.Unlock()
+
+	released := false
+	defer func() {
+		if !released {
+			s.mu.Lock()
+			s.switching = false
+			s.mu.Unlock()
+		}
+	}()
+
+	outcome := app.HandleSlashCommand(s.rt, prep.parsed.Command, prep.parsed.Args)
+	switch outcome.Action {
+	case app.ActionQuit:
+		s.mu.Lock()
+		s.switching = false
+		released = true
+		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
+		s.mu.Unlock()
+		return true, "quit"
+	case app.ActionCompact:
+		s.mu.Lock()
+		s.switching = false
+		released = true
+		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
+			_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
+			return err
+		})
+		s.mu.Unlock()
+		return false, "compacting"
+	case app.ActionReloadHistory:
+		var followups []sessionOpFollowup
+		if outcome.Notice != "" {
+			followups = append(followups, sessionOpFollowup{
+				event:   "toast",
+				payload: map[string]any{"message": outcome.Notice},
+			})
+		}
+		s.commitReloadedTranscript(&released, baseSeq, followups)
+		return false, "reloaded"
+	default:
+		var (
+			refreshedMeta bool
+			metaID        string
+			meta          session.SessionMeta
+		)
+		if prep.parsed.Command == "rename" && outcome.Err == nil {
+			metaID, meta = s.loadActiveMeta()
+			refreshedMeta = true
+		}
+		s.mu.Lock()
+		if refreshedMeta {
+			s.activeMetaID = metaID
+			s.activeMeta = meta
+		}
+		if outcome.Err != nil {
+			if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		} else if outcome.Notice != "" {
+			if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
+				s.broadcastLocked("item_add", map[string]any{"item": *item})
+			}
+		}
+		if prep.parsed.Command == "rename" && outcome.Err == nil {
+			s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+		}
+		s.broadcastLocked("stats", s.statsDTOLocked())
+		s.switching = false
+		released = true
+		s.mu.Unlock()
+		return false, "command"
+	}
+}
+
 func (s *Server) startPreparedPromptLocked(prep preparedInput) {
 	for _, w := range prep.warnings {
 		if item := s.transcript.appendNotice(w, true); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 	}
-	s.cacheContentBlobsLocked(prep.content)
+	s.putMemBlobsLocked(prep.blobs)
 	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgRefs); item != nil {
 		s.broadcastLocked("item_add", map[string]any{"item": *item})
 	}
@@ -179,18 +257,120 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
 
 	go func() {
 		defer close(done)
-		err := fn(ctx, func(ev agent.Event) {
-			s.mu.Lock()
-			s.applyAgentEventLocked(ev)
-			s.mu.Unlock()
-		})
+		err := fn(ctx, s.handleAgentEvent)
 		s.mu.Lock()
 		s.finishRunLocked(err)
 		s.mu.Unlock()
 	}()
 }
 
-func (s *Server) applyAgentEventLocked(ev agent.Event) {
+type updateEventPayload struct {
+	ID     string `json:"id"`
+	Output string `json:"output"`
+}
+
+type itemEventPayload struct {
+	Item ViewItem `json:"item"`
+}
+
+func (s *Server) handleAgentEvent(ev agent.Event) {
+	switch ev.Kind {
+	case agent.EventToolUpdate:
+		s.mu.Lock()
+		id, ok := s.transcript.updateTool(ev.CallKey, ev.Output)
+		s.mu.Unlock()
+		if !ok {
+			return
+		}
+		data, err := json.Marshal(updateEventPayload{ID: id, Output: ev.Output})
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.broker.broadcastPreMarshaledLocked("tool_update", data)
+		s.mu.Unlock()
+
+	case agent.EventBashUpdate:
+		s.mu.Lock()
+		id, ok := s.transcript.updateBash(ev.Output)
+		s.mu.Unlock()
+		if !ok {
+			return
+		}
+		data, err := json.Marshal(updateEventPayload{ID: id, Output: ev.Output})
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.broker.broadcastPreMarshaledLocked("bash_update", data)
+		s.mu.Unlock()
+
+	case agent.EventToolEnd:
+		var output, diff string
+		var meta map[string]any
+		if ev.ToolResult != nil {
+			output = ev.ToolResult.Output
+			diff = ev.ToolResult.Diff
+			meta = ev.ToolResult.Meta
+		}
+		s.mu.Lock()
+		item := s.transcript.finishTool(ev.CallKey, output, diff, meta, ev.Err)
+		if item == nil {
+			s.runLabel = s.transcript.activeToolsSummary("")
+			s.broadcastLocked("run_state", s.buildRunStateLocked())
+			s.mu.Unlock()
+			return
+		}
+		itemCopy := *item
+		s.mu.Unlock()
+
+		data, err := json.Marshal(itemEventPayload{Item: itemCopy})
+		s.mu.Lock()
+		if err == nil {
+			s.broker.broadcastPreMarshaledLocked("tool_end", data)
+		}
+		s.runLabel = s.transcript.activeToolsSummary("")
+		s.broadcastLocked("run_state", s.buildRunStateLocked())
+		s.mu.Unlock()
+
+	case agent.EventBashEnd:
+		s.mu.Lock()
+		item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err)
+		if ev.Err != nil {
+			s.runErrorShown = true
+		}
+		if item == nil {
+			s.broadcastLocked("stats", s.statsDTOLocked())
+			s.mu.Unlock()
+			return
+		}
+		itemCopy := *item
+		s.mu.Unlock()
+
+		data, err := json.Marshal(itemEventPayload{Item: itemCopy})
+		s.mu.Lock()
+		if err == nil {
+			s.broker.broadcastPreMarshaledLocked("bash_end", data)
+		}
+		s.broadcastLocked("stats", s.statsDTOLocked())
+		s.mu.Unlock()
+
+	default:
+		var (
+			preRefs  []app.ImageAttachmentRef
+			preBlobs []memBlob
+		)
+		if ev.Kind == agent.EventSteeringInjected && ev.Content != nil {
+			preRefs = app.InlineImageRefsFromContent(ev.Content, nil)
+			preBlobs = extractBlobsWithRefs(ev.Content, preRefs)
+		}
+		s.mu.Lock()
+		s.applyAgentEventLocked(ev, preRefs, preBlobs)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttachmentRef, preBlobs []memBlob) {
 	switch ev.Kind {
 	case agent.EventTurnStart:
 		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
@@ -231,7 +411,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 				"stopReason": ev.StopReason,
 			})
 		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+		s.broadcastLocked("stats", s.statsDTOLocked())
 
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
@@ -242,43 +422,10 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 			s.broadcastLocked("run_state", s.buildRunStateLocked())
 		}
 
-	case agent.EventToolUpdate:
-		if id, ok := s.transcript.updateTool(ev.CallKey, ev.Output); ok {
-			s.broadcastLocked("tool_update", map[string]any{"id": id, "output": ev.Output})
-		}
-
-	case agent.EventToolEnd:
-		var output, diff string
-		var meta map[string]any
-		if ev.ToolResult != nil {
-			output = ev.ToolResult.Output
-			diff = ev.ToolResult.Diff
-			meta = ev.ToolResult.Meta
-		}
-		if item := s.transcript.finishTool(ev.CallKey, output, diff, meta, ev.Err); item != nil {
-			s.broadcastLocked("tool_end", map[string]any{"item": *item})
-		}
-		s.runLabel = s.transcript.activeToolsSummary("")
-		s.broadcastLocked("run_state", s.buildRunStateLocked())
-
 	case agent.EventBashStart:
 		if item := s.transcript.startBash(ev.Command, ev.ExcludeFromContext); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
-
-	case agent.EventBashUpdate:
-		if id, ok := s.transcript.updateBash(ev.Output); ok {
-			s.broadcastLocked("bash_update", map[string]any{"id": id, "output": ev.Output})
-		}
-
-	case agent.EventBashEnd:
-		if item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err); item != nil {
-			s.broadcastLocked("bash_end", map[string]any{"item": *item})
-		}
-		if ev.Err != nil {
-			s.runErrorShown = true
-		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 
 	case agent.EventCompactionStart:
 		s.runLabel = fmt.Sprintf("Compacting context (%s)...", ev.Reason)
@@ -293,18 +440,23 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Reason, ev.Compaction); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+		s.broadcastLocked("stats", s.statsDTOLocked())
 
 	case agent.EventSteeringInjected:
-		var labels []string
+		imgRefs := preRefs
+		blobs := preBlobs
 		if len(s.queuedSteering) > 0 {
-			for _, ref := range s.queuedSteering[0].imgRefs {
-				labels = append(labels, ref.Label)
-			}
+			queued := s.queuedSteering[0]
 			s.queuedSteering = s.queuedSteering[1:]
+			if len(queued.imgRefs) > 0 {
+				imgRefs = queued.imgRefs
+			}
+			if len(queued.blobs) > 0 {
+				blobs = queued.blobs
+			}
 		}
-		s.cacheContentBlobsLocked(ev.Content)
-		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageRefsFromContent(ev.Content, labels)); item != nil {
+		s.putMemBlobsLocked(blobs)
+		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), imgRefs); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("run_state", s.buildRunStateLocked())
@@ -380,7 +532,7 @@ func (s *Server) finishRunLocked(err error) {
 		s.queuedSteering = nil
 	}
 
-	s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+	s.broadcastLocked("stats", s.statsDTOLocked())
 	s.broadcastLocked("run_state", s.buildRunStateLocked())
 
 	if err == nil && len(s.queuedFollowUps) > 0 {
@@ -428,18 +580,25 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
 	return rs
 }
 
+func thinkingStyleString(style llm.ThinkingStyle) string {
+	switch style {
+	case llm.ThinkingStyleLevel:
+		return "level"
+	case llm.ThinkingStyleBudget:
+		return "budget"
+	default:
+		return "none"
+	}
+}
+
 func (s *Server) buildSnapshotLocked() SnapshotDTO {
 	models := make([]ModelDTO, len(llm.DefaultGeminiModels))
 	for i, m := range llm.DefaultGeminiModels {
-		style := "budget"
-		if m.ThinkingStyle == llm.ThinkingStyleLevel {
-			style = "level"
-		}
 		models[i] = ModelDTO{
 			ID:            m.ID,
 			Description:   m.Description,
 			ContextWindow: m.ContextWindow,
-			ThinkingStyle: style,
+			ThinkingStyle: thinkingStyleString(m.ThinkingStyle),
 			AllowDisable:  m.AllowDisable,
 		}
 	}
@@ -449,7 +608,7 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
 	}
 	return SnapshotDTO{
 		Items:          s.transcript.snapshot(),
-		Stats:          statsDTOFromRuntime(s.rt),
+		Stats:          s.statsDTOLocked(),
 		RunState:       s.buildRunStateLocked(),
 		Models:         models,
 		ThinkingLevels: levels,
@@ -458,25 +617,44 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
 	}
 }
 
-func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
-	st := rt.Stats()
-	var meta session.SessionMeta
-	if st.SessionPath != "" {
-		meta = session.GetSessionMeta(rt.CWD(), rt.SessionDir(), st.SessionID)
+func (s *Server) effectiveSessionDir() string {
+	if s.resolvedSessionDir != "" {
+		return s.resolvedSessionDir
 	}
+	return s.rt.SessionDir()
+}
+
+func (s *Server) loadActiveMeta() (string, session.SessionMeta) {
+	st := s.rt.Stats()
+	if st.SessionPath == "" {
+		return st.SessionID, session.SessionMeta{}
+	}
+	return st.SessionID, session.GetSessionMeta(s.rt.CWD(), s.effectiveSessionDir(), st.SessionID)
+}
+
+func (s *Server) statsDTOLocked() StatsDTO {
+	st := s.rt.Stats()
+	var meta session.SessionMeta
+	if st.SessionPath != "" && s.activeMetaID == st.SessionID {
+		meta = s.activeMeta
+	}
+	modelInfo := llm.LookupModel(st.Model)
 	return StatsDTO{
-		SessionID:     st.SessionID,
-		SessionPath:   st.SessionPath,
-		Title:         meta.Title,
-		Pinned:        meta.Pinned,
-		ParentID:      st.ParentID,
-		BranchFromID:  st.BranchFromID,
-		Ephemeral:     st.SessionPath == "",
-		CWD:           filepath.ToSlash(st.CWD),
-		Model:         st.Model,
-		ThinkingLevel: string(st.ThinkingLevel),
-		ContextTokens: st.ContextTokens,
-		ContextWindow: st.ContextWindow,
+		SessionID:        st.SessionID,
+		SessionPath:      st.SessionPath,
+		Title:            meta.Title,
+		Pinned:           meta.Pinned,
+		ParentID:         st.ParentID,
+		BranchFromID:     st.BranchFromID,
+		Ephemeral:        st.SessionPath == "",
+		CWD:              filepath.ToSlash(st.CWD),
+		Model:            st.Model,
+		ModelDescription: modelInfo.Description,
+		ThinkingStyle:    thinkingStyleString(modelInfo.ThinkingStyle),
+		AllowDisable:     modelInfo.AllowDisable,
+		ThinkingLevel:    string(st.ThinkingLevel),
+		ContextTokens:    st.ContextTokens,
+		ContextWindow:    st.ContextWindow,
 		TotalUsage: UsageDTO{
 			InputTokens:   st.TotalUsage.InputTokens,
 			OutputTokens:  st.TotalUsage.OutputTokens,

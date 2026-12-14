@@ -93,6 +93,12 @@ func (b *sseBroker) stopPendingDeltaLocked() {
 	b.pendingDelta.buf.Reset()
 }
 
+type deltaPayload struct {
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Delta string `json:"delta"`
+}
+
 func (b *sseBroker) flushDeltaLocked() {
 	if b.pendingDelta.timer != nil {
 		b.pendingDelta.timer.Stop()
@@ -113,10 +119,10 @@ func (b *sseBroker) flushDeltaLocked() {
 	if len(b.subs) == 0 {
 		return
 	}
-	data, err := json.Marshal(map[string]any{
-		"id":    id,
-		"kind":  kind,
-		"delta": delta,
+	data, err := json.Marshal(deltaPayload{
+		ID:    id,
+		Kind:  kind,
+		Delta: delta,
 	})
 	if err != nil {
 		return
@@ -131,6 +137,14 @@ func (b *sseBroker) broadcastLocked(event string, payload any) {
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
+		return
+	}
+	b.broadcastRawLocked(event, data)
+}
+
+func (b *sseBroker) broadcastPreMarshaledLocked(event string, data []byte) {
+	b.flushDeltaLocked()
+	if len(b.subs) == 0 || len(data) == 0 {
 		return
 	}
 	b.broadcastRawLocked(event, data)

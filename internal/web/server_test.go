@@ -503,8 +503,8 @@ done:
 	if len(snap2.Items) < 3 {
 		t.Fatalf("expected at least 3 items in reconnect snapshot, got %d: %+v", len(snap2.Items), snap2.Items)
 	}
-	if snap2.Items[0].Kind != "user" || len(snap2.Items[0].Images) != 1 || !strings.Contains(snap2.Items[0].Images[0], "shot.png") {
-		t.Fatalf("expected uploaded image badge in snapshot item 0, got %+v", snap2.Items[0])
+	if snap2.Items[0].Kind != "user" || len(snap2.Items[0].ImageRefs) != 1 || !strings.Contains(snap2.Items[0].ImageRefs[0].Label, "shot.png") {
+		t.Fatalf("expected uploaded image ref in snapshot item 0, got %+v", snap2.Items[0])
 	}
 }
 
@@ -877,7 +877,7 @@ func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
 					Item ViewItem `json:"item"`
 				}
 				_ = json.Unmarshal([]byte(f.Data), &add)
-				if add.Item.Kind == "user" && len(add.Item.Images) == 1 && strings.Contains(add.Item.Images[0], "first.png") {
+				if add.Item.Kind == "user" && len(add.Item.ImageRefs) == 1 && strings.Contains(add.Item.ImageRefs[0].Label, "first.png") {
 					sawFirstImg = true
 				}
 			}
@@ -1278,6 +1278,9 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 	if !sawPro || !sawFlash {
 		t.Fatalf("expected curated Pro and Flash models in snapshot, got %+v", snap.Models)
 	}
+	if snap.Stats.ThinkingStyle != "level" || snap.Stats.AllowDisable || snap.Stats.ModelDescription == "" {
+		t.Fatalf("expected model thinking metadata on StatsDTO, got %+v", snap.Stats)
+	}
 	foundComp := false
 	for _, it := range snap.Items {
 		if it.Kind == "compaction" {
@@ -1359,13 +1362,20 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 		t.Fatal(err)
 	}
 	sawTruncReplay := false
+	sawReadMetaReplay := false
 	for _, it := range snap2.Items {
 		if it.Kind == "assistant" && it.StopReason == "length" {
 			sawTruncReplay = true
 		}
+		if it.Kind == "tool" && it.ToolName == "read" && strings.Contains(it.ToolMeta, "3 lines") {
+			sawReadMetaReplay = true
+		}
 	}
 	if !sawTruncReplay {
 		t.Fatalf("expected StopReason=length in reconnected snapshot, got %+v", snap2.Items)
+	}
+	if !sawReadMetaReplay {
+		t.Fatalf("expected persisted ToolMeta ('3 lines') replayed on read tool in snapshot, got %+v", snap2.Items)
 	}
 
 	// 4. GET /api/sessions exposes Model and CreatedAt on SessionSummaryDTO.
@@ -1781,5 +1791,98 @@ func TestWebImageBlobEndpointAndSecurity(t *testing.T) {
 	memSrv.ServeHTTP(recMem, reqMem)
 	if recMem.Code != http.StatusOK || !bytes.Equal(recMem.Body.Bytes(), pngData) {
 		t.Fatalf("expected 200 from ephemeral memory blob fallback, got code=%d", recMem.Code)
+	}
+}
+
+func TestWebPingUnblockedDuringExclusiveOpAndCachedMetaSync(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendContent(llm.UserContent("hello"), "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     noopStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      store,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	const tok = "sync-tok"
+	srv := NewServer(rt, tok, "", nil)
+	defer srv.Stop()
+
+	// 1. /api/ping must remain responsive while runExclusiveSessionOp is executing.
+	opEntered := make(chan struct{})
+	releaseOp := make(chan struct{})
+	opDone := make(chan error, 1)
+	go func() {
+		_, opErr := srv.runExclusiveSessionOp("busy", func() (int, []sessionOpFollowup, error) {
+			close(opEntered)
+			<-releaseOp
+			return http.StatusOK, nil, nil
+		})
+		opDone <- opErr
+	}()
+	<-opEntered
+
+	pingDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		srv.ServeHTTP(rec, req)
+		pingDone <- rec.Code
+	}()
+	select {
+	case code := <-pingDone:
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 from /api/ping during exclusive op, got %d", code)
+		}
+	case <-time.After(time.Second):
+		close(releaseOp)
+		t.Fatalf("/api/ping blocked during runExclusiveSessionOp")
+	}
+	close(releaseOp)
+	if err := <-opDone; err != nil {
+		t.Fatalf("runExclusiveSessionOp: %v", err)
+	}
+
+	// 2. PATCH /api/sessions/{id} updates cached activeMeta reflected in buildSnapshotLocked().
+	patchRec := httptest.NewRecorder()
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/sessions/"+store.ID(), strings.NewReader(`{"title":"Cached Title","pinned":true}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH session failed: code=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	srv.mu.Lock()
+	snap := srv.buildSnapshotLocked()
+	srv.mu.Unlock()
+	if snap.Stats.Title != "Cached Title" || !snap.Stats.Pinned {
+		t.Fatalf("expected cached stats Title='Cached Title' Pinned=true, got %+v", snap.Stats)
+	}
+
+	// 3. /rename slash command also refreshes cached activeMeta.
+	renameRec := httptest.NewRecorder()
+	renameReq := httptest.NewRequest(http.MethodPost, "/api/input", strings.NewReader(`{"text":"/rename Slash Renamed"}`))
+	renameReq.Header.Set("Content-Type", "application/json")
+	renameReq.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(renameRec, renameReq)
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("/rename failed: code=%d body=%s", renameRec.Code, renameRec.Body.String())
+	}
+	srv.mu.Lock()
+	snap2 := srv.buildSnapshotLocked()
+	srv.mu.Unlock()
+	if snap2.Stats.Title != "Slash Renamed" {
+		t.Fatalf("expected cached stats Title='Slash Renamed' after /rename, got %+v", snap2.Stats)
 	}
 }

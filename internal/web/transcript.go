@@ -8,9 +8,9 @@ import (
 
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
-	"pi-go/internal/fsutil"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
+	"pi-go/internal/tool"
 )
 
 // ImageAttachmentDTO describes a renderable image attachment on a user transcript card.
@@ -31,7 +31,6 @@ type ViewItem struct {
 
 	// user / assistant / notice
 	Text       string               `json:"text,omitempty"`
-	Images     []string             `json:"images,omitempty"`
 	ImageRefs  []ImageAttachmentDTO `json:"imageRefs,omitempty"`
 	Thought    string               `json:"thought,omitempty"`
 	StopReason string               `json:"stopReason,omitempty"`
@@ -122,9 +121,6 @@ func (li *liveItem) materialize() ViewItem {
 	if li.thoughtBuf != nil {
 		out.Thought = li.thoughtBuf.String()
 	}
-	if len(li.item.Images) > 0 {
-		out.Images = append([]string(nil), li.item.Images...)
-	}
 	if len(li.item.ImageRefs) > 0 {
 		out.ImageRefs = append([]ImageAttachmentDTO(nil), li.item.ImageRefs...)
 	}
@@ -165,14 +161,12 @@ func (t *webTranscript) snapshot() []ViewItem {
 	return out
 }
 
-func toImageDTOs(refs []app.ImageAttachmentRef) ([]string, []ImageAttachmentDTO) {
+func toImageDTOs(refs []app.ImageAttachmentRef) []ImageAttachmentDTO {
 	if len(refs) == 0 {
-		return nil, nil
+		return nil
 	}
-	labels := make([]string, len(refs))
 	dtos := make([]ImageAttachmentDTO, len(refs))
 	for i, r := range refs {
-		labels[i] = r.Label
 		dto := ImageAttachmentDTO{
 			Label:    r.Label,
 			SHA256:   r.SHA256,
@@ -184,21 +178,19 @@ func toImageDTOs(refs []app.ImageAttachmentRef) ([]string, []ImageAttachmentDTO)
 		}
 		dtos[i] = dto
 	}
-	return labels, dtos
+	return dtos
 }
 
 func (t *webTranscript) appendUser(entryID, text string, refs []app.ImageAttachmentRef) *ViewItem {
 	if text == "" && len(refs) == 0 {
 		return nil
 	}
-	labels, dtos := toImageDTOs(refs)
 	item := ViewItem{
 		ID:        t.nextID(),
 		EntryID:   entryID,
 		Kind:      "user",
 		Text:      text,
-		Images:    labels,
-		ImageRefs: dtos,
+		ImageRefs: toImageDTOs(refs),
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
@@ -381,53 +373,22 @@ func (t *webTranscript) finishTool(key, output, diff string, meta map[string]any
 }
 
 func formatToolMeta(meta map[string]any) string {
-	if len(meta) == 0 {
+	return tool.FormatMeta(meta)
+}
+
+func lookupCallMap(m map[string]string, callID string, respIdx int) string {
+	if len(m) == 0 {
 		return ""
 	}
-	var parts []string
-	if code, ok := metaInt(meta["exit_code"]); ok && code != 0 {
-		parts = append(parts, fmt.Sprintf("exit %d", code))
-	}
-	if dur, ok := meta["duration"].(string); ok && strings.TrimSpace(dur) != "" {
-		parts = append(parts, strings.TrimSpace(dur))
-	}
-	if edits, ok := metaInt(meta["edits"]); ok && edits > 0 {
-		if edits == 1 {
-			parts = append(parts, "1 edit")
-		} else {
-			parts = append(parts, fmt.Sprintf("%d edits", edits))
+	if callID != "" {
+		if v, ok := m[callID]; ok {
+			return v
 		}
 	}
-	if lines, ok := metaInt(meta["lines"]); ok && lines > 0 {
-		parts = append(parts, fmt.Sprintf("%d lines", lines))
-	} else if totalLines, ok := metaInt(meta["total_lines"]); ok && totalLines > 0 {
-		parts = append(parts, fmt.Sprintf("%d lines", totalLines))
-	}
-	if nBytes, ok := metaInt(meta["bytes"]); ok && nBytes > 0 {
-		parts = append(parts, fsutil.FormatSize(nBytes))
-	} else if sz, ok := metaInt(meta["file_size"]); ok && sz > 0 && len(parts) == 0 {
-		parts = append(parts, fsutil.FormatSize(sz))
-	}
-	if trunc, ok := meta["truncated"].(bool); ok && trunc {
-		parts = append(parts, "truncated")
-	}
-	return strings.Join(parts, " · ")
+	return m[fmt.Sprintf("#%d", respIdx)]
 }
 
-func metaInt(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int:
-		return int64(n), true
-	case int64:
-		return n, true
-	case float64:
-		return int64(n), true
-	default:
-		return 0, false
-	}
-}
-
-func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs map[string]string) {
+func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs, metas map[string]string) {
 	for respIdx, fr := range responses {
 		idx := -1
 		if fr.ID != "" && t.toolIndexByKey != nil {
@@ -450,15 +411,9 @@ func (t *webTranscript) applyToolResponses(respEntryID string, responses []*gena
 			t.items[idx].item.ResponseEntryID = respEntryID
 		}
 		text, isErr := llm.FunctionResponseText(fr)
-		diff := ""
-		if len(diffs) > 0 {
-			if d, ok := diffs[fr.ID]; ok && fr.ID != "" {
-				diff = d
-			} else if d, ok := diffs[fmt.Sprintf("#%d", respIdx)]; ok {
-				diff = d
-			}
-		}
-		t.finishToolByIndex(idx, text, diff, "", isErr)
+		diff := lookupCallMap(diffs, fr.ID, respIdx)
+		meta := lookupCallMap(metas, fr.ID, respIdx)
+		t.finishToolByIndex(idx, text, diff, meta, isErr)
 	}
 }
 
@@ -563,7 +518,7 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 		switch e.Content.Role {
 		case genai.RoleUser:
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-				t.applyToolResponses(e.ID, responses, e.ToolDiffs)
+				t.applyToolResponses(e.ID, responses, e.ToolDiffs, e.ToolMeta)
 			}
 			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageRefsFromEntry(e))
 		case genai.RoleModel:
