@@ -36,6 +36,7 @@
     findClose: $('findClose'),
     viewport: $('viewport'),
     transcript: $('transcript'),
+    composerDock: $('composerDock'),
     jumpBtn: $('jumpBtn'),
     acMenu: $('acMenu'),
     composerCard: $('composerCard'),
@@ -93,6 +94,9 @@
     acAbort: null,
     acSeq: 0,
     dirtyAssistants: new Set(),
+    dirtyTools: new Set(),
+    dirtyBashes: new Set(),
+    pendingScroll: false,
     rafScheduled: false,
     runTimer: null,
     toastTimer: null,
@@ -366,6 +370,25 @@
     return s;
   }
 
+  function matchOpenFence(line) {
+    const m = line.match(/^(`{3,})([^\s`]*)\s*$/);
+    if (!m) return null;
+    return { len: m[1].length, lang: m[2] || 'text' };
+  }
+
+  function isClosingFence(line, fenceLen) {
+    const trimmed = line.replace(/\s+$/, '');
+    if (trimmed.length < fenceLen) return false;
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed.charCodeAt(i) !== 96) return false;
+    }
+    return true;
+  }
+
+  function isPotentialFencePrefix(partial) {
+    return partial.length > 0 && /^`+$/.test(partial);
+  }
+
   function renderMarkdown(text) {
     if (!text) return '';
     const lines = String(text).replace(/\r\n/g, '\n').split('\n');
@@ -374,12 +397,12 @@
 
     while (i < lines.length) {
       const line = lines[i];
-      const fence = line.match(/^```(\S*)\s*$/);
+      const fence = matchOpenFence(line);
       if (fence) {
-        const lang = fence[1] || 'text';
+        const lang = fence.lang;
         const codeLines = [];
         i++;
-        while (i < lines.length && !lines[i].startsWith('```')) {
+        while (i < lines.length && !isClosingFence(lines[i], fence.len)) {
           codeLines.push(lines[i]);
           i++;
         }
@@ -451,7 +474,7 @@
       while (
         i < lines.length &&
         lines[i].trim() !== '' &&
-        !lines[i].startsWith('```') &&
+        !matchOpenFence(lines[i]) &&
         !/^---+$/.test(lines[i].trim()) &&
         !/^#{1,4}\s+/.test(lines[i]) &&
         !/^>\s?/.test(lines[i]) &&
@@ -467,11 +490,40 @@
     return out.join('');
   }
 
-  // Scans only the uncommitted suffix of a streaming assistant message, committing any
-  // top-level block closed by a blank line outside fenced code blocks in O(1) amortized time.
+  function resetLiveCode(refs) {
+    refs.liveCodeEl = null;
+    refs.liveCodeFenceLen = 0;
+    refs.liveCodeScanPos = 0;
+    refs.liveCodeRendered = 0;
+  }
+
+  function createLiveCodeNode(refs, lang, fenceLen, scanPos, codeStart) {
+    refs.mdTail.innerHTML =
+      `<div class="code-wrap"><div class="code-head"><span>${escHtml(lang)}</span>` +
+      `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
+      `<pre><code></code></pre></div>`;
+    refs.liveCodeEl = refs.mdTail.querySelector('pre code');
+    refs.liveCodeFenceLen = fenceLen;
+    refs.liveCodeScanPos = scanPos;
+    refs.liveCodeRendered = codeStart;
+  }
+
+  function appendLiveCodeDelta(text, refs, completeLineEnd) {
+    const partial = text.slice(completeLineEnd);
+    const appendEnd = isPotentialFencePrefix(partial) ? completeLineEnd : text.length;
+    if (appendEnd > refs.liveCodeRendered) {
+      refs.liveCodeEl.insertAdjacentText('beforeend', text.slice(refs.liveCodeRendered, appendEnd));
+      refs.liveCodeRendered = appendEnd;
+    }
+  }
+
+  // Scans only the uncommitted suffix of a streaming assistant message:
+  // - Commits completed fenced blocks and blank-line-delimited blocks into mdBlocks in O(1) amortized time.
+  // - Streams open fenced code blocks directly into a persistent <code> node without rebuilding DOM or losing selection.
   function flushIncrementalMarkdown(item, refs) {
     const text = item.text || '';
     if (!item.streaming) {
+      resetLiveCode(refs);
       const rem = text.slice(refs.committedOffset);
       if (rem) {
         refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(rem));
@@ -481,11 +533,43 @@
       return;
     }
 
-    const slice = text.slice(refs.committedOffset);
+    // Fast path: currently streaming inside an open fenced code block.
+    if (refs.liveCodeEl) {
+      let scanPos = refs.liveCodeScanPos;
+      let closedAt = -1;
+      while (scanPos < text.length) {
+        const nl = text.indexOf('\n', scanPos);
+        if (nl === -1) break;
+        const line = text.slice(scanPos, nl);
+        const nextPos = nl + 1;
+        if (isClosingFence(line, refs.liveCodeFenceLen)) {
+          closedAt = nextPos;
+          break;
+        }
+        scanPos = nextPos;
+      }
+      if (closedAt === -1) {
+        refs.liveCodeScanPos = scanPos;
+        appendLiveCodeDelta(text, refs, scanPos);
+        return;
+      }
+      // Fence closed: commit the complete fenced block into mdBlocks and continue scanning any remainder.
+      const chunk = text.slice(refs.committedOffset, closedAt);
+      refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
+      refs.committedOffset = closedAt;
+      refs.mdTail.innerHTML = '';
+      resetLiveCode(refs);
+    }
+
+    const baseOffset = refs.committedOffset;
+    const slice = text.slice(baseOffset);
     let pos = 0;
     let blockStart = 0;
     let hasContent = false;
     let inFence = false;
+    let fenceLen = 0;
+    let fenceLang = 'text';
+    let fenceCodeAbsStart = 0;
     let committedDelta = 0;
 
     while (pos < slice.length) {
@@ -494,32 +578,56 @@
       const line = slice.slice(pos, nl);
       const nextPos = nl + 1;
 
-      if (!inFence && /^```(\S*)\s*$/.test(line)) {
-        inFence = true;
-        hasContent = true;
-      } else if (inFence && line.startsWith('```')) {
-        inFence = false;
-        hasContent = true;
-      } else if (!inFence && line.trim() === '') {
-        if (hasContent) {
-          const chunk = slice.slice(blockStart, pos);
-          refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
-          committedDelta = nextPos;
-          blockStart = nextPos;
+      if (!inFence) {
+        const open = matchOpenFence(line);
+        if (open) {
+          if (hasContent && pos > blockStart) {
+            const pre = slice.slice(blockStart, pos);
+            refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(pre));
+          }
+          committedDelta = pos;
+          blockStart = pos;
           hasContent = false;
+          inFence = true;
+          fenceLen = open.len;
+          fenceLang = open.lang;
+          fenceCodeAbsStart = baseOffset + nextPos;
+        } else if (line.trim() === '') {
+          if (hasContent) {
+            const chunk = slice.slice(blockStart, pos);
+            refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
+            committedDelta = nextPos;
+            blockStart = nextPos;
+            hasContent = false;
+          } else {
+            committedDelta = nextPos;
+            blockStart = nextPos;
+          }
         } else {
-          committedDelta = nextPos;
-          blockStart = nextPos;
+          hasContent = true;
         }
-      } else if (line.trim() !== '') {
-        hasContent = true;
+      } else if (isClosingFence(line, fenceLen)) {
+        const chunk = slice.slice(blockStart, nextPos);
+        refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
+        committedDelta = nextPos;
+        blockStart = nextPos;
+        inFence = false;
+        fenceLen = 0;
+        hasContent = false;
       }
       pos = nextPos;
     }
 
     if (committedDelta > 0) {
-      refs.committedOffset += committedDelta;
+      refs.committedOffset = baseOffset + committedDelta;
     }
+
+    if (inFence) {
+      createLiveCodeNode(refs, fenceLang, fenceLen, baseOffset + pos, fenceCodeAbsStart);
+      appendLiveCodeDelta(text, refs, baseOffset + pos);
+      return;
+    }
+
     const tail = text.slice(refs.committedOffset);
     refs.mdTail.innerHTML = tail ? renderMarkdown(tail) : '';
   }
@@ -550,7 +658,7 @@
     el.topbar.classList.toggle('scrolled', el.viewport.scrollTop > 8);
     state.followTail = isNearBottom();
     el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);
-  });
+  }, { passive: true });
 
   el.jumpBtn.addEventListener('click', () => {
     state.followTail = true;
@@ -618,15 +726,37 @@
   }
 
   function syncAssistantThought(item, refs) {
-    if (item.thought) {
-      refs.thoughtWrap.classList.remove('is-hidden');
-      refs.thoughtLabel.textContent = `Thought · ${item.thought.length} chars`;
-      if (refs.thoughtWrap.open && refs.thoughtRenderedLen !== item.thought.length) {
-        refs.thoughtBody.textContent = item.thought.trim();
-        refs.thoughtRenderedLen = item.thought.length;
-      }
-    } else {
+    const raw = item.thought || '';
+    if (!raw) {
       refs.thoughtWrap.classList.add('is-hidden');
+      return;
+    }
+    refs.thoughtWrap.classList.remove('is-hidden');
+    refs.thoughtLabel.textContent = `Thought · ${raw.length} chars`;
+    if (!refs.thoughtWrap.open) return;
+
+    if (refs.thoughtRenderedLen < 0) {
+      const trimmed = raw.trimStart();
+      if (!trimmed) return;
+      refs.thoughtBody.textContent = item.streaming ? trimmed : trimmed.trimEnd();
+      refs.thoughtRenderedLen = raw.length;
+      refs.thoughtTrimmedEnd = !item.streaming;
+      return;
+    }
+
+    if (raw.length > refs.thoughtRenderedLen) {
+      const delta = raw.slice(refs.thoughtRenderedLen);
+      refs.thoughtBody.insertAdjacentText('beforeend', delta);
+      refs.thoughtRenderedLen = raw.length;
+      refs.thoughtTrimmedEnd = false;
+    }
+    if (!item.streaming && !refs.thoughtTrimmedEnd) {
+      const cur = refs.thoughtBody.textContent || '';
+      const trimmedEnd = cur.trimEnd();
+      if (trimmedEnd.length !== cur.length) {
+        refs.thoughtBody.textContent = trimmedEnd;
+      }
+      refs.thoughtTrimmedEnd = true;
     }
   }
 
@@ -674,17 +804,21 @@
       refs.thoughtLabel = refs.thoughtWrap.querySelector('.th-label');
       refs.thoughtBody = refs.thoughtWrap.querySelector('.thought-body');
       refs.thoughtRenderedLen = -1;
+      refs.thoughtTrimmedEnd = false;
       refs.mdBlocks = wrap.querySelector('.md-blocks');
       refs.mdTail = wrap.querySelector('.md-tail');
       refs.caret = wrap.querySelector('.stream-caret');
       refs.committedOffset = 0;
+      refs.liveCodeEl = null;
+      refs.liveCodeFenceLen = 0;
+      refs.liveCodeScanPos = 0;
+      refs.liveCodeRendered = 0;
       refs.dirtyThought = false;
       refs.dirtyText = false;
 
       refs.thoughtWrap.addEventListener('toggle', () => {
-        if (refs.thoughtWrap.open && item.thought && refs.thoughtRenderedLen !== item.thought.length) {
-          refs.thoughtBody.textContent = item.thought.trim();
-          refs.thoughtRenderedLen = item.thought.length;
+        if (refs.thoughtWrap.open) {
+          syncAssistantThought(item, refs);
         }
       });
 
@@ -750,11 +884,26 @@
     return block;
   }
 
+  function toolMetaLabel(item) {
+    if (!item.toolDone) return 'running';
+    const mp = [];
+    if (item.toolDiff) mp.push('diff');
+    else if (item.isError && (!item.toolMeta || !item.toolMeta.startsWith('exit '))) mp.push('error');
+    if (item.toolMeta) mp.push(item.toolMeta);
+    return mp.join(' · ');
+  }
+
+  function toolStatusHtml(item) {
+    if (!item.toolDone) return `<span class="spin"></span>`;
+    return item.isError ? `<span class="st-err">✗</span>` : `<span class="st-ok">✓</span>`;
+  }
+
   function hydrateToolBody(item, refs) {
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
     refs.outputPre = null;
+    refs.bodyKind = '';
     if (item.toolCmd) {
       refs.body.appendChild(buildCommandBlock(item.toolCmd));
     }
@@ -763,58 +912,63 @@
       diffWrap.className = 'diff-pre';
       diffWrap.innerHTML = renderDiffHtml(item.toolDiff);
       refs.body.appendChild(diffWrap);
+      refs.bodyKind = 'diff';
     } else if (item.toolOutput) {
       const pre = document.createElement('pre');
       pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
       pre.textContent = item.toolOutput;
       refs.body.appendChild(pre);
       refs.outputPre = pre;
+      refs.bodyKind = 'text';
     }
   }
 
   function populateToolCard(wrap, item, refs) {
     const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
     const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
-    const statusHtml = !item.toolDone
-      ? `<span class="spin"></span>`
-      : item.isError
-        ? `<span class="st-err">✗</span>`
-        : `<span class="st-ok">✓</span>`;
 
     const details = document.createElement('details');
     details.className = 'box-card' + (item.isError ? ' err-card' : '') + (item.toolReadOnly ? ' ro-card' : '');
     details.open = shouldOpen;
-    let metaText = 'running';
-    if (item.toolDone) {
-      const mp = [];
-      if (item.toolDiff) mp.push('diff');
-      else if (item.isError && (!item.toolMeta || !item.toolMeta.startsWith('exit '))) mp.push('error');
-      if (item.toolMeta) mp.push(item.toolMeta);
-      metaText = mp.join(' · ');
-    }
-    const roTag = item.toolReadOnly ? `<span class="ro-tag" title="Read-only tool">ro</span>` : '';
     details.innerHTML =
-      `<summary>${ICON_CHEV}${statusHtml}<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
+      `<summary>${ICON_CHEV}<span class="st-slot">${toolStatusHtml(item)}</span>` +
+      `<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
       `<span class="tool-arg" title="${escHtml(item.toolCmd || item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
-      `${roTag}<span class="meta-tag">${escHtml(metaText)}</span></summary>`;
+      `<span class="ro-tag${item.toolReadOnly ? '' : ' is-hidden'}" title="Read-only tool">ro</span>` +
+      `<span class="meta-tag">${escHtml(toolMetaLabel(item))}</span></summary>`;
 
+    const summary = details.firstElementChild;
     const body = document.createElement('div');
     body.className = 'box-body';
     if (!hasBody) body.classList.add('is-hidden');
     details.appendChild(body);
 
+    refs.item = item;
     refs.body = body;
     refs.details = details;
+    refs.statusSlot = summary.querySelector('.st-slot');
+    refs.nameEl = summary.querySelector('.tool-name');
+    refs.argEl = summary.querySelector('.tool-arg');
+    refs.roTag = summary.querySelector('.ro-tag');
+    refs.metaEl = summary.querySelector('.meta-tag');
     refs.outputPre = null;
+    refs.bodyKind = '';
     refs.bodyHydrated = false;
+    refs.userToggled = false;
+
+    summary.addEventListener('click', () => { refs.userToggled = true; });
+    summary.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') refs.userToggled = true;
+    });
 
     if (hasBody && details.open) {
       hydrateToolBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (item.toolCmd || item.toolDiff || item.toolOutput)) {
+      const cur = refs.item;
+      if (details.open && (cur.toolCmd || cur.toolDiff || cur.toolOutput)) {
         body.classList.remove('is-hidden');
-        hydrateToolBody(item, refs);
+        hydrateToolBody(cur, refs);
       }
     });
 
@@ -822,12 +976,91 @@
     wrap.appendChild(details);
   }
 
+  function updateToolCardInPlace(rec) {
+    const item = rec.item;
+    const refs = rec.refs;
+    refs.item = item;
+    if (!refs.details) {
+      populateToolCard(rec.node, item, refs);
+      return;
+    }
+
+    refs.details.classList.toggle('err-card', Boolean(item.isError));
+    refs.details.classList.toggle('ro-card', Boolean(item.toolReadOnly));
+    refs.statusSlot.innerHTML = toolStatusHtml(item);
+    refs.nameEl.textContent = item.toolName || 'tool';
+    refs.argEl.textContent = item.toolArg || '';
+    refs.argEl.title = item.toolCmd || item.toolArg || '';
+    refs.roTag.classList.toggle('is-hidden', !item.toolReadOnly);
+    refs.metaEl.textContent = toolMetaLabel(item);
+
+    const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
+    refs.body.classList.toggle('is-hidden', !hasBody);
+
+    // Respect manual expand/collapse; only auto-open errors/diffs when user hasn't toggled.
+    if (!refs.userToggled && (item.toolDiff || item.isError)) {
+      refs.details.open = true;
+    }
+
+    if (!refs.details.open) {
+      // Defer final body render until the user opens the card.
+      refs.bodyHydrated = false;
+      refs.outputPre = null;
+      refs.bodyKind = '';
+      return;
+    }
+
+    if (!hasBody) {
+      refs.body.innerHTML = '';
+      refs.outputPre = null;
+      refs.bodyKind = '';
+      refs.bodyHydrated = true;
+      return;
+    }
+
+    if (item.toolDiff) {
+      const prevScroll = refs.body.scrollTop;
+      refs.bodyHydrated = false;
+      hydrateToolBody(item, refs);
+      refs.body.scrollTop = prevScroll;
+      return;
+    }
+
+    // Preserve existing <pre> DOM node and scroll position when updating text output in place.
+    if (refs.bodyHydrated && refs.bodyKind === 'text' && refs.outputPre && item.toolOutput) {
+      refs.outputPre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+      refs.outputPre.textContent = item.toolOutput;
+      return;
+    }
+
+    const prevScroll = refs.body.scrollTop;
+    refs.bodyHydrated = false;
+    hydrateToolBody(item, refs);
+    refs.body.scrollTop = prevScroll;
+  }
+
+  function bashStatusHtml(item) {
+    if (!item.bashDone) return `<span class="spin"></span>`;
+    if (item.isError || item.bashExitCode !== 0) return `<span class="st-err">exit ${item.bashExitCode}</span>`;
+    if (item.bashCancelled) return `<span class="st-run">stopped</span>`;
+    return `<span class="st-ok">✓</span>`;
+  }
+
+  function isBashError(item) {
+    return Boolean(item.bashDone && (item.isError || item.bashExitCode !== 0));
+  }
+
+  function hasBashLongCmd(item) {
+    return Boolean(item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80));
+  }
+
   function hydrateBashBody(item, refs) {
     if (refs.bodyHydrated) return;
     refs.bodyHydrated = true;
     refs.body.innerHTML = '';
     refs.outputPre = null;
-    if (item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80)) {
+    refs.spillEl = null;
+    if (hasBashLongCmd(item)) {
       refs.body.appendChild(buildCommandBlock(item.bashCmd));
     }
     if (item.bashOutput) {
@@ -842,57 +1075,129 @@
       spill.className = 'spill-note';
       spill.textContent = 'Full output: ' + item.bashSpill;
       refs.body.appendChild(spill);
+      refs.spillEl = spill;
     }
   }
 
   function populateBashCard(wrap, item, refs) {
     const prefix = item.bashExcluded ? '!!' : '$';
     const scope = item.bashExcluded ? 'local' : 'context';
-    let statusHtml = `<span class="spin"></span>`;
-    let errCls = '';
-    if (item.bashDone) {
-      if (item.isError || item.bashExitCode !== 0) {
-        statusHtml = `<span class="st-err">exit ${item.bashExitCode}</span>`;
-        errCls = ' err-card';
-      } else if (item.bashCancelled) {
-        statusHtml = `<span class="st-run">stopped</span>`;
-      } else {
-        statusHtml = `<span class="st-ok">✓</span>`;
-      }
-    }
+    const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
 
-    const hasLongCmd = Boolean(item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80));
-    const hasBody = Boolean(hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill));
     const details = document.createElement('details');
-    details.className = 'box-card' + errCls;
-    details.open = state.expandTools || !item.bashDone || Boolean(item.isError) || (item.bashExitCode !== 0 && item.bashDone);
+    details.className = 'box-card' + (isBashError(item) ? ' err-card' : '');
+    details.open = state.expandTools || !item.bashDone || isBashError(item);
     details.innerHTML =
-      `<summary>${ICON_CHEV}${statusHtml}<span class="bash-tag">${prefix}</span>` +
+      `<summary>${ICON_CHEV}<span class="st-slot">${bashStatusHtml(item)}</span>` +
+      `<span class="bash-tag">${prefix}</span>` +
       `<span class="tool-arg" title="${escHtml(item.bashCmd || '')}">${escHtml(item.bashCmd || '')}</span>` +
       `<span class="meta-tag">${scope}</span></summary>`;
 
+    const summary = details.firstElementChild;
     const body = document.createElement('div');
     body.className = 'box-body';
     if (!hasBody) body.classList.add('is-hidden');
     details.appendChild(body);
 
+    refs.item = item;
     refs.body = body;
     refs.details = details;
+    refs.statusSlot = summary.querySelector('.st-slot');
+    refs.argEl = summary.querySelector('.tool-arg');
     refs.outputPre = null;
+    refs.spillEl = null;
     refs.bodyHydrated = false;
+    refs.userToggled = false;
+
+    summary.addEventListener('click', () => { refs.userToggled = true; });
+    summary.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') refs.userToggled = true;
+    });
 
     if (hasBody && details.open) {
       hydrateBashBody(item, refs);
     }
     details.addEventListener('toggle', () => {
-      if (details.open && (hasLongCmd || item.bashOutput || (item.bashTruncated && item.bashSpill))) {
+      const cur = refs.item;
+      if (details.open && (hasBashLongCmd(cur) || cur.bashOutput || (cur.bashTruncated && cur.bashSpill))) {
         body.classList.remove('is-hidden');
-        hydrateBashBody(item, refs);
+        hydrateBashBody(cur, refs);
       }
     });
 
     wrap.innerHTML = '';
     wrap.appendChild(details);
+  }
+
+  function updateBashCardInPlace(rec) {
+    const item = rec.item;
+    const refs = rec.refs;
+    refs.item = item;
+    if (!refs.details) {
+      populateBashCard(rec.node, item, refs);
+      return;
+    }
+
+    const err = isBashError(item);
+    refs.details.classList.toggle('err-card', err);
+    refs.statusSlot.innerHTML = bashStatusHtml(item);
+    refs.argEl.textContent = item.bashCmd || '';
+    refs.argEl.title = item.bashCmd || '';
+
+    const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+    refs.body.classList.toggle('is-hidden', !hasBody);
+
+    if (!refs.userToggled && err) {
+      refs.details.open = true;
+    }
+
+    if (!refs.details.open) {
+      refs.bodyHydrated = false;
+      refs.outputPre = null;
+      refs.spillEl = null;
+      return;
+    }
+
+    if (!hasBody) {
+      refs.body.innerHTML = '';
+      refs.outputPre = null;
+      refs.spillEl = null;
+      refs.bodyHydrated = true;
+      return;
+    }
+
+    if (!refs.bodyHydrated) {
+      hydrateBashBody(item, refs);
+      return;
+    }
+
+    // Mutate output <pre> and optional spill note in place without disrupting scroll position.
+    if (item.bashOutput) {
+      if (!refs.outputPre) {
+        const pre = document.createElement('pre');
+        pre.className = 'box-pre';
+        if (refs.spillEl) refs.body.insertBefore(pre, refs.spillEl);
+        else refs.body.appendChild(pre);
+        refs.outputPre = pre;
+      }
+      refs.outputPre.textContent = item.bashOutput;
+    } else if (refs.outputPre) {
+      refs.outputPre.remove();
+      refs.outputPre = null;
+    }
+
+    if (item.bashTruncated && item.bashSpill) {
+      if (!refs.spillEl) {
+        const spill = document.createElement('div');
+        spill.className = 'spill-note';
+        refs.body.appendChild(spill);
+        refs.spillEl = spill;
+      }
+      refs.spillEl.textContent = 'Full output: ' + item.bashSpill;
+    } else if (refs.spillEl) {
+      refs.spillEl.remove();
+      refs.spillEl = null;
+    }
   }
 
   function addItem(item) {
@@ -901,7 +1206,7 @@
     state.items.set(item.id, rec);
     el.transcript.appendChild(rec.node);
     if (item.kind === 'compaction') applyCompactedStyling();
-    scrollToBottom(false);
+    scheduleFrameFlush(true);
   }
 
   function applyCompactedStyling() {
@@ -938,8 +1243,47 @@
     }
   }
 
-  function scheduleAssistantFlush(id) {
-    state.dirtyAssistants.add(id);
+  function flushToolOutput(rec) {
+    const item = rec.item;
+    const refs = rec.refs;
+    const output = item.toolOutput || '';
+    if (output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
+      refs.autoOpened = true;
+      refs.details.open = true;
+    }
+    if (refs.details?.open) {
+      refs.body.classList.remove('is-hidden');
+      if (!refs.bodyHydrated) hydrateToolBody(item, refs);
+      if (!refs.outputPre && output) {
+        const pre = document.createElement('pre');
+        pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+        refs.body.appendChild(pre);
+        refs.outputPre = pre;
+        refs.bodyKind = 'text';
+      }
+      if (refs.outputPre) refs.outputPre.textContent = output;
+    }
+  }
+
+  function flushBashOutput(rec) {
+    const item = rec.item;
+    const refs = rec.refs;
+    const output = item.bashOutput || '';
+    if (refs.details?.open) {
+      refs.body.classList.remove('is-hidden');
+      if (!refs.bodyHydrated) hydrateBashBody(item, refs);
+      if (!refs.outputPre && output) {
+        const pre = document.createElement('pre');
+        pre.className = 'box-pre';
+        refs.body.appendChild(pre);
+        refs.outputPre = pre;
+      }
+      if (refs.outputPre) refs.outputPre.textContent = output;
+    }
+  }
+
+  function scheduleFrameFlush(wantScroll = true) {
+    if (wantScroll) state.pendingScroll = true;
     if (state.rafScheduled) return;
     state.rafScheduled = true;
     requestAnimationFrame(() => {
@@ -957,8 +1301,39 @@
         }
       }
       state.dirtyAssistants.clear();
-      scrollToBottom(false);
+
+      for (const toolId of state.dirtyTools) {
+        const rec = state.items.get(toolId);
+        if (rec) flushToolOutput(rec);
+      }
+      state.dirtyTools.clear();
+
+      for (const bashId of state.dirtyBashes) {
+        const rec = state.items.get(bashId);
+        if (rec) flushBashOutput(rec);
+      }
+      state.dirtyBashes.clear();
+
+      if (state.pendingScroll) {
+        state.pendingScroll = false;
+        scrollToBottom(false);
+      }
     });
+  }
+
+  function scheduleAssistantFlush(id) {
+    state.dirtyAssistants.add(id);
+    scheduleFrameFlush(true);
+  }
+
+  function scheduleToolFlush(id) {
+    state.dirtyTools.add(id);
+    scheduleFrameFlush(true);
+  }
+
+  function scheduleBashFlush(id) {
+    state.dirtyBashes.add(id);
+    scheduleFrameFlush(true);
   }
 
   // --- Stats, RunState & Snapshot ---
@@ -1211,6 +1586,10 @@
 
     const visibleItems = snap.items || [];
     state.items.clear();
+    state.dirtyAssistants.clear();
+    state.dirtyTools.clear();
+    state.dirtyBashes.clear();
+    state.pendingScroll = false;
     state.olderItems = [];
     state.olderBanner = null;
     el.transcript.innerHTML = '';
@@ -1873,6 +2252,7 @@
       const { id, entryId, stopReason } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
+      state.dirtyAssistants.delete(id);
       rec.item.streaming = false;
       if (entryId) rec.item.entryId = entryId;
       if (stopReason) rec.item.stopReason = stopReason;
@@ -1883,64 +2263,40 @@
       if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
       syncAssistantTruncBadge(rec.node, rec.item, rec.refs);
       attachCardActions(rec.node, rec.item);
-      scrollToBottom(false);
+      scheduleFrameFlush(true);
     });
     es.addEventListener('tool_update', (e) => {
       const { id, output } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.toolOutput = output;
-      if (output && !rec.item.toolDone && !rec.item.toolReadOnly && !rec.refs.autoOpened && rec.refs.details) {
-        rec.refs.autoOpened = true;
-        rec.refs.details.open = true;
-      }
-      if (rec.refs.details?.open) {
-        rec.refs.body.classList.remove('is-hidden');
-        if (!rec.refs.bodyHydrated) hydrateToolBody(rec.item, rec.refs);
-        if (!rec.refs.outputPre && output) {
-          const pre = document.createElement('pre');
-          pre.className = 'box-pre' + (rec.item.isError ? ' err-text' : '');
-          rec.refs.body.appendChild(pre);
-          rec.refs.outputPre = pre;
-        }
-        if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
-      }
-      scrollToBottom(false);
+      scheduleToolFlush(id);
     });
     es.addEventListener('tool_end', (e) => {
       const { item } = JSON.parse(e.data);
       const rec = state.items.get(item.id);
       if (!rec) { addItem(item); return; }
+      state.dirtyTools.delete(item.id);
       rec.item = item;
-      populateToolCard(rec.node, rec.item, rec.refs);
-      scrollToBottom(false);
+      updateToolCardInPlace(rec);
+      scheduleFrameFlush(true);
     });
     es.addEventListener('bash_update', (e) => {
       const { id, output } = JSON.parse(e.data);
       const rec = state.items.get(id);
       if (!rec) return;
       rec.item.bashOutput = output;
-      if (rec.refs.details?.open) {
-        rec.refs.body.classList.remove('is-hidden');
-        if (!rec.refs.bodyHydrated) hydrateBashBody(rec.item, rec.refs);
-        if (!rec.refs.outputPre && output) {
-          const pre = document.createElement('pre');
-          pre.className = 'box-pre';
-          rec.refs.body.appendChild(pre);
-          rec.refs.outputPre = pre;
-        }
-        if (rec.refs.outputPre) rec.refs.outputPre.textContent = output;
-      }
-      scrollToBottom(false);
+      scheduleBashFlush(id);
     });
     es.addEventListener('bash_end', (e) => {
       const { item } = JSON.parse(e.data);
       const rec = state.items.get(item.id);
       if (!rec) { addItem(item); return; }
+      state.dirtyBashes.delete(item.id);
       rec.item = item;
-      populateBashCard(rec.node, rec.item, rec.refs);
+      updateBashCardInPlace(rec);
       attachCardActions(rec.node, rec.item);
-      scrollToBottom(false);
+      scheduleFrameFlush(true);
     });
     es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
     es.addEventListener('run_state', (e) => applyRunState(JSON.parse(e.data)));
@@ -2026,6 +2382,9 @@
   el.btnExpand.addEventListener('click', () => {
     state.expandTools = !state.expandTools;
     el.btnExpand.classList.toggle('active', state.expandTools);
+    for (const rec of state.items.values()) {
+      if (rec.refs) rec.refs.userToggled = false;
+    }
     el.transcript.querySelectorAll('details.box-card, .card-compact details').forEach((d) => { d.open = state.expandTools; });
   });
 
@@ -2403,8 +2762,28 @@
     }
   });
 
+  function initComposerResizeObserver() {
+    if (!el.composerDock) return;
+    const syncHeight = (h) => {
+      const px = Math.max(120, Math.ceil(h || 0));
+      el.viewport.style.setProperty('--composer-h', px + 'px');
+      if (state.followTail) scheduleFrameFlush(true);
+    };
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight;
+          syncHeight(h);
+        }
+      });
+      ro.observe(el.composerDock);
+    }
+    syncHeight(el.composerDock.offsetHeight || 160);
+  }
+
   initTheme();
   initSidebar();
+  initComposerResizeObserver();
   connectSSE();
   el.composer.focus();
 })();

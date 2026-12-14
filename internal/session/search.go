@@ -5,13 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 )
 
 const (
 	maxSnippetsPerSession = 3
 	snippetContextRunes   = 44
+	maxSearchWorkers      = 8
 )
 
 // SearchSnippet describes a single matching line or turn inside a session.
@@ -71,13 +76,18 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 	if err != nil {
 		return nil, err
 	}
+	if len(sessions) == 0 {
+		return nil, nil
+	}
 
-	var results []SessionSearchResult
-	for _, sum := range sessions {
+	prefilter := canBytePrefilter(q)
+	slots := make([]SessionSearchResult, len(sessions))
+
+	searchOne := func(i int) error {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-
+		sum := sessions[i]
 		var matches []SearchSnippet
 		hits := 0
 
@@ -91,21 +101,66 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 		}
 
 		// Stream-scan full session JSONL text for deeper hits and EntryID navigation.
-		fileMatches, fileHits, serr := scanSessionFile(ctx, sum.Path, q, maxSnippetsPerSession-len(matches))
-		if serr != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
+		fileMatches, fileHits, serr := scanSessionFile(ctx, sum.Path, q, prefilter, maxSnippetsPerSession-len(matches))
+		if serr != nil && ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		hits += fileHits
 		matches = append(matches, fileMatches...)
 
 		if hits > 0 {
-			results = append(results, SessionSearchResult{
+			slots[i] = SessionSearchResult{
 				Summary:  sum,
 				Matches:  matches,
 				HitCount: hits,
-			})
+			}
+		}
+		return nil
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > maxSearchWorkers {
+		workers = maxSearchWorkers
+	}
+	if workers > len(sessions) {
+		workers = len(sessions)
+	}
+
+	if workers <= 1 {
+		for i := range sessions {
+			if err := searchOne(i); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(sessions) {
+						return
+					}
+					_ = searchOne(idx)
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+
+	results := make([]SessionSearchResult, 0, min(limit, len(sessions)))
+	for i := range slots {
+		if slots[i].HitCount > 0 {
+			results = append(results, slots[i])
 			if len(results) >= limit {
 				break
 			}
@@ -114,7 +169,68 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 	return results, nil
 }
 
-func scanSessionFile(ctx context.Context, path, lowerQuery string, maxSnippets int) ([]SearchSnippet, int, error) {
+// canBytePrefilter reports whether lowerQuery can safely pre-filter raw JSONL bytes before
+// json.Unmarshal without false negatives. Queries containing JSON-escaped characters (<, >, &,
+// ", \, control chars, U+2028/U+2029) or case-folding non-ASCII letters fall back to full decode.
+func canBytePrefilter(lowerQuery string) bool {
+	if lowerQuery == "" {
+		return false
+	}
+	for _, r := range lowerQuery {
+		if r < 0x20 {
+			return false
+		}
+		switch r {
+		case '<', '>', '&', '"', '\\', '\u2028', '\u2029':
+			return false
+		}
+		if r >= 0x80 && unicode.SimpleFold(r) != r {
+			return false
+		}
+	}
+	return true
+}
+
+// containsFoldASCII reports whether haystack contains lowerNeedle with ASCII case-folding
+// and exact byte matching for non-ASCII UTF-8 bytes (zero allocations).
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	nLen := len(lowerNeedle)
+	if nLen == 0 {
+		return true
+	}
+	hLen := len(haystack)
+	if nLen > hLen {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := hLen - nLen
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			hb := haystack[i+j]
+			if hb >= 'A' && hb <= 'Z' {
+				hb += 'a' - 'A'
+			}
+			if hb != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func scanSessionFile(ctx context.Context, path, lowerQuery string, prefilter bool, maxSnippets int) ([]SearchSnippet, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, err
@@ -137,6 +253,9 @@ func scanSessionFile(ctx context.Context, path, lowerQuery string, maxSnippets i
 		if len(raw) == 0 {
 			continue
 		}
+		if prefilter && !containsFoldASCII(raw, lowerQuery) {
+			continue
+		}
 
 		var e searchLine
 		if json.Unmarshal(raw, &e) != nil {
@@ -153,16 +272,12 @@ func scanSessionFile(ctx context.Context, path, lowerQuery string, maxSnippets i
 			continue
 		}
 		hits++
-		if len(snippets) < maxSnippets {
+		if maxSnippets > 0 && len(snippets) < maxSnippets {
 			snippets = append(snippets, SearchSnippet{
 				EntryID: e.ID,
 				Role:    role,
 				Text:    buildSnippet(text, idx, len(lowerQuery)),
 			})
-			if len(snippets) >= maxSnippets {
-				// Stop early once we have enough snippets for this session.
-				break
-			}
 		}
 	}
 	return snippets, hits, sc.Err()

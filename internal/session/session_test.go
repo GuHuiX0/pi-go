@@ -771,3 +771,106 @@ func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
 		t.Fatalf("expected only session A after delete, got %+v err=%v", afterDel, err)
 	}
 }
+
+func TestMetaCacheInvalidatesOnUpdateAndExternalChange(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	title1 := "Initial Title"
+	pinTrue := true
+	if _, err := UpdateSessionMeta(dir, sessDir, "s1", &title1, &pinTrue); err != nil {
+		t.Fatal(err)
+	}
+	got := GetSessionMeta(dir, sessDir, "s1")
+	if got.Title != "Initial Title" || !got.Pinned {
+		t.Fatalf("unexpected cached meta after update: %+v", got)
+	}
+
+	// Simulate an external process rewriting meta.json with different size/mtime.
+	metaPath := filepath.Join(sessDir, metaFileName)
+	extData := []byte("{\n  \"s1\": {\"title\": \"External Title Revised\", \"pinned\": false}\n}\n")
+	if err := os.WriteFile(metaPath, extData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(metaPath, future, future)
+
+	got2 := GetSessionMeta(dir, sessDir, "s1")
+	if got2.Title != "External Title Revised" || got2.Pinned {
+		t.Fatalf("expected cache invalidation on external write, got %+v", got2)
+	}
+
+	// Removing meta.json clears cache cleanly.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	got3 := GetSessionMeta(dir, sessDir, "s1")
+	if got3.Title != "" || got3.Pinned {
+		t.Fatalf("expected empty meta after removal, got %+v", got3)
+	}
+}
+
+func TestSearchSessionsPrefilterEscapedCharsCJKAndTrueHitCount(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	// Create 4 sessions in order to test parallel scan ordering + true hit counts + JSON-escaped queries.
+	var ids []string
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		s, err := New(dir, sessDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, s.ID())
+		if i == 1 {
+			// 6 matching entries in one session: snippets capped at 3, HitCount must be 6.
+			for k := 0; k < 6; k++ {
+				_, _ = s.AppendContent(llm.UserContent("row with needle_hit occurrence"), "", "", nil)
+			}
+			// JSON-escaped characters (<, >, &, ") and mixed CJK + ASCII text.
+			_, _ = s.AppendContent(llm.UserContent(`guard: if a < b && c > "d"`), "", "", nil)
+			_, _ = s.AppendContent(llm.UserContent("重构架构 Architecture 设计"), "", "", nil)
+		} else {
+			_, _ = s.AppendContent(llm.UserContent("common_parallel_token in session"), "", "", nil)
+		}
+	}
+
+	// 1. True HitCount > 3 while snippets stay capped at 3.
+	hits, err := SearchSessions(context.Background(), dir, sessDir, "NEEDLE_HIT", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Summary.ID != ids[1] {
+		t.Fatalf("expected single hit in session 1, got %+v", hits)
+	}
+	if len(hits[0].Matches) != maxSnippetsPerSession {
+		t.Fatalf("expected %d snippets, got %d", maxSnippetsPerSession, len(hits[0].Matches))
+	}
+	if hits[0].HitCount != 6 {
+		t.Fatalf("expected true HitCount=6 (not capped at 3), got %d", hits[0].HitCount)
+	}
+
+	// 2. JSON-escaped query (<, >, &, ") must fall back cleanly without false negatives.
+	escHits, err := SearchSessions(context.Background(), dir, sessDir, `a < b && c > "d"`, 10)
+	if err != nil || len(escHits) != 1 || escHits[0].Summary.ID != ids[1] {
+		t.Fatalf("expected escaped-char query to match session 1, got %+v err=%v", escHits, err)
+	}
+
+	// 3. Mixed CJK + ASCII case-insensitive search.
+	cjkHits, err := SearchSessions(context.Background(), dir, sessDir, "架构 arch", 10)
+	if err != nil || len(cjkHits) != 1 || cjkHits[0].Summary.ID != ids[1] {
+		t.Fatalf("expected mixed CJK+ASCII query to match session 1, got %+v err=%v", cjkHits, err)
+	}
+
+	// 4. Parallel search across multiple sessions preserves deterministic newest-first order.
+	parHits, err := SearchSessions(context.Background(), dir, sessDir, "common_parallel_token", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parHits) != 3 || parHits[0].Summary.ID != ids[3] || parHits[1].Summary.ID != ids[2] || parHits[2].Summary.ID != ids[0] {
+		t.Fatalf("expected newest-first order [%s %s %s], got %+v", ids[3], ids[2], ids[0], parHits)
+	}
+}

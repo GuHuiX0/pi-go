@@ -221,9 +221,7 @@ func ListSessions(cwd, sessionDir string) ([]SessionSummary, error) {
 		return nil, err
 	}
 
-	metaMu.Lock()
-	metaMap := loadMetaFile(dir)
-	metaMu.Unlock()
+	metaMap := loadMetaFileCached(dir)
 
 	var out []SessionSummary
 	for _, de := range dirEntries {

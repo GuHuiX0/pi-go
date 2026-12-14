@@ -35,6 +35,7 @@ const (
 	maxInputBodyBytes   = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
 	sseSubscriberBuffer = 1024
 	sseKeepalivePeriod  = 20 * time.Second
+	deltaCoalesceWindow = 16 * time.Millisecond
 )
 
 // Options configures the local WebUI server.
@@ -137,6 +138,13 @@ type subscriber struct {
 	ch chan sseMessage
 }
 
+type pendingAssistantDelta struct {
+	id    string
+	kind  string
+	buf   strings.Builder
+	timer *time.Timer
+}
+
 // Server serves the embedded WebUI, REST actions, and live SSE event stream over a shared agent.Runtime.
 type Server struct {
 	rt           *agent.Runtime
@@ -162,6 +170,7 @@ type Server struct {
 	queuedFollowUps []preparedInput
 
 	subs         map[*subscriber]struct{}
+	pendingDelta pendingAssistantDelta
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -247,6 +256,7 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	cancel := s.cancelRun
 	done := s.runDone
+	s.stopPendingDeltaLocked()
 	for sub := range s.subs {
 		close(sub.ch)
 		delete(s.subs, sub)
@@ -491,7 +501,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	if !s.validateHost(r) {
@@ -504,24 +513,21 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := r.PathValue("file")
-	var contentType string
-	switch name {
-	case "app.css":
-		contentType = "text/css; charset=utf-8"
-	case "app.js":
-		contentType = "text/javascript; charset=utf-8"
-	default:
+	asset, ok := loadStaticAssets()[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 
-	data, err := staticFS.ReadFile("static/" + name)
-	if err != nil {
-		http.NotFound(w, r)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", asset.etag)
+	if etagMatches(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	_, _ = w.Write(data)
+
+	w.Header().Set("Content-Type", asset.contentType)
+	_, _ = w.Write(asset.data)
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -551,6 +557,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
+	// Flush any pending coalesced deltas to existing subscribers BEFORE registering the new
+	// subscriber so the newcomer's atomic snapshot never duplicates an already-included delta.
+	s.flushPendingDeltaLocked()
 	s.subs[sub] = struct{}{}
 	snap := s.buildSnapshotLocked()
 	s.mu.Unlock()

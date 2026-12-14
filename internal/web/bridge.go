@@ -202,15 +202,11 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		if created {
 			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
 		}
-		li.appendThought(ev.Delta)
-		s.broadcastLocked("assistant_delta", map[string]any{
-			"id":    li.item.ID,
-			"kind":  "thought",
-			"delta": ev.Delta,
-		})
 		if prevLabel != s.runLabel {
 			s.broadcastLocked("run_state", s.buildRunStateLocked())
 		}
+		li.appendThought(ev.Delta)
+		s.queueAssistantDeltaLocked(li.item.ID, "thought", ev.Delta)
 
 	case agent.EventTextDelta:
 		prevLabel := s.runLabel
@@ -219,15 +215,11 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		if created {
 			s.broadcastLocked("item_add", map[string]any{"item": li.materialize()})
 		}
-		li.appendText(ev.Delta)
-		s.broadcastLocked("assistant_delta", map[string]any{
-			"id":    li.item.ID,
-			"kind":  "text",
-			"delta": ev.Delta,
-		})
 		if prevLabel != s.runLabel {
 			s.broadcastLocked("run_state", s.buildRunStateLocked())
 		}
+		li.appendText(ev.Delta)
+		s.queueAssistantDeltaLocked(li.item.ID, "text", ev.Delta)
 
 	case agent.EventAssistantEnd:
 		if id := s.transcript.finishStreamingAssistant(ev.EntryID, ev.StopReason); id != "" {
@@ -391,7 +383,76 @@ func (s *Server) finishRunLocked(err error) {
 	}
 }
 
+func (s *Server) queueAssistantDeltaLocked(id, kind, delta string) {
+	if delta == "" || len(s.subs) == 0 {
+		return
+	}
+	if s.pendingDelta.buf.Len() > 0 && (s.pendingDelta.id != id || s.pendingDelta.kind != kind) {
+		s.flushPendingDeltaLocked()
+	}
+	s.pendingDelta.id = id
+	s.pendingDelta.kind = kind
+	s.pendingDelta.buf.WriteString(delta)
+	if s.pendingDelta.timer == nil {
+		s.pendingDelta.timer = time.AfterFunc(deltaCoalesceWindow, s.flushPendingDelta)
+	}
+}
+
+func (s *Server) flushPendingDelta() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.shutdownCh:
+		s.stopPendingDeltaLocked()
+		return
+	default:
+	}
+	s.flushPendingDeltaLocked()
+}
+
+func (s *Server) stopPendingDeltaLocked() {
+	if s.pendingDelta.timer != nil {
+		s.pendingDelta.timer.Stop()
+		s.pendingDelta.timer = nil
+	}
+	s.pendingDelta.id = ""
+	s.pendingDelta.kind = ""
+	s.pendingDelta.buf.Reset()
+}
+
+func (s *Server) flushPendingDeltaLocked() {
+	if s.pendingDelta.timer != nil {
+		s.pendingDelta.timer.Stop()
+		s.pendingDelta.timer = nil
+	}
+	if s.pendingDelta.buf.Len() == 0 {
+		s.pendingDelta.id = ""
+		s.pendingDelta.kind = ""
+		return
+	}
+	id := s.pendingDelta.id
+	kind := s.pendingDelta.kind
+	delta := s.pendingDelta.buf.String()
+	s.pendingDelta.id = ""
+	s.pendingDelta.kind = ""
+	s.pendingDelta.buf.Reset()
+
+	if len(s.subs) == 0 {
+		return
+	}
+	data, err := json.Marshal(map[string]any{
+		"id":    id,
+		"kind":  kind,
+		"delta": delta,
+	})
+	if err != nil {
+		return
+	}
+	s.broadcastRawLocked("assistant_delta", data)
+}
+
 func (s *Server) broadcastLocked(event string, payload any) {
+	s.flushPendingDeltaLocked()
 	if len(s.subs) == 0 {
 		return
 	}

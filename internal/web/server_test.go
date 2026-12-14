@@ -1383,3 +1383,186 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 		t.Fatalf("expected Model and CreatedAt in /api/sessions, got %+v", sBody.Sessions)
 	}
 }
+
+func TestWebStaticETagAndNotModified(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	const tok = "etag-tok"
+	srv := NewServer(rt, tok, "", nil)
+	defer srv.Stop()
+
+	for _, path := range []string{"/static/app.js", "/static/app.css"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d", path, rec.Code)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s: expected non-empty ETag header", path)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache" {
+			t.Fatalf("GET %s: expected Cache-Control private, no-cache, got %q", path, cc)
+		}
+
+		// Exact ETag returns 304 with empty body.
+		rec304 := httptest.NewRecorder()
+		req304 := httptest.NewRequest(http.MethodGet, path, nil)
+		req304.Header.Set("Authorization", "Bearer "+tok)
+		req304.Header.Set("If-None-Match", etag)
+		srv.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+			t.Fatalf("GET %s with matching ETag: expected 304 empty body, got code=%d len=%d", path, rec304.Code, rec304.Body.Len())
+		}
+
+		// Weak ETag prefix also matches per RFC 9110 weak comparison.
+		recWeak := httptest.NewRecorder()
+		reqWeak := httptest.NewRequest(http.MethodGet, path, nil)
+		reqWeak.Header.Set("Authorization", "Bearer "+tok)
+		reqWeak.Header.Set("If-None-Match", "W/"+etag)
+		srv.ServeHTTP(recWeak, reqWeak)
+		if recWeak.Code != http.StatusNotModified {
+			t.Fatalf("GET %s with weak ETag: expected 304, got %d", path, recWeak.Code)
+		}
+
+		// Mismatched ETag returns 200 with full asset body.
+		recMiss := httptest.NewRecorder()
+		reqMiss := httptest.NewRequest(http.MethodGet, path, nil)
+		reqMiss.Header.Set("Authorization", "Bearer "+tok)
+		reqMiss.Header.Set("If-None-Match", `"stale-etag"`)
+		srv.ServeHTTP(recMiss, reqMiss)
+		if recMiss.Code != http.StatusOK || recMiss.Body.Len() == 0 {
+			t.Fatalf("GET %s with stale ETag: expected 200 non-empty body, got code=%d len=%d", path, recMiss.Code, recMiss.Body.Len())
+		}
+	}
+}
+
+func TestWebAssistantDeltaCoalescingAndOrder(t *testing.T) {
+	dir := t.TempDir()
+
+	// Emit 24 rapid thought chunks followed by 24 rapid text chunks in one turn.
+	var expectedThought, expectedText strings.Builder
+	for i := 0; i < 24; i++ {
+		expectedThought.WriteString("t")
+		expectedText.WriteString("a")
+	}
+
+	burstStream := func(ctx context.Context, model string, contents []*genai.Content, cfg *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			for i := 0; i < 24; i++ {
+				if !yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "t", Thought: true}},
+						},
+					}},
+				}, nil) {
+					return
+				}
+			}
+			for i := 0; i < 24; i++ {
+				fr := genai.FinishReasonUnspecified
+				if i == 23 {
+					fr = genai.FinishReasonStop
+				}
+				if !yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "a"}},
+						},
+						FinishReason: fr,
+					}},
+				}, nil) {
+					return
+				}
+			}
+		}
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    burstStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "coal-tok"
+	ts := httptest.NewUnstartedServer(nil)
+	host := ts.Listener.Addr().String()
+	srv := NewServer(rt, tok, host, nil)
+	ts.Config.Handler = srv
+	ts.Start()
+	defer ts.Close()
+	defer srv.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, closeStream := openSSE(t, ctx, ts.URL+"/api/events", tok)
+	defer closeStream()
+	_ = waitFrame(t, ch, 3*time.Second) // initial snapshot
+
+	body, _ := json.Marshal(map[string]any{"text": "burst test"})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/input", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Origin", "http://"+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/input, got %d", resp.StatusCode)
+	}
+
+	var gotThought, gotText strings.Builder
+	deltaFrames := 0
+	sawEnd := false
+	deadline := time.After(5 * time.Second)
+	for !sawEnd {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for assistant_end (thought=%q text=%q frames=%d)", gotThought.String(), gotText.String(), deltaFrames)
+		case f := <-ch:
+			switch f.Event {
+			case "assistant_delta":
+				deltaFrames++
+				var d struct {
+					Kind  string `json:"kind"`
+					Delta string `json:"delta"`
+				}
+				_ = json.Unmarshal([]byte(f.Data), &d)
+				if d.Kind == "thought" {
+					gotThought.WriteString(d.Delta)
+				} else if d.Kind == "text" {
+					gotText.WriteString(d.Delta)
+				}
+			case "assistant_end":
+				sawEnd = true
+			}
+		}
+	}
+
+	if gotThought.String() != expectedThought.String() {
+		t.Fatalf("thought mismatch: got %q (%d), want %q (%d)", gotThought.String(), gotThought.Len(), expectedThought.String(), expectedThought.Len())
+	}
+	if gotText.String() != expectedText.String() {
+		t.Fatalf("text mismatch: got %q (%d), want %q (%d)", gotText.String(), gotText.Len(), expectedText.String(), expectedText.Len())
+	}
+	if deltaFrames >= 48 {
+		t.Fatalf("expected 48 rapid deltas to coalesce into fewer SSE frames, got %d", deltaFrames)
+	}
+}

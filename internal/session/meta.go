@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	metaFileName  = "meta.json"
-	maxTitleRunes = 120
+	metaFileName        = "meta.json"
+	maxTitleRunes       = 120
+	maxMetaCacheEntries = 64
 )
 
 // SessionMeta stores mutable UI metadata (custom title, pinned state) outside append-only
@@ -25,22 +26,75 @@ type SessionMeta struct {
 	Pinned bool   `json:"pinned,omitempty"`
 }
 
-var metaMu sync.Mutex
-
-func loadMetaFile(dir string) map[string]SessionMeta {
-	path := filepath.Join(dir, metaFileName)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return make(map[string]SessionMeta)
-	}
-	out := make(map[string]SessionMeta)
-	if err := json.Unmarshal(data, &out); err != nil {
-		return make(map[string]SessionMeta)
-	}
-	return out
+type cachedMetaFile struct {
+	size        int64
+	modTimeNano int64
+	data        map[string]SessionMeta
 }
 
-func saveMetaFile(dir string, meta map[string]SessionMeta) error {
+var (
+	metaWriteMu sync.Mutex
+	metaCacheMu sync.RWMutex
+	metaCache   = make(map[string]cachedMetaFile)
+)
+
+func cloneMetaMap(src map[string]SessionMeta) map[string]SessionMeta {
+	dst := make(map[string]SessionMeta, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// loadMetaFileCached returns a read-only map of session metadata for dir, caching parsed
+// meta.json contents by (dir, size, modTime) so frequent reads never re-read or re-unmarshal disk.
+// Callers must NOT mutate the returned map.
+func loadMetaFileCached(dir string) map[string]SessionMeta {
+	path := filepath.Join(dir, metaFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			metaCacheMu.Lock()
+			delete(metaCache, dir)
+			metaCacheMu.Unlock()
+		}
+		return nil
+	}
+
+	size := info.Size()
+	modNano := info.ModTime().UnixNano()
+
+	metaCacheMu.RLock()
+	if hit, ok := metaCache[dir]; ok && hit.size == size && hit.modTimeNano == modNano {
+		data := hit.data
+		metaCacheMu.RUnlock()
+		return data
+	}
+	metaCacheMu.RUnlock()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	parsed := make(map[string]SessionMeta)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+
+	metaCacheMu.Lock()
+	if len(metaCache) >= maxMetaCacheEntries {
+		clear(metaCache)
+	}
+	metaCache[dir] = cachedMetaFile{
+		size:        size,
+		modTimeNano: modNano,
+		data:        parsed,
+	}
+	metaCacheMu.Unlock()
+	return parsed
+}
+
+func saveMetaFileLocked(dir string, meta map[string]SessionMeta) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -50,10 +104,31 @@ func saveMetaFile(dir string, meta map[string]SessionMeta) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return fsutil.AtomicWrite(path, 0o600, ".pi-meta-*", func(w io.Writer) error {
+	if err := fsutil.AtomicWrite(path, 0o600, ".pi-meta-*", func(w io.Writer) error {
 		_, werr := w.Write(encoded)
 		return werr
-	})
+	}); err != nil {
+		return err
+	}
+
+	if info, serr := os.Stat(path); serr == nil {
+		snapshot := cloneMetaMap(meta)
+		metaCacheMu.Lock()
+		if len(metaCache) >= maxMetaCacheEntries {
+			clear(metaCache)
+		}
+		metaCache[dir] = cachedMetaFile{
+			size:        info.Size(),
+			modTimeNano: info.ModTime().UnixNano(),
+			data:        snapshot,
+		}
+		metaCacheMu.Unlock()
+	} else {
+		metaCacheMu.Lock()
+		delete(metaCache, dir)
+		metaCacheMu.Unlock()
+	}
+	return nil
 }
 
 // GetSessionMeta returns saved title/pinned metadata for sessionID.
@@ -62,9 +137,7 @@ func GetSessionMeta(cwd, sessionDir, sessionID string) SessionMeta {
 	if err != nil {
 		return SessionMeta{}
 	}
-	metaMu.Lock()
-	defer metaMu.Unlock()
-	return loadMetaFile(dir)[sessionID]
+	return loadMetaFileCached(dir)[sessionID]
 }
 
 // UpdateSessionMeta updates title and/or pinned state for sessionID in meta.json.
@@ -79,10 +152,10 @@ func UpdateSessionMeta(cwd, sessionDir, sessionID string, title *string, pinned 
 		return SessionMeta{}, err
 	}
 
-	metaMu.Lock()
-	defer metaMu.Unlock()
+	metaWriteMu.Lock()
+	defer metaWriteMu.Unlock()
 
-	all := loadMetaFile(dir)
+	all := cloneMetaMap(loadMetaFileCached(dir))
 	cur := all[sessionID]
 	if title != nil {
 		clean := strings.Join(strings.Fields(strings.TrimSpace(*title)), " ")
@@ -100,7 +173,7 @@ func UpdateSessionMeta(cwd, sessionDir, sessionID string, title *string, pinned 
 	} else {
 		all[sessionID] = cur
 	}
-	if err := saveMetaFile(dir, all); err != nil {
+	if err := saveMetaFileLocked(dir, all); err != nil {
 		return SessionMeta{}, err
 	}
 	return cur, nil
@@ -129,13 +202,13 @@ func DeleteSession(cwd, sessionDir, ref string) (string, error) {
 	summaryCacheMu.Unlock()
 
 	if dir, derr := ResolveSessionDir(cwd, sessionDir); derr == nil && sessID != "" {
-		metaMu.Lock()
-		all := loadMetaFile(dir)
+		metaWriteMu.Lock()
+		all := cloneMetaMap(loadMetaFileCached(dir))
 		if _, exists := all[sessID]; exists {
 			delete(all, sessID)
-			_ = saveMetaFile(dir, all)
+			_ = saveMetaFileLocked(dir, all)
 		}
-		metaMu.Unlock()
+		metaWriteMu.Unlock()
 	}
 	return sessID, nil
 }

@@ -610,13 +610,13 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
 .viewport {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 20px 180px;
+  padding: 16px 20px calc(var(--composer-h, 160px) + 20px);
   display: flex;
   flex-direction: column;
 }
 .viewport.empty-mode {
   justify-content: center;
-  padding-bottom: 160px;
+  padding-bottom: calc(var(--composer-h, 160px) + 16px);
 }
 .transcript {
   width: 100%;
@@ -626,7 +626,7 @@ header.topbar.scrolled { border-bottom-color: var(--border); }
   flex-direction: column;
   gap: 20px;
 }
-.transcript > :not(:last-child) {
+.transcript > :not(:nth-last-child(-n+6)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
@@ -1008,6 +1008,11 @@ details.box-card > summary .chev {
   flex-shrink: 0;
 }
 details.box-card[open] > summary .chev { transform: rotate(90deg); }
+.st-slot {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
 .st-ok { color: var(--green); }
 .st-err { color: var(--red); }
 .st-run { color: var(--amber); }
