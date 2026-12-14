@@ -1,0 +1,1365 @@
+From 3fe39d5d95883ed2aa10304671cfc7e3b49f9d50 Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Mon, 14 Dec 2026 03:29:09 -0500
+Subject: [PATCH] Optimize session store, search/cache, agent events, and
+ persist ToolMeta
+
+- Return (string, error) entry IDs from Store.Append* instead of deep-cloning full Entry structs; share immutable InlineData.Data slices via llm.CloneContentSharedMedia and guard os.MkdirAll behind !s.headerSaved.
+- Persist formatted ToolMeta map[string]string on session.Entry (AppendContentWithToolData) and populate it in agent.Runtime.executeToolCalls.
+- Unify duplicated compaction-boundary walking into findLastCompactionIndex / activeEntryRange and remove redundant buildContextFromEntries in EstimateContextTokens.
+- Optimize session search (bytes.IndexByte ASCII fold, deterministic newest-first watermark early-stop) and replace full clear() cache cliffs in discovery.go/meta.go with bounded FIFO eviction.
+- Tune fileindex.go TTL (15s) + bounded max-heap shortest-path selection.
+- Remove dead TUI leftovers (SlashHints, SlashCommandHasArgs, InlineImageLabelsFrom*) and no-op EventUsage/EventTurnEnd emissions.
+---
+ internal/agent/agent.go          |  72 ++++++++---------
+ internal/app/app_test.go         |  27 +++++++
+ internal/app/attachments.go      |  32 --------
+ internal/app/commands.go         |  29 -------
+ internal/app/fileindex.go        |  58 +++++++++++++-
+ internal/llm/gemini.go           |  12 ++-
+ internal/session/compaction.go   |  64 +++++++--------
+ internal/session/discovery.go    |  31 ++++++--
+ internal/session/meta.go         |  40 ++++++----
+ internal/session/search.go       |  61 ++++++++++++---
+ internal/session/session_test.go | 129 +++++++++++++++++++++++++-----
+ internal/session/store.go        | 130 +++++++++++++++++++------------
+ internal/web/server_test.go      |   8 +-
+ 13 files changed, 454 insertions(+), 239 deletions(-)
+
+diff --git a/internal/agent/agent.go b/internal/agent/agent.go
+index 555a179..e7e8807 100644
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -47,7 +47,6 @@ const (
+ 	EventToolStart        EventKind = "tool_start"
+ 	EventToolUpdate       EventKind = "tool_update"
+ 	EventToolEnd          EventKind = "tool_end"
+-	EventUsage            EventKind = "usage"
+ 	EventAssistantEnd     EventKind = "assistant_end"
+ 	EventCompactionStart  EventKind = "compaction_start"
+ 	EventCompactionEnd    EventKind = "compaction_end"
+@@ -56,7 +55,6 @@ const (
+ 	EventBashEnd          EventKind = "bash_end"
+ 	EventSteeringInjected EventKind = "steering_injected"
+ 	EventError            EventKind = "error"
+-	EventTurnEnd          EventKind = "turn_end"
+ )
+ 
+ // Event carries incremental updates from the agent loop to the UI.
+@@ -536,13 +534,13 @@ func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool,
+ 		return false, nil
+ 	}
+ 	for _, sc := range queued {
+-		entry, perr := store.AppendContent(sc, "", "", nil)
++		entryID, perr := store.AppendContent(sc, "", "", nil)
+ 		if perr != nil {
+ 			perr = fmt.Errorf("persist steering message: %w", perr)
+ 			send(Event{Kind: EventError, Err: perr})
+ 			return false, perr
+ 		}
+-		send(Event{Kind: EventSteeringInjected, EntryID: entry.ID, Content: llm.CloneContent(sc)})
++		send(Event{Kind: EventSteeringInjected, EntryID: entryID, Content: llm.CloneContentSharedMedia(sc)})
+ 	}
+ 	return true, nil
+ }
+@@ -560,21 +558,20 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 	if userContent == nil || len(userContent.Parts) == 0 {
+ 		return errors.New("prompt content cannot be empty")
+ 	}
+-	content := llm.CloneContent(userContent)
++	content := userContent
+ 	if content.Role == "" {
+-		content.Role = genai.RoleUser
++		content = &genai.Content{Role: genai.RoleUser, Parts: userContent.Parts}
+ 	}
+ 
+ 	store := r.Store()
+-	userEntry, err := store.AppendContent(content, "", "", nil)
++	userEntryID, err := store.AppendContent(content, "", "", nil)
+ 	if err != nil {
+ 		err = fmt.Errorf("persist user message: %w", err)
+ 		send(Event{Kind: EventError, Err: err})
+ 		return err
+ 	}
+ 
+-	send(Event{Kind: EventTurnStart, EntryID: userEntry.ID})
+-	defer send(Event{Kind: EventTurnEnd})
++	send(Event{Kind: EventTurnStart, EntryID: userEntryID})
+ 
+ 	overflowRetried := false
+ 	callSeq := 0
+@@ -614,10 +611,6 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 			OnThought: func(delta string) {
+ 				send(Event{Kind: EventThoughtDelta, Delta: delta})
+ 			},
+-			OnUsage: func(u llm.Usage) {
+-				uCopy := u
+-				send(Event{Kind: EventUsage, Usage: &uCopy})
+-			},
+ 		})
+ 
+ 		if err != nil {
+@@ -628,8 +621,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 				}
+ 			}
+ 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
+-				entry, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+-				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, StopReason: turnRes.StopReason, Content: partial})
++				entryID, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
++				send(Event{Kind: EventAssistantEnd, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
+ 			}
+ 			if !errors.Is(err, context.Canceled) {
+ 				send(Event{Kind: EventError, Err: err})
+@@ -638,13 +631,13 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 		}
+ 
+ 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
+-			modelEntry, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
++			modelEntryID, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+ 			if perr != nil {
+ 				perr = fmt.Errorf("persist model turn: %w", perr)
+ 				send(Event{Kind: EventError, Err: perr})
+ 				return perr
+ 			}
+-			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, StopReason: turnRes.StopReason, Content: turnRes.Content})
++			send(Event{Kind: EventAssistantEnd, EntryID: modelEntryID, StopReason: turnRes.StopReason, Content: turnRes.Content})
+ 		}
+ 
+ 		calls := llm.ContentFunctionCalls(turnRes.Content)
+@@ -661,10 +654,10 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 
+ 		// Execute requested function calls, running consecutive read-only calls concurrently,
+ 		// and always persist a matching FunctionResponse for every call in original order.
+-		respParts, toolDiffs, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
++		respParts, toolDiffs, toolMeta, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
+ 
+ 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
+-		if _, perr := store.AppendContentWithDiffs(toolTurn, "", "", nil, toolDiffs); perr != nil {
++		if _, perr := store.AppendContentWithToolData(toolTurn, "", "", nil, toolDiffs, toolMeta); perr != nil {
+ 			perr = fmt.Errorf("persist tool responses: %w", perr)
+ 			send(Event{Kind: EventError, Err: perr})
+ 			return perr
+@@ -685,9 +678,10 @@ func (r *Runtime) executeToolCalls(
+ 	calls []*genai.FunctionCall,
+ 	callSeq *int,
+ 	send func(Event),
+-) ([]*genai.Part, map[string]string, error) {
++) ([]*genai.Part, map[string]string, map[string]string, error) {
+ 	respParts := make([]*genai.Part, len(calls))
+ 	diffs := make([]string, len(calls))
++	metas := make([]string, len(calls))
+ 	var cancelErr error
+ 
+ 	for i := 0; i < len(calls); {
+@@ -710,7 +704,7 @@ func (r *Runtime) executeToolCalls(
+ 		batchLen := batchEnd - i
+ 		if batchLen == 1 {
+ 			key := nextCallKey(calls[i], callSeq)
+-			respParts[i], diffs[i] = r.runSingleToolCall(ctx, calls[i], key, send)
++			respParts[i], diffs[i], metas[i] = r.runSingleToolCall(ctx, calls[i], key, send)
+ 		} else {
+ 			keys := make([]string, batchLen)
+ 			for off := 0; off < batchLen; off++ {
+@@ -728,7 +722,7 @@ func (r *Runtime) executeToolCalls(
+ 					defer wg.Done()
+ 					sem <- struct{}{}
+ 					defer func() { <-sem }()
+-					respParts[idx], diffs[idx] = r.runToolCallBody(ctx, call, key, send)
++					respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, call, key, send)
+ 				}()
+ 			}
+ 			wg.Wait()
+@@ -740,21 +734,27 @@ func (r *Runtime) executeToolCalls(
+ 		i = batchEnd
+ 	}
+ 
+-	var toolDiffs map[string]string
+-	for idx, d := range diffs {
+-		if d == "" {
++	toolDiffs := collectPerCallStrings(calls, diffs)
++	toolMeta := collectPerCallStrings(calls, metas)
++	return respParts, toolDiffs, toolMeta, cancelErr
++}
++
++func collectPerCallStrings(calls []*genai.FunctionCall, vals []string) map[string]string {
++	var out map[string]string
++	for idx, v := range vals {
++		if v == "" {
+ 			continue
+ 		}
+-		if toolDiffs == nil {
+-			toolDiffs = make(map[string]string)
++		if out == nil {
++			out = make(map[string]string)
+ 		}
+ 		key := fmt.Sprintf("#%d", idx)
+ 		if calls[idx] != nil && calls[idx].ID != "" {
+ 			key = calls[idx].ID
+ 		}
+-		toolDiffs[key] = d
++		out[key] = v
+ 	}
+-	return respParts, toolDiffs, cancelErr
++	return out
+ }
+ 
+ func nextCallKey(call *genai.FunctionCall, seq *int) string {
+@@ -765,12 +765,12 @@ func nextCallKey(call *genai.FunctionCall, seq *int) string {
+ 	return fmt.Sprintf("call_%d", *seq)
+ }
+ 
+-func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
++func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
+ 	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
+ 	return r.runToolCallBody(ctx, call, callKey, send)
+ }
+ 
+-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
++func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
+ 	var (
+ 		res     tool.Result
+ 		toolErr error
+@@ -795,7 +795,7 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
+ 		ToolResult:   &resCopy,
+ 		Err:          toolErr,
+ 	})
+-	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff
++	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff, tool.FormatMeta(res.Meta)
+ }
+ 
+ // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
+@@ -826,12 +826,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
+ 		ExcludeFromContext: excludeFromContext,
+ 	}
+ 	store := r.Store()
+-	bashEntry, perr := store.AppendBash(rec)
++	bashEntryID, perr := store.AppendBash(rec)
+ 	if perr != nil {
+ 		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
+ 		return rec, perr
+ 	}
+-	send(Event{Kind: EventBashEnd, EntryID: bashEntry.ID, Bash: &rec})
++	send(Event{Kind: EventBashEnd, EntryID: bashEntryID, Bash: &rec})
+ 	return rec, nil
+ }
+ 
+@@ -877,11 +877,11 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string,
+ 		return session.CompactionRecord{}, err
+ 	}
+ 	rec.Reason = reason
+-	compEntry, perr := store.AppendCompaction(rec)
++	compEntryID, perr := store.AppendCompaction(rec)
+ 	if perr != nil {
+ 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
+ 		return session.CompactionRecord{}, perr
+ 	}
+-	send(Event{Kind: EventCompactionEnd, EntryID: compEntry.ID, Reason: reason, Compaction: &rec})
++	send(Event{Kind: EventCompactionEnd, EntryID: compEntryID, Reason: reason, Compaction: &rec})
+ 	return rec, nil
+ }
+diff --git a/internal/app/app_test.go b/internal/app/app_test.go
+index aff2301..5b5be41 100644
+--- a/internal/app/app_test.go
++++ b/internal/app/app_test.go
+@@ -160,3 +160,30 @@ func TestGitIgnoreAwareFileIndex(t *testing.T) {
+ 		t.Fatalf("expected .gitignore files excluded from autocomplete index, got %+v", names)
+ 	}
+ }
++
++func TestMatchFilePathsEmptyQuerySelection(t *testing.T) {
++	raw := []string{
++		"internal/web/static/transcript.js",
++		"README.md",
++		"go.mod",
++		"a.go",
++		"b.go",
++		"cmd/pi/main.go",
++		"main.go",
++		"go.sum",
++	}
++	indexed := make([]IndexedFile, len(raw))
++	for i, p := range raw {
++		indexed[i] = makeIndexedFile(p)
++	}
++	got := MatchFilePaths(indexed, "", 4)
++	want := []string{"a.go", "b.go", "go.mod", "go.sum"}
++	if len(got) != len(want) {
++		t.Fatalf("MatchFilePaths empty query len=%d, want %d: %v", len(got), len(want), got)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Fatalf("MatchFilePaths[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
++		}
++	}
++}
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index 8057ac6..9328a6a 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -183,24 +183,6 @@ func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
+ 	return "", false
+ }
+ 
+-// InlineImageLabelsFromContent extracts display labels for inline binary parts in a Content.
+-func InlineImageLabelsFromContent(c *genai.Content) []string {
+-	if c == nil {
+-		return nil
+-	}
+-	var out []string
+-	for _, p := range c.Parts {
+-		if p != nil && p.InlineData != nil {
+-			mime := p.InlineData.MIMEType
+-			if mime == "" {
+-				mime = "application/octet-stream"
+-			}
+-			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
+-		}
+-	}
+-	return out
+-}
+-
+ // ImageAttachmentRef pairs a display label with its content-addressed SHA-256 digest and metadata.
+ type ImageAttachmentRef struct {
+ 	Label    string
+@@ -276,17 +258,3 @@ func InlineImageRefsFromEntry(e session.Entry) []ImageAttachmentRef {
+ 	}
+ 	return out
+ }
+-
+-// InlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
+-// parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
+-func InlineImageLabelsFromEntry(e session.Entry) []string {
+-	refs := InlineImageRefsFromEntry(e)
+-	if len(refs) == 0 {
+-		return nil
+-	}
+-	out := make([]string, len(refs))
+-	for i, r := range refs {
+-		out[i] = r.Label
+-	}
+-	return out
+-}
+diff --git a/internal/app/commands.go b/internal/app/commands.go
+index bf62d26..c7089e0 100644
+--- a/internal/app/commands.go
++++ b/internal/app/commands.go
+@@ -80,16 +80,6 @@ var BuiltinCommands = []SlashCommandInfo{
+ 	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
+ }
+ 
+-// SlashCommandHasArgs reports whether a built-in slash command accepts an argument after a space.
+-func SlashCommandHasArgs(name string) bool {
+-	for _, c := range BuiltinCommands {
+-		if c.Name == name {
+-			return c.HasArgs
+-		}
+-	}
+-	return false
+-}
+-
+ // CommandAction specifies what the frontend should do after handling a slash command.
+ type CommandAction int
+ 
+@@ -368,22 +358,3 @@ func formatSessionsList(list []session.SessionSummary, currentID string) string
+ 	sb.WriteString("\nUse /resume <index|id> to switch.")
+ 	return sb.String()
+ }
+-
+-// SlashHints returns matching slash command hints for the current input prefix.
+-func SlashHints(input string) string {
+-	trimmed := strings.TrimSpace(input)
+-	if !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, " ") {
+-		return ""
+-	}
+-	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+-	var matches []string
+-	for _, c := range BuiltinCommands {
+-		if prefix == "" || strings.HasPrefix(c.Name, prefix) {
+-			matches = append(matches, "/"+c.Name)
+-		}
+-	}
+-	if len(matches) == 0 {
+-		return ""
+-	}
+-	return "Commands: " + strings.Join(matches, "  ")
+-}
+diff --git a/internal/app/fileindex.go b/internal/app/fileindex.go
+index 9b18619..340dcc6 100644
+--- a/internal/app/fileindex.go
++++ b/internal/app/fileindex.go
+@@ -16,7 +16,7 @@ import (
+ const (
+ 	MaxAutocompleteFiles = 3000
+ 	MaxAutocompleteDepth = 8
+-	fileIndexCacheTTL    = 3 * time.Second
++	fileIndexCacheTTL    = 15 * time.Second
+ )
+ 
+ var ignoredCompleteDirs = map[string]struct{}{
+@@ -237,6 +237,9 @@ func walkWorkspaceFiles(root string, maxFiles, maxDepth int) []IndexedFile {
+ // MatchFilePaths ranks indexed workspace files by prefix, basename prefix, and substring match.
+ func MatchFilePaths(files []IndexedFile, query string, limit int) []string {
+ 	q := strings.ToLower(strings.TrimSpace(query))
++	if q == "" && limit > 0 && limit < len(files) {
++		return selectShortestPaths(files, limit)
++	}
+ 	type scored struct {
+ 		path string
+ 		rank int
+@@ -272,3 +275,56 @@ func MatchFilePaths(files []IndexedFile, query string, limit int) []string {
+ 	}
+ 	return out
+ }
++
++func worsePath(a, b string) bool {
++	if len(a) != len(b) {
++		return len(a) > len(b)
++	}
++	return a > b
++}
++
++// selectShortestPaths returns the top limit paths ordered by (len(path), path) using a bounded
++// max-heap in O(N log limit) time instead of sorting all workspace files.
++func selectShortestPaths(files []IndexedFile, limit int) []string {
++	h := make([]string, 0, limit)
++	for _, f := range files {
++		p := f.Path
++		if len(h) < limit {
++			h = append(h, p)
++			for idx := len(h) - 1; idx > 0; {
++				parent := (idx - 1) / 2
++				if !worsePath(h[idx], h[parent]) {
++					break
++				}
++				h[idx], h[parent] = h[parent], h[idx]
++				idx = parent
++			}
++			continue
++		}
++		if worsePath(h[0], p) {
++			h[0] = p
++			for idx := 0; ; {
++				left := 2*idx + 1
++				if left >= limit {
++					break
++				}
++				largest := left
++				if right := left + 1; right < limit && worsePath(h[right], h[left]) {
++					largest = right
++				}
++				if !worsePath(h[largest], h[idx]) {
++					break
++				}
++				h[idx], h[largest] = h[largest], h[idx]
++				idx = largest
++			}
++		}
++	}
++	sort.Slice(h, func(i, j int) bool {
++		if len(h[i]) != len(h[j]) {
++			return len(h[i]) < len(h[j])
++		}
++		return h[i] < h[j]
++	})
++	return h
++}
+diff --git a/internal/llm/gemini.go b/internal/llm/gemini.go
+index b81ffa9..fca3fe7 100644
+--- a/internal/llm/gemini.go
++++ b/internal/llm/gemini.go
+@@ -424,6 +424,16 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
+ 
+ // CloneContent returns a deep copy of c safe to mutate independently.
+ func CloneContent(c *genai.Content) *genai.Content {
++	return cloneContent(c, true)
++}
++
++// CloneContentSharedMedia clones c with mutable fields copied while sharing immutable InlineData.Data
++// slices read-only, avoiding multi-MB byte copies on append/API prep.
++func CloneContentSharedMedia(c *genai.Content) *genai.Content {
++	return cloneContent(c, false)
++}
++
++func cloneContent(c *genai.Content, copyMedia bool) *genai.Content {
+ 	if c == nil {
+ 		return nil
+ 	}
+@@ -431,7 +441,7 @@ func CloneContent(c *genai.Content) *genai.Content {
+ 	if len(c.Parts) > 0 {
+ 		out.Parts = make([]*genai.Part, len(c.Parts))
+ 		for i, p := range c.Parts {
+-			out.Parts[i] = ClonePart(p)
++			out.Parts[i] = clonePart(p, copyMedia)
+ 		}
+ 	}
+ 	return out
+diff --git a/internal/session/compaction.go b/internal/session/compaction.go
+index 2df5c22..2f4e414 100644
+--- a/internal/session/compaction.go
++++ b/internal/session/compaction.go
+@@ -143,15 +143,17 @@ func entryModelContextTokens(e Entry) int {
+ // EstimateContextTokens estimates the current prompt size using the latest valid model usage
+ // (recorded after any compaction) plus estimated tokens of any subsequent entries.
+ func EstimateContextTokens(entries []Entry) int {
+-	view := buildContextFromEntries(entries, false)
+-	if len(view.Contents) == 0 {
++	if len(entries) == 0 {
+ 		return 0
+ 	}
+ 
++	lastComp := findLastCompactionIndex(entries)
++	keptStart, compIdx := activeEntryRange(entries, lastComp)
++
+ 	// Look for the latest valid model usage recorded after the most recent compaction.
+ 	startIdx := 0
+-	if view.LastCompactionIndex >= 0 {
+-		startIdx = view.LastCompactionIndex + 1
++	if compIdx >= 0 {
++		startIdx = compIdx + 1
+ 	}
+ 
+ 	lastUsageEntry := -1
+@@ -166,21 +168,12 @@ func EstimateContextTokens(entries []Entry) int {
+ 
+ 	if lastUsageEntry == -1 {
+ 		total := 0
+-		if view.LastCompactionIndex >= 0 {
+-			comp := entries[view.LastCompactionIndex].Compaction
+-			total += EstimateContentTokens(llm.UserContent(FormatCompactionContextMessage(*comp)))
+-			if comp.FirstKeptID != "" {
+-				found := false
+-				for i := 0; i < view.LastCompactionIndex; i++ {
+-					if entries[i].ID == comp.FirstKeptID {
+-						found = true
+-					}
+-					if found {
+-						total += estimateEntryTokens(entries[i])
+-					}
+-				}
++		if compIdx >= 0 {
++			total += EstimateContentTokens(llm.UserContent(FormatCompactionContextMessage(*entries[compIdx].Compaction)))
++			for i := keptStart; i < compIdx; i++ {
++				total += estimateEntryTokens(entries[i])
+ 			}
+-			for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
++			for i := compIdx + 1; i < len(entries); i++ {
+ 				total += estimateEntryTokens(entries[i])
+ 			}
+ 			return total
+@@ -230,32 +223,31 @@ func PrepareCompaction(entries []Entry, cfg CompactionConfig) CompactionPlan {
+ 
+ 	tokensBefore := EstimateContextTokens(entries)
+ 
+-	lastCompIdx := -1
++	lastCompIdx := findLastCompactionIndex(entries)
+ 	var prevComp *CompactionRecord
+-	for i := len(entries) - 1; i >= 0; i-- {
+-		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
+-			lastCompIdx = i
+-			cp := *entries[i].Compaction
+-			prevComp = &cp
+-			break
+-		}
++	if lastCompIdx >= 0 {
++		cp := *entries[lastCompIdx].Compaction
++		prevComp = &cp
+ 	}
++	keptStart, compIdx := activeEntryRange(entries, lastCompIdx)
+ 
+ 	var active []Entry
+-	if lastCompIdx >= 0 && prevComp.FirstKeptID != "" {
+-		found := false
+-		for i := 0; i < lastCompIdx; i++ {
+-			if entries[i].ID == prevComp.FirstKeptID {
+-				found = true
++	if compIdx >= 0 {
++		for i := keptStart; i < compIdx; i++ {
++			if isConversationEntry(entries[i]) {
++				active = append(active, entries[i])
+ 			}
+-			if found && isConversationEntry(entries[i]) {
++		}
++		for i := compIdx + 1; i < len(entries); i++ {
++			if isConversationEntry(entries[i]) {
+ 				active = append(active, entries[i])
+ 			}
+ 		}
+-	}
+-	for i := lastCompIdx + 1; i < len(entries); i++ {
+-		if isConversationEntry(entries[i]) {
+-			active = append(active, entries[i])
++	} else {
++		for i := range entries {
++			if isConversationEntry(entries[i]) {
++				active = append(active, entries[i])
++			}
+ 		}
+ 	}
+ 
+diff --git a/internal/session/discovery.go b/internal/session/discovery.go
+index d72c53c..3b1ba54 100644
+--- a/internal/session/discovery.go
++++ b/internal/session/discovery.go
+@@ -33,10 +33,30 @@ type cachedSessionSummary struct {
+ }
+ 
+ var (
+-	summaryCacheMu sync.RWMutex
+-	summaryCache   = make(map[string]cachedSessionSummary)
++	summaryCacheMu    sync.RWMutex
++	summaryCache      = make(map[string]cachedSessionSummary)
++	summaryCacheOrder []string
+ )
+ 
++func putCachedSummaryLocked(path string, entry cachedSessionSummary) {
++	if _, exists := summaryCache[path]; !exists {
++		for len(summaryCache) >= maxSummaryCacheEntries && len(summaryCacheOrder) > 0 {
++			oldest := summaryCacheOrder[0]
++			summaryCacheOrder = summaryCacheOrder[1:]
++			if _, ok := summaryCache[oldest]; ok {
++				delete(summaryCache, oldest)
++				break
++			}
++		}
++		if len(summaryCache) >= maxSummaryCacheEntries {
++			clear(summaryCache)
++			summaryCacheOrder = nil
++		}
++		summaryCacheOrder = append(summaryCacheOrder, path)
++	}
++	summaryCache[path] = entry
++}
++
+ func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary {
+ 	modNano := modTime.UnixNano()
+ 	summaryCacheMu.RLock()
+@@ -49,14 +69,11 @@ func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary
+ 	sum := summarizeSessionFile(path, size, modTime)
+ 
+ 	summaryCacheMu.Lock()
+-	if len(summaryCache) >= maxSummaryCacheEntries {
+-		clear(summaryCache)
+-	}
+-	summaryCache[path] = cachedSessionSummary{
++	putCachedSummaryLocked(path, cachedSessionSummary{
+ 		size:        size,
+ 		modTimeNano: modNano,
+ 		summary:     sum,
+-	}
++	})
+ 	summaryCacheMu.Unlock()
+ 	return sum
+ }
+diff --git a/internal/session/meta.go b/internal/session/meta.go
+index 749dee6..f9f06e3 100644
+--- a/internal/session/meta.go
++++ b/internal/session/meta.go
+@@ -33,11 +33,31 @@ type cachedMetaFile struct {
+ }
+ 
+ var (
+-	metaWriteMu sync.Mutex
+-	metaCacheMu sync.RWMutex
+-	metaCache   = make(map[string]cachedMetaFile)
++	metaWriteMu    sync.Mutex
++	metaCacheMu    sync.RWMutex
++	metaCache      = make(map[string]cachedMetaFile)
++	metaCacheOrder []string
+ )
+ 
++func putMetaCacheLocked(dir string, entry cachedMetaFile) {
++	if _, exists := metaCache[dir]; !exists {
++		for len(metaCache) >= maxMetaCacheEntries && len(metaCacheOrder) > 0 {
++			oldest := metaCacheOrder[0]
++			metaCacheOrder = metaCacheOrder[1:]
++			if _, ok := metaCache[oldest]; ok {
++				delete(metaCache, oldest)
++				break
++			}
++		}
++		if len(metaCache) >= maxMetaCacheEntries {
++			clear(metaCache)
++			metaCacheOrder = nil
++		}
++		metaCacheOrder = append(metaCacheOrder, dir)
++	}
++	metaCache[dir] = entry
++}
++
+ func cloneMetaMap(src map[string]SessionMeta) map[string]SessionMeta {
+ 	dst := make(map[string]SessionMeta, len(src))
+ 	for k, v := range src {
+@@ -82,14 +102,11 @@ func loadMetaFileCached(dir string) map[string]SessionMeta {
+ 	}
+ 
+ 	metaCacheMu.Lock()
+-	if len(metaCache) >= maxMetaCacheEntries {
+-		clear(metaCache)
+-	}
+-	metaCache[dir] = cachedMetaFile{
++	putMetaCacheLocked(dir, cachedMetaFile{
+ 		size:        size,
+ 		modTimeNano: modNano,
+ 		data:        parsed,
+-	}
++	})
+ 	metaCacheMu.Unlock()
+ 	return parsed
+ }
+@@ -114,14 +131,11 @@ func saveMetaFileLocked(dir string, meta map[string]SessionMeta) error {
+ 	if info, serr := os.Stat(path); serr == nil {
+ 		snapshot := cloneMetaMap(meta)
+ 		metaCacheMu.Lock()
+-		if len(metaCache) >= maxMetaCacheEntries {
+-			clear(metaCache)
+-		}
+-		metaCache[dir] = cachedMetaFile{
++		putMetaCacheLocked(dir, cachedMetaFile{
+ 			size:        info.Size(),
+ 			modTimeNano: info.ModTime().UnixNano(),
+ 			data:        snapshot,
+-		}
++		})
+ 		metaCacheMu.Unlock()
+ 	} else {
+ 		metaCacheMu.Lock()
+diff --git a/internal/session/search.go b/internal/session/search.go
+index fdd03b6..843f8ec 100644
+--- a/internal/session/search.go
++++ b/internal/session/search.go
+@@ -2,6 +2,7 @@ package session
+ 
+ import (
+ 	"bufio"
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"os"
+@@ -41,7 +42,6 @@ type searchLine struct {
+ 		Role  string `json:"role"`
+ 		Parts []struct {
+ 			Text         string `json:"text"`
+-			Thought      bool   `json:"thought"`
+ 			FunctionCall *struct {
+ 				Name string         `json:"name"`
+ 				Args map[string]any `json:"args"`
+@@ -127,20 +127,34 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
+ 	}
+ 
+ 	if workers <= 1 {
++		hitsCount := 0
+ 		for i := range sessions {
+ 			if err := searchOne(i); err != nil {
+ 				return nil, err
+ 			}
++			if slots[i].HitCount > 0 {
++				hitsCount++
++				if hitsCount >= limit {
++					break
++				}
++			}
+ 		}
+ 	} else {
+-		var nextIdx atomic.Int64
+-		var wg sync.WaitGroup
++		var (
++			nextIdx    atomic.Int64
++			stop       atomic.Bool
++			progressMu sync.Mutex
++			done       = make([]bool, len(sessions))
++			watermark  int
++			prefixHits int
++			wg         sync.WaitGroup
++		)
+ 		wg.Add(workers)
+ 		for w := 0; w < workers; w++ {
+ 			go func() {
+ 				defer wg.Done()
+ 				for {
+-					if ctx != nil && ctx.Err() != nil {
++					if stop.Load() || (ctx != nil && ctx.Err() != nil) {
+ 						return
+ 					}
+ 					idx := int(nextIdx.Add(1) - 1)
+@@ -148,6 +162,18 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
+ 						return
+ 					}
+ 					_ = searchOne(idx)
++					progressMu.Lock()
++					done[idx] = true
++					for watermark < len(sessions) && done[watermark] {
++						if slots[watermark].HitCount > 0 {
++							prefixHits++
++						}
++						watermark++
++					}
++					if prefixHits >= limit {
++						stop.Store(true)
++					}
++					progressMu.Unlock()
+ 				}
+ 			}()
+ 		}
+@@ -203,18 +229,30 @@ func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+ 		return false
+ 	}
+ 	first := lowerNeedle[0]
++	firstUpper := first
++	if first >= 'a' && first <= 'z' {
++		firstUpper = first - ('a' - 'A')
++	}
+ 	limit := hLen - nLen
+-	for i := 0; i <= limit; i++ {
+-		b := haystack[i]
+-		if b >= 'A' && b <= 'Z' {
+-			b += 'a' - 'A'
++	for pos := 0; pos <= limit; {
++		rem := haystack[pos : limit+1]
++		idx := bytes.IndexByte(rem, first)
++		if firstUpper != first && idx != 0 {
++			searchWin := rem
++			if idx > 0 {
++				searchWin = rem[:idx]
++			}
++			if uIdx := bytes.IndexByte(searchWin, firstUpper); uIdx >= 0 {
++				idx = uIdx
++			}
+ 		}
+-		if b != first {
+-			continue
++		if idx < 0 {
++			return false
+ 		}
++		cand := pos + idx
+ 		matched := true
+ 		for j := 1; j < nLen; j++ {
+-			hb := haystack[i+j]
++			hb := haystack[cand+j]
+ 			if hb >= 'A' && hb <= 'Z' {
+ 				hb += 'a' - 'A'
+ 			}
+@@ -226,6 +264,7 @@ func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+ 		if matched {
+ 			return true
+ 		}
++		pos = cand + 1
+ 	}
+ 	return false
+ }
+diff --git a/internal/session/session_test.go b/internal/session/session_test.go
+index c33c8ba..f5e7879 100644
+--- a/internal/session/session_test.go
++++ b/internal/session/session_test.go
+@@ -286,15 +286,14 @@ func TestStoreIsolatesReturnedPointers(t *testing.T) {
+ 			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: map[string]any{"path": "orig.go"}}},
+ 		},
+ 	}
+-	appended, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
+-	if err != nil {
+-		t.Fatal(err)
++	appendedID, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
++	if err != nil || appendedID == "" {
++		t.Fatalf("AppendContent failed: id=%q err=%v", appendedID, err)
+ 	}
+ 
+-	// Mutate caller's input, returned Entry, Entries(), and BuildContext() outputs.
++	// Mutate caller's input, Entries(), and BuildContext() outputs.
+ 	orig.Parts[0].Text = "MUTATED_ORIG"
+ 	orig.Parts[1].FunctionCall.Args["path"] = "MUTATED_ORIG"
+-	appended.Content.Parts[0].Text = "MUTATED_APPENDED"
+ 
+ 	entries := store.Entries()
+ 	entries[0].Content.Parts[0].Text = "MUTATED_ENTRIES"
+@@ -392,17 +391,18 @@ func TestStoreToolDiffsForkAndUndo(t *testing.T) {
+ 			{FunctionCall: &genai.FunctionCall{ID: "e1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+ 		},
+ 	}, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 50, OutputTokens: 20, TotalTokens: 70})
+-	_, _ = store.AppendContentWithDiffs(
++	_, _ = store.AppendContentWithToolData(
+ 		genai.NewContentFromParts([]*genai.Part{
+ 			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "e1", Name: "edit"}, "Successfully edited a.go", nil),
+ 		}, genai.RoleUser),
+ 		"", "", nil,
+ 		map[string]string{"e1": "-1 old\n+1 new"},
++		map[string]string{"e1": "1 edit"},
+ 	)
+ 	_, _ = store.AppendContent(llm.UserContent("turn 2"), "", "", nil)
+ 	_, _ = store.AppendContent(genai.NewContentFromText("answer 2", genai.RoleModel), "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 90, OutputTokens: 15, TotalTokens: 105})
+ 
+-	// 1. Reopen from disk preserves ToolDiffs.
++	// 1. Reopen from disk preserves ToolDiffs and ToolMeta.
+ 	reopened, err := Open(store.FilePath())
+ 	if err != nil {
+ 		t.Fatalf("Open: %v", err)
+@@ -411,6 +411,9 @@ func TestStoreToolDiffsForkAndUndo(t *testing.T) {
+ 	if entries[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
+ 		t.Fatalf("expected ToolDiffs preserved on disk, got %+v", entries[2].ToolDiffs)
+ 	}
++	if entries[2].ToolMeta["e1"] != "1 edit" {
++		t.Fatalf("expected ToolMeta preserved on disk, got %+v", entries[2].ToolMeta)
++	}
+ 
+ 	// 2. Fork clones into an independent session file with a new ID.
+ 	forked, err := store.Fork(dir)
+@@ -636,8 +639,8 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	u1, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
+-	m1, _ := s.AppendContent(&genai.Content{
++	u1ID, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
++	m1ID, _ := s.AppendContent(&genai.Content{
+ 		Role: genai.RoleModel,
+ 		Parts: []*genai.Part{
+ 			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
+@@ -646,20 +649,20 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+ 	_, _ = s.AppendContent(genai.NewContentFromParts([]*genai.Part{
+ 		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "c1", Name: "edit"}, "ok", nil),
+ 	}, genai.RoleUser), "", "", nil)
+-	u2, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
++	u2ID, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
+ 	_, _ = s.AppendContent(genai.NewContentFromText("reply two", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+ 	_, _ = s.AppendContent(llm.UserContent("turn three"), "", "", nil)
+ 	_, _ = s.AppendContent(genai.NewContentFromText("reply three", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
+ 
+-	// 1. ForkAt(m1.ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
+-	branchAfterTool, restored, err := s.ForkAt(m1.ID, CutAfter, sessDir)
++	// 1. ForkAt(m1ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
++	branchAfterTool, restored, err := s.ForkAt(m1ID, CutAfter, sessDir)
+ 	if err != nil {
+ 		t.Fatalf("ForkAt CutAfter failed: %v", err)
+ 	}
+ 	if restored != "" {
+ 		t.Fatalf("expected empty restoredText for CutAfter, got %q", restored)
+ 	}
+-	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1.ID {
++	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1ID {
+ 		t.Fatalf("unexpected branch parent metadata: parent=%q from=%q", branchAfterTool.ParentID(), branchAfterTool.BranchFromID())
+ 	}
+ 	if len(branchAfterTool.Entries()) != 3 {
+@@ -669,12 +672,12 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1.ID {
++	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1ID {
+ 		t.Fatalf("branch header metadata lost on reopen: parent=%q from=%q", reopenedBranch.ParentID(), reopenedBranch.BranchFromID())
+ 	}
+ 
+-	// 2. ForkAt(u2.ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
+-	branchBeforeU2, restoredU2, err := s.ForkAt(u2.ID, CutBefore, sessDir)
++	// 2. ForkAt(u2ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
++	branchBeforeU2, restoredU2, err := s.ForkAt(u2ID, CutBefore, sessDir)
+ 	if err != nil {
+ 		t.Fatalf("ForkAt CutBefore failed: %v", err)
+ 	}
+@@ -684,16 +687,16 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
+ 
+ 	// 3. InspectRewind and RewindTo on original session detect side effects accurately.
+ 	isMut := func(c *genai.FunctionCall) bool { return c != nil && c.Name != "read" }
+-	prevU2, err := s.InspectRewind(u2.ID, CutBefore, isMut)
++	prevU2, err := s.InspectRewind(u2ID, CutBefore, isMut)
+ 	if err != nil || prevU2.RemovedEntries != 4 || prevU2.HadSideEffects || prevU2.RestoredText != "turn two" {
+ 		t.Fatalf("unexpected InspectRewind(u2): %+v err=%v", prevU2, err)
+ 	}
+-	prevU1, err := s.InspectRewind(u1.ID, CutBefore, isMut)
++	prevU1, err := s.InspectRewind(u1ID, CutBefore, isMut)
+ 	if err != nil || prevU1.RemovedEntries != 7 || !prevU1.HadSideEffects {
+ 		t.Fatalf("expected HadSideEffects=true when rewinding past edit tool, got %+v err=%v", prevU1, err)
+ 	}
+ 
+-	rw, err := s.RewindTo(u2.ID, CutBefore, isMut)
++	rw, err := s.RewindTo(u2ID, CutBefore, isMut)
+ 	if err != nil || rw.RemovedEntries != 4 || rw.RestoredText != "turn two" {
+ 		t.Fatalf("unexpected RewindTo(u2): %+v err=%v", rw, err)
+ 	}
+@@ -726,7 +729,7 @@ func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	_, _ = sB.AppendContent(llm.UserContent("beta postgres schema"), "", "", nil)
+-	bashEntry, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
++	bashEntryID, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
+ 
+ 	// Rename & pin older session A without modifying its JSONL file ModTime.
+ 	title := "K8s Setup"
+@@ -753,7 +756,7 @@ func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
+ 
+ 	// Cross-session search finds bash output by EntryID and custom title match.
+ 	hits, err := SearchSessions(context.Background(), dir, sessDir, "unique_needle_42", 10)
+-	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntry.ID {
++	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntryID {
+ 		t.Fatalf("unexpected bash search hits: %+v err=%v", hits, err)
+ 	}
+ 	titleHits, err := SearchSessions(context.Background(), dir, sessDir, "k8s setup", 10)
+@@ -874,3 +877,87 @@ func TestSearchSessionsPrefilterEscapedCharsCJKAndTrueHitCount(t *testing.T) {
+ 		t.Fatalf("expected newest-first order [%s %s %s], got %+v", ids[3], ids[2], ids[0], parHits)
+ 	}
+ }
++
++func TestSearchSessionsEarlyStopAndContainsFoldASCII(t *testing.T) {
++	cases := []struct {
++		haystack string
++		needle   string
++		want     bool
++	}{
++		{"anything", "", true},
++		{"", "a", false},
++		{"AbC", "abc", true},
++		{"xxAxAbC", "abc", true},
++		{"prefix_Token", "token", true},
++		{"Token_suffix", "token", true},
++		{"ab", "abc", false},
++		{"xxabxx", "abc", false},
++	}
++	for _, tc := range cases {
++		if got := containsFoldASCII([]byte(tc.haystack), tc.needle); got != tc.want {
++			t.Fatalf("containsFoldASCII(%q, %q) = %v, want %v", tc.haystack, tc.needle, got, tc.want)
++		}
++	}
++
++	dir := t.TempDir()
++	sessDir := filepath.Join(dir, "sessions")
++	var ids []string
++	base := time.Now().Add(-20 * time.Minute)
++	for i := 0; i < 10; i++ {
++		s, err := New(dir, sessDir)
++		if err != nil {
++			t.Fatal(err)
++		}
++		ids = append(ids, s.ID())
++		if i%2 == 0 {
++			_, _ = s.AppendContent(llm.UserContent("early_stop_marker"), "", "", nil)
++		} else {
++			_, _ = s.AppendContent(llm.UserContent("unrelated"), "", "", nil)
++		}
++		ts := base.Add(time.Duration(i) * time.Minute)
++		_ = os.Chtimes(s.FilePath(), ts, ts)
++	}
++
++	hits, err := SearchSessions(context.Background(), dir, sessDir, "early_stop_marker", 3)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Matching sessions in chronological creation order are 0,2,4,6,8 -> newest 3 must be 8,6,4.
++	if len(hits) != 3 || hits[0].Summary.ID != ids[8] || hits[1].Summary.ID != ids[6] || hits[2].Summary.ID != ids[4] {
++		t.Fatalf("expected deterministic newest 3 hits [%s %s %s], got %+v", ids[8], ids[6], ids[4], hits)
++	}
++}
++
++func TestBoundedSummaryAndMetaCacheEviction(t *testing.T) {
++	summaryCacheMu.Lock()
++	clear(summaryCache)
++	summaryCacheOrder = nil
++	for i := 0; i < maxSummaryCacheEntries+5; i++ {
++		k := filepath.Join("/tmp/sum", strings.Repeat("a", 1+i%5), time.Unix(int64(i), 0).Format("150405")+string(rune('a'+i%26)))
++		// Ensure distinct keys
++		k = k + "-" + string(rune('0'+i/100)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10))
++		putCachedSummaryLocked(k, cachedSessionSummary{size: int64(i)})
++	}
++	sumLen := len(summaryCache)
++	clear(summaryCache)
++	summaryCacheOrder = nil
++	summaryCacheMu.Unlock()
++	if sumLen != maxSummaryCacheEntries {
++		t.Fatalf("expected bounded summaryCache len=%d, got %d", maxSummaryCacheEntries, sumLen)
++	}
++
++	metaCacheMu.Lock()
++	clear(metaCache)
++	metaCacheOrder = nil
++	for i := 0; i < maxMetaCacheEntries+5; i++ {
++		k := "/tmp/meta/" + string(rune('0'+i/10)) + string(rune('0'+i%10))
++		putMetaCacheLocked(k, cachedMetaFile{size: int64(i)})
++	}
++	metaLen := len(metaCache)
++	clear(metaCache)
++	metaCacheOrder = nil
++	metaCacheMu.Unlock()
++	if metaLen != maxMetaCacheEntries {
++		t.Fatalf("expected bounded metaCache len=%d, got %d", maxMetaCacheEntries, metaLen)
++	}
++}
+diff --git a/internal/session/store.go b/internal/session/store.go
+index 0cd41a8..19eb3ad 100644
+--- a/internal/session/store.go
++++ b/internal/session/store.go
+@@ -101,6 +101,7 @@ type Entry struct {
+ 	StopReason   string            `json:"stop_reason,omitempty"`
+ 	Usage        *llm.Usage        `json:"usage,omitempty"`
+ 	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
++	ToolMeta     map[string]string `json:"tool_meta,omitempty"`
+ 	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
+ 	Bash         *BashRecord       `json:"bash,omitempty"`
+ 	Compaction   *CompactionRecord `json:"compaction,omitempty"`
+@@ -326,6 +327,13 @@ func cloneEntry(e Entry) Entry {
+ 		}
+ 		cp.ToolDiffs = diffs
+ 	}
++	if len(e.ToolMeta) > 0 {
++		metas := make(map[string]string, len(e.ToolMeta))
++		for k, v := range e.ToolMeta {
++			metas[k] = v
++		}
++		cp.ToolMeta = metas
++	}
+ 	if len(e.BlobRefs) > 0 {
+ 		refs := make(map[int]BlobRef, len(e.BlobRefs))
+ 		for k, v := range e.BlobRefs {
+@@ -354,43 +362,60 @@ func cloneEntry(e Entry) Entry {
+ 	return cp
+ }
+ 
+-// AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata.
+-func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (Entry, error) {
++// AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata
++// and returns the assigned entry ID.
++func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (string, error) {
+ 	return s.AppendContentWithDiffs(content, model, stopReason, usage, nil)
+ }
+ 
+ // AppendContentWithDiffs persists a native Gemini *genai.Content turn plus optional UI tool diffs
+-// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens).
+-func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (Entry, error) {
++// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens)
++// and returns the assigned entry ID.
++func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (string, error) {
++	return s.AppendContentWithToolData(content, model, stopReason, usage, toolDiffs, nil)
++}
++
++// AppendContentWithToolData persists a native Gemini *genai.Content turn plus optional UI tool
++// diffs and formatted metadata summaries (kept out of FunctionResponse payloads) and returns the
++// assigned entry ID.
++func (s *Store) AppendContentWithToolData(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs, toolMeta map[string]string) (string, error) {
+ 	var uCopy *llm.Usage
+ 	if usage != nil {
+ 		u := *usage
+ 		uCopy = &u
+ 	}
+-	var diffsCopy map[string]string
+-	if len(toolDiffs) > 0 {
+-		diffsCopy = make(map[string]string, len(toolDiffs))
+-		for k, v := range toolDiffs {
+-			if v != "" {
+-				diffsCopy[k] = v
+-			}
+-		}
+-		if len(diffsCopy) == 0 {
+-			diffsCopy = nil
+-		}
+-	}
++	diffsCopy := cloneNonEmptyStringMap(toolDiffs)
++	metaCopy := cloneNonEmptyStringMap(toolMeta)
+ 	return s.appendEntry(Entry{
+ 		Type:       EntryContent,
+ 		ID:         newID(),
+ 		Timestamp:  time.Now().UTC(),
+-		Content:    llm.CloneContent(content),
++		Content:    llm.CloneContentSharedMedia(content),
+ 		Model:      model,
+ 		StopReason: stopReason,
+ 		Usage:      uCopy,
+ 		ToolDiffs:  diffsCopy,
++		ToolMeta:   metaCopy,
+ 	})
+ }
+ 
++func cloneNonEmptyStringMap(src map[string]string) map[string]string {
++	if len(src) == 0 {
++		return nil
++	}
++	var out map[string]string
++	for k, v := range src {
++		if v == "" {
++			continue
++		}
++		if out == nil {
++			out = make(map[string]string, len(src))
++		}
++		out[k] = v
++	}
++	return out
++}
++
+ // Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
+ func (s *Store) Fork(sessionDir string) (*Store, error) {
+ 	forked, _, err := s.ForkAt("", CutAfter, sessionDir)
+@@ -626,7 +651,7 @@ func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error
+ 	})
+ }
+ 
+-func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
++func (s *Store) AppendBash(rec BashRecord) (string, error) {
+ 	r := rec
+ 	return s.appendEntry(Entry{
+ 		Type:      EntryBash,
+@@ -636,7 +661,7 @@ func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
+ 	})
+ }
+ 
+-func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
++func (s *Store) AppendCompaction(rec CompactionRecord) (string, error) {
+ 	r := rec
+ 	if len(r.ReadFiles) > 0 {
+ 		r.ReadFiles = append([]string(nil), r.ReadFiles...)
+@@ -652,7 +677,7 @@ func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
+ 	})
+ }
+ 
+-func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, error) {
++func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (string, error) {
+ 	return s.appendEntry(Entry{
+ 		Type:      EntryConfig,
+ 		ID:        newID(),
+@@ -661,13 +686,13 @@ func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, e
+ 	})
+ }
+ 
+-func (s *Store) appendEntry(e Entry) (Entry, error) {
++func (s *Store) appendEntry(e Entry) (string, error) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
+ 	if s.filePath != "" {
+ 		if err := s.persistLocked(e); err != nil {
+-			return Entry{}, err
++			return "", err
+ 		}
+ 	}
+ 	s.entries = append(s.entries, e)
+@@ -675,7 +700,7 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
+ 		s.lastCompactionIdx = len(s.entries) - 1
+ 	}
+ 	s.applyStatsEntryLocked(e)
+-	return cloneEntry(e), nil
++	return e.ID, nil
+ }
+ 
+ func (s *Store) applyStatsEntryLocked(e Entry) {
+@@ -716,8 +741,10 @@ func (s *Store) recomputeStatsLocked() {
+ }
+ 
+ func (s *Store) persistLocked(e Entry) error {
+-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+-		return err
++	if !s.headerSaved {
++		if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
++			return err
++		}
+ 	}
+ 	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+ 	if err != nil {
+@@ -769,23 +796,37 @@ func (s *Store) LastConfig() (model string, thinking llm.ThinkingLevel) {
+ 	return model, thinking
+ }
+ 
+-// activeEntryIndicesLocked returns the indices of entries active in the current context window
+-// (starting at the last compaction's FirstKeptID if compacted, skipping pre-compaction turns).
+-func (s *Store) activeEntryIndicesLocked() (keptStart int, compIdx int) {
+-	compIdx = s.lastCompactionIdx
+-	if compIdx < 0 || compIdx >= len(s.entries) || s.entries[compIdx].Compaction == nil {
++func findLastCompactionIndex(entries []Entry) int {
++	for i := len(entries) - 1; i >= 0; i-- {
++		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
++			return i
++		}
++	}
++	return -1
++}
++
++// activeEntryRange returns the kept pre-compaction start index and compaction index for entries.
++// When lastCompIdx is -1 (or out of range / not a compaction entry), it returns (0, -1).
++func activeEntryRange(entries []Entry, lastCompIdx int) (keptStart int, compIdx int) {
++	if lastCompIdx < 0 || lastCompIdx >= len(entries) || entries[lastCompIdx].Compaction == nil {
+ 		return 0, -1
+ 	}
+-	firstKeptID := s.entries[compIdx].Compaction.FirstKeptID
++	firstKeptID := entries[lastCompIdx].Compaction.FirstKeptID
+ 	if firstKeptID == "" {
+-		return compIdx + 1, compIdx
++		return lastCompIdx + 1, lastCompIdx
+ 	}
+-	for i := compIdx - 1; i >= 0; i-- {
+-		if s.entries[i].ID == firstKeptID {
+-			return i, compIdx
++	for i := lastCompIdx - 1; i >= 0; i-- {
++		if entries[i].ID == firstKeptID {
++			return i, lastCompIdx
+ 		}
+ 	}
+-	return compIdx + 1, compIdx
++	return lastCompIdx + 1, lastCompIdx
++}
++
++// activeEntryIndicesLocked returns the indices of entries active in the current context window
++// (starting at the last compaction's FirstKeptID if compacted, skipping pre-compaction turns).
++func (s *Store) activeEntryIndicesLocked() (keptStart int, compIdx int) {
++	return activeEntryRange(s.entries, s.lastCompactionIdx)
+ }
+ 
+ func (s *Store) needsActiveHydrationLocked() bool {
+@@ -937,26 +978,19 @@ func buildContextFromEntries(entries []Entry, clone bool) ContextView {
+ 		return view
+ 	}
+ 
+-	comp := entries[view.LastCompactionIndex].Compaction
++	keptStart, compIdx := activeEntryRange(entries, view.LastCompactionIndex)
++	comp := entries[compIdx].Compaction
+ 
+ 	// 1. Compaction checkpoint summary.
+ 	view.Contents = append(view.Contents, llm.UserContent(FormatCompactionContextMessage(*comp)))
+ 
+ 	// 2. Kept entries from first_kept_id up to compaction boundary.
+-	if comp.FirstKeptID != "" {
+-		found := false
+-		for i := 0; i < view.LastCompactionIndex; i++ {
+-			if entries[i].ID == comp.FirstKeptID {
+-				found = true
+-			}
+-			if found {
+-				appendEntry(entries[i])
+-			}
+-		}
++	for i := keptStart; i < compIdx; i++ {
++		appendEntry(entries[i])
+ 	}
+ 
+ 	// 3. Entries appended after the compaction boundary.
+-	for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
++	for i := compIdx + 1; i < len(entries); i++ {
+ 		appendEntry(entries[i])
+ 	}
+ 
+diff --git a/internal/web/server_test.go b/internal/web/server_test.go
+index acc468f..e9b2024 100644
+--- a/internal/web/server_test.go
++++ b/internal/web/server_test.go
+@@ -1217,13 +1217,13 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	u0, err := store.AppendContent(llm.UserContent("older turn"), "", "", nil)
++	u0ID, err := store.AppendContent(llm.UserContent("older turn"), "", "", nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	_, err = store.AppendCompaction(session.CompactionRecord{
+ 		Summary:      "Summary of earlier work.",
+-		FirstKeptID:  u0.ID,
++		FirstKeptID:  u0ID,
+ 		TokensBefore: 12345,
+ 		Reason:       "auto",
+ 	})
+@@ -1282,8 +1282,8 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
+ 	for _, it := range snap.Items {
+ 		if it.Kind == "compaction" {
+ 			foundComp = true
+-			if it.CompactFirstKeptID != u0.ID || it.CompactReason != "auto" {
+-				t.Fatalf("expected compaction firstKeptId=%q reason=auto, got %+v", u0.ID, it)
++			if it.CompactFirstKeptID != u0ID || it.CompactReason != "auto" {
++				t.Fatalf("expected compaction firstKeptId=%q reason=auto, got %+v", u0ID, it)
+ 			}
+ 		}
+ 	}
+-- 
+2.53.0.windows.1
+

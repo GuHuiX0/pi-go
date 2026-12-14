@@ -1,0 +1,2592 @@
+From f3573937441d21e66104d0f65b12732d2d49c6b6 Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Mon, 14 Dec 2026 03:29:29 -0500
+Subject: [PATCH] Eliminate web Server.mu lock contention, replay ToolMeta, and
+ split server.go
+
+- Move blocking disk I/O (slash commands /resume, /sessions, /fork, /undo, /new, config reload, loadFromStore + snapshot marshal), image SHA-256 hashing (extractBlobsWithRefs), and large SSE event marshaling (tool_update/bash_update/tool_end/bash_end) out of Server.mu.
+- Cache resolved session directory and active session metadata (activeMeta) on Server, invalidating on PATCH, /rename, and session switches instead of calling session.GetSessionMeta under Server.mu.
+- Pass ModelDescription, ThinkingStyle, and AllowDisable in StatsDTO from llm.LookupModel; replace map[string]any delta marshaling with typed deltaPayload.
+- Replay persisted Entry.ToolMeta in webTranscript.applyToolResponses, delegate formatToolMeta to tool.FormatMeta, and remove duplicate ViewItem.Images wire field.
+- Split internal/web/server.go cleanly into auth.go, handlers.go, and server.go.
+---
+ internal/web/auth.go        | 134 ++++++
+ internal/web/bridge.go      | 398 +++++++++++++-----
+ internal/web/broker.go      |  22 +-
+ internal/web/handlers.go    | 628 ++++++++++++++++++++++++++++
+ internal/web/server.go      | 788 +++---------------------------------
+ internal/web/server_test.go | 109 ++++-
+ internal/web/transcript.go  |  83 +---
+ 7 files changed, 1254 insertions(+), 908 deletions(-)
+ create mode 100644 internal/web/auth.go
+ create mode 100644 internal/web/handlers.go
+
+diff --git a/internal/web/auth.go b/internal/web/auth.go
+new file mode 100644
+index 0000000..45a493f
+--- /dev/null
++++ b/internal/web/auth.go
+@@ -0,0 +1,134 @@
++package web
++
++import (
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/hex"
++	"fmt"
++	"net"
++	"net/http"
++	"strings"
++)
++
++// buildHostPolicy derives the allowed Host headers (exact bound host:port plus localhost:<port>)
++// and a per-port cookie name so multiple concurrent `pi` instances on 127.0.0.1 never overwrite
++// each other's session cookies (RFC 6265 cookies are scoped by host, not port).
++func buildHostPolicy(allowedHost string) (map[string]struct{}, string) {
++	allowedHost = strings.TrimSpace(allowedHost)
++	if allowedHost == "" {
++		return nil, tokenCookiePrefix
++	}
++	hosts := map[string]struct{}{
++		strings.ToLower(allowedHost): {},
++	}
++	cookie := tokenCookiePrefix
++	if _, port, err := net.SplitHostPort(allowedHost); err == nil && port != "" {
++		hosts["localhost:"+port] = struct{}{}
++		cookie = tokenCookiePrefix + "_" + port
++	}
++	return hosts, cookie
++}
++
++func validateLoopbackAddr(addr string) error {
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil {
++		return fmt.Errorf("invalid --addr %q (expected host:port, e.g. 127.0.0.1:0): %w", addr, err)
++	}
++	if host == "" {
++		return fmt.Errorf("refusing --addr %q: must bind to a loopback address (127.0.0.1, ::1, or localhost)", addr)
++	}
++	if strings.EqualFold(host, "localhost") {
++		return nil
++	}
++	ip := net.ParseIP(host)
++	if ip == nil || !ip.IsLoopback() {
++		return fmt.Errorf("refusing non-loopback --addr %q: pi-go grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
++	}
++	return nil
++}
++
++func generateToken() (string, error) {
++	var b [32]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		return "", err
++	}
++	return hex.EncodeToString(b[:]), nil
++}
++
++func (s *Server) validToken(candidate string) bool {
++	if s.token == "" || candidate == "" {
++		return false
++	}
++	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.token)) == 1
++}
++
++func (s *Server) isAuthenticated(r *http.Request) bool {
++	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
++		if s.validToken(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))) {
++			return true
++		}
++	}
++	if c, err := r.Cookie(s.cookieName); err == nil && s.validToken(c.Value) {
++		return true
++	}
++	return false
++}
++
++func (s *Server) validateHost(r *http.Request) bool {
++	if len(s.allowedHosts) == 0 {
++		return true
++	}
++	_, ok := s.allowedHosts[strings.ToLower(strings.TrimSpace(r.Host))]
++	return ok
++}
++
++func (s *Server) validateSameOrigin(r *http.Request) bool {
++	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
++		if sfs != "same-origin" && sfs != "none" {
++			return false
++		}
++	}
++	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
++		if len(s.allowedHosts) == 0 {
++			return false
++		}
++		lower := strings.ToLower(origin)
++		if !strings.HasPrefix(lower, "http://") {
++			return false
++		}
++		originHost := strings.TrimPrefix(lower, "http://")
++		if _, ok := s.allowedHosts[originHost]; !ok {
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		w.Header().Set("X-Content-Type-Options", "nosniff")
++
++		if !s.validateHost(r) {
++			writeJSONError(w, http.StatusForbidden, "invalid Host header")
++			return
++		}
++		if !s.validateSameOrigin(r) {
++			writeJSONError(w, http.StatusForbidden, "cross-origin request rejected")
++			return
++		}
++		if !s.isAuthenticated(r) {
++			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
++			return
++		}
++		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
++			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
++			allowMultipart := r.URL.Path == "/api/input" && strings.HasPrefix(ct, "multipart/form-data")
++			if ct != "" && !strings.HasPrefix(ct, "application/json") && !allowMultipart {
++				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
++				return
++			}
++		}
++		next(w, r)
++	}
++}
+diff --git a/internal/web/bridge.go b/internal/web/bridge.go
+index 96d25a8..c2bb4e7 100644
+--- a/internal/web/bridge.go
++++ b/internal/web/bridge.go
+@@ -2,6 +2,7 @@ package web
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"path/filepath"
+@@ -22,6 +23,7 @@ type preparedInput struct {
+ 	parsed      app.ParsedInput
+ 	content     *genai.Content
+ 	imgRefs     []app.ImageAttachmentRef
++	blobs       []memBlob
+ 	warnings    []string
+ 	uploadNames []string
+ }
+@@ -37,6 +39,7 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
+ 		var imgLabels []string
+ 		prep.content, imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
+ 		prep.imgRefs = app.InlineImageRefsFromContent(prep.content, imgLabels)
++		prep.blobs = extractBlobsWithRefs(prep.content, prep.imgRefs)
+ 		for i, u := range uploads {
+ 			name := strings.TrimSpace(u.Name)
+ 			if name == "" {
+@@ -55,12 +58,17 @@ func (s *Server) SubmitInitial(raw string) {
+ 		return
+ 	}
+ 	prep := prepareInput(s.rt.CWD(), raw, nil)
++	_, _ = s.submitPrepared(prep)
++}
++
++func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
++	if prep.parsed.Kind == app.InputSlash {
++		return s.submitSlashCommand(prep)
++	}
++
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	_, _ = s.submitPreparedLocked(prep)
+-}
+ 
+-func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status string) {
+ 	if s.switching {
+ 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
+ 		return false, "busy"
+@@ -90,42 +98,6 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
+ 	}
+ 
+ 	switch prep.parsed.Kind {
+-	case app.InputSlash:
+-		outcome := app.HandleSlashCommand(s.rt, prep.parsed.Command, prep.parsed.Args)
+-		switch outcome.Action {
+-		case app.ActionQuit:
+-			s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
+-			return true, "quit"
+-		case app.ActionCompact:
+-			s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
+-				_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
+-				return err
+-			})
+-			return false, "compacting"
+-		case app.ActionReloadHistory:
+-			s.transcript.loadFromStore(s.rt, s.rt.Store())
+-			s.broadcastLocked("snapshot", s.buildSnapshotLocked())
+-			if outcome.Notice != "" {
+-				s.broadcastLocked("toast", map[string]any{"message": outcome.Notice})
+-			}
+-			return false, "reloaded"
+-		default:
+-			if outcome.Err != nil {
+-				if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
+-					s.broadcastLocked("item_add", map[string]any{"item": *item})
+-				}
+-			} else if outcome.Notice != "" {
+-				if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
+-					s.broadcastLocked("item_add", map[string]any{"item": *item})
+-				}
+-			}
+-			if prep.parsed.Command == "rename" && outcome.Err == nil {
+-				s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
+-			}
+-			s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+-			return false, "command"
+-		}
+-
+ 	case app.InputBashContext:
+ 		cmd := prep.parsed.Command
+ 		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
+@@ -148,13 +120,119 @@ func (s *Server) submitPreparedLocked(prep preparedInput) (quit bool, status str
+ 	}
+ }
+ 
++func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status string) {
++	s.mu.Lock()
++	if s.switching {
++		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
++		s.mu.Unlock()
++		return false, "busy"
++	}
++	if s.running {
++		s.broadcastLocked("toast", map[string]any{
++			"message": "Wait for the active run to finish (or press Esc) before running /commands or !bash.",
++		})
++		s.mu.Unlock()
++		return false, "busy"
++	}
++
++	switch prep.parsed.Command {
++	case "quit", "exit", "q":
++		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
++		s.mu.Unlock()
++		return true, "quit"
++	case "compact":
++		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
++			_, err := s.rt.Compact(ctx, prep.parsed.Args, emit)
++			return err
++		})
++		s.mu.Unlock()
++		return false, "compacting"
++	}
++
++	s.switching = true
++	baseSeq := s.transcript.seq
++	s.mu.Unlock()
++
++	released := false
++	defer func() {
++		if !released {
++			s.mu.Lock()
++			s.switching = false
++			s.mu.Unlock()
++		}
++	}()
++
++	outcome := app.HandleSlashCommand(s.rt, prep.parsed.Command, prep.parsed.Args)
++	switch outcome.Action {
++	case app.ActionQuit:
++		s.mu.Lock()
++		s.switching = false
++		released = true
++		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
++		s.mu.Unlock()
++		return true, "quit"
++	case app.ActionCompact:
++		s.mu.Lock()
++		s.switching = false
++		released = true
++		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
++			_, err := s.rt.Compact(ctx, outcome.ArgText, emit)
++			return err
++		})
++		s.mu.Unlock()
++		return false, "compacting"
++	case app.ActionReloadHistory:
++		var followups []sessionOpFollowup
++		if outcome.Notice != "" {
++			followups = append(followups, sessionOpFollowup{
++				event:   "toast",
++				payload: map[string]any{"message": outcome.Notice},
++			})
++		}
++		s.commitReloadedTranscript(&released, baseSeq, followups)
++		return false, "reloaded"
++	default:
++		var (
++			refreshedMeta bool
++			metaID        string
++			meta          session.SessionMeta
++		)
++		if prep.parsed.Command == "rename" && outcome.Err == nil {
++			metaID, meta = s.loadActiveMeta()
++			refreshedMeta = true
++		}
++		s.mu.Lock()
++		if refreshedMeta {
++			s.activeMetaID = metaID
++			s.activeMeta = meta
++		}
++		if outcome.Err != nil {
++			if item := s.transcript.appendNotice(outcome.Err.Error(), true); item != nil {
++				s.broadcastLocked("item_add", map[string]any{"item": *item})
++			}
++		} else if outcome.Notice != "" {
++			if item := s.transcript.appendNotice(outcome.Notice, false); item != nil {
++				s.broadcastLocked("item_add", map[string]any{"item": *item})
++			}
++		}
++		if prep.parsed.Command == "rename" && outcome.Err == nil {
++			s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
++		}
++		s.broadcastLocked("stats", s.statsDTOLocked())
++		s.switching = false
++		released = true
++		s.mu.Unlock()
++		return false, "command"
++	}
++}
++
+ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
+ 	for _, w := range prep.warnings {
+ 		if item := s.transcript.appendNotice(w, true); item != nil {
+ 			s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 		}
+ 	}
+-	s.cacheContentBlobsLocked(prep.content)
++	s.putMemBlobsLocked(prep.blobs)
+ 	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgRefs); item != nil {
+ 		s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 	}
+@@ -179,18 +257,120 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
+ 
+ 	go func() {
+ 		defer close(done)
+-		err := fn(ctx, func(ev agent.Event) {
+-			s.mu.Lock()
+-			s.applyAgentEventLocked(ev)
+-			s.mu.Unlock()
+-		})
++		err := fn(ctx, s.handleAgentEvent)
+ 		s.mu.Lock()
+ 		s.finishRunLocked(err)
+ 		s.mu.Unlock()
+ 	}()
+ }
+ 
+-func (s *Server) applyAgentEventLocked(ev agent.Event) {
++type updateEventPayload struct {
++	ID     string `json:"id"`
++	Output string `json:"output"`
++}
++
++type itemEventPayload struct {
++	Item ViewItem `json:"item"`
++}
++
++func (s *Server) handleAgentEvent(ev agent.Event) {
++	switch ev.Kind {
++	case agent.EventToolUpdate:
++		s.mu.Lock()
++		id, ok := s.transcript.updateTool(ev.CallKey, ev.Output)
++		s.mu.Unlock()
++		if !ok {
++			return
++		}
++		data, err := json.Marshal(updateEventPayload{ID: id, Output: ev.Output})
++		if err != nil {
++			return
++		}
++		s.mu.Lock()
++		s.broker.broadcastPreMarshaledLocked("tool_update", data)
++		s.mu.Unlock()
++
++	case agent.EventBashUpdate:
++		s.mu.Lock()
++		id, ok := s.transcript.updateBash(ev.Output)
++		s.mu.Unlock()
++		if !ok {
++			return
++		}
++		data, err := json.Marshal(updateEventPayload{ID: id, Output: ev.Output})
++		if err != nil {
++			return
++		}
++		s.mu.Lock()
++		s.broker.broadcastPreMarshaledLocked("bash_update", data)
++		s.mu.Unlock()
++
++	case agent.EventToolEnd:
++		var output, diff string
++		var meta map[string]any
++		if ev.ToolResult != nil {
++			output = ev.ToolResult.Output
++			diff = ev.ToolResult.Diff
++			meta = ev.ToolResult.Meta
++		}
++		s.mu.Lock()
++		item := s.transcript.finishTool(ev.CallKey, output, diff, meta, ev.Err)
++		if item == nil {
++			s.runLabel = s.transcript.activeToolsSummary("")
++			s.broadcastLocked("run_state", s.buildRunStateLocked())
++			s.mu.Unlock()
++			return
++		}
++		itemCopy := *item
++		s.mu.Unlock()
++
++		data, err := json.Marshal(itemEventPayload{Item: itemCopy})
++		s.mu.Lock()
++		if err == nil {
++			s.broker.broadcastPreMarshaledLocked("tool_end", data)
++		}
++		s.runLabel = s.transcript.activeToolsSummary("")
++		s.broadcastLocked("run_state", s.buildRunStateLocked())
++		s.mu.Unlock()
++
++	case agent.EventBashEnd:
++		s.mu.Lock()
++		item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err)
++		if ev.Err != nil {
++			s.runErrorShown = true
++		}
++		if item == nil {
++			s.broadcastLocked("stats", s.statsDTOLocked())
++			s.mu.Unlock()
++			return
++		}
++		itemCopy := *item
++		s.mu.Unlock()
++
++		data, err := json.Marshal(itemEventPayload{Item: itemCopy})
++		s.mu.Lock()
++		if err == nil {
++			s.broker.broadcastPreMarshaledLocked("bash_end", data)
++		}
++		s.broadcastLocked("stats", s.statsDTOLocked())
++		s.mu.Unlock()
++
++	default:
++		var (
++			preRefs  []app.ImageAttachmentRef
++			preBlobs []memBlob
++		)
++		if ev.Kind == agent.EventSteeringInjected && ev.Content != nil {
++			preRefs = app.InlineImageRefsFromContent(ev.Content, nil)
++			preBlobs = extractBlobsWithRefs(ev.Content, preRefs)
++		}
++		s.mu.Lock()
++		s.applyAgentEventLocked(ev, preRefs, preBlobs)
++		s.mu.Unlock()
++	}
++}
++
++func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttachmentRef, preBlobs []memBlob) {
+ 	switch ev.Kind {
+ 	case agent.EventTurnStart:
+ 		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
+@@ -231,7 +411,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
+ 				"stopReason": ev.StopReason,
+ 			})
+ 		}
+-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
++		s.broadcastLocked("stats", s.statsDTOLocked())
+ 
+ 	case agent.EventToolStart:
+ 		if ev.FunctionCall != nil {
+@@ -242,44 +422,11 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
+ 			s.broadcastLocked("run_state", s.buildRunStateLocked())
+ 		}
+ 
+-	case agent.EventToolUpdate:
+-		if id, ok := s.transcript.updateTool(ev.CallKey, ev.Output); ok {
+-			s.broadcastLocked("tool_update", map[string]any{"id": id, "output": ev.Output})
+-		}
+-
+-	case agent.EventToolEnd:
+-		var output, diff string
+-		var meta map[string]any
+-		if ev.ToolResult != nil {
+-			output = ev.ToolResult.Output
+-			diff = ev.ToolResult.Diff
+-			meta = ev.ToolResult.Meta
+-		}
+-		if item := s.transcript.finishTool(ev.CallKey, output, diff, meta, ev.Err); item != nil {
+-			s.broadcastLocked("tool_end", map[string]any{"item": *item})
+-		}
+-		s.runLabel = s.transcript.activeToolsSummary("")
+-		s.broadcastLocked("run_state", s.buildRunStateLocked())
+-
+ 	case agent.EventBashStart:
+ 		if item := s.transcript.startBash(ev.Command, ev.ExcludeFromContext); item != nil {
+ 			s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 		}
+ 
+-	case agent.EventBashUpdate:
+-		if id, ok := s.transcript.updateBash(ev.Output); ok {
+-			s.broadcastLocked("bash_update", map[string]any{"id": id, "output": ev.Output})
+-		}
+-
+-	case agent.EventBashEnd:
+-		if item := s.transcript.finishBash(ev.EntryID, ev.Bash, ev.Err); item != nil {
+-			s.broadcastLocked("bash_end", map[string]any{"item": *item})
+-		}
+-		if ev.Err != nil {
+-			s.runErrorShown = true
+-		}
+-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+-
+ 	case agent.EventCompactionStart:
+ 		s.runLabel = fmt.Sprintf("Compacting context (%s)...", ev.Reason)
+ 		s.broadcastLocked("run_state", s.buildRunStateLocked())
+@@ -293,18 +440,23 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
+ 		} else if item := s.transcript.appendCompaction(ev.EntryID, ev.Reason, ev.Compaction); item != nil {
+ 			s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 		}
+-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
++		s.broadcastLocked("stats", s.statsDTOLocked())
+ 
+ 	case agent.EventSteeringInjected:
+-		var labels []string
++		imgRefs := preRefs
++		blobs := preBlobs
+ 		if len(s.queuedSteering) > 0 {
+-			for _, ref := range s.queuedSteering[0].imgRefs {
+-				labels = append(labels, ref.Label)
+-			}
++			queued := s.queuedSteering[0]
+ 			s.queuedSteering = s.queuedSteering[1:]
++			if len(queued.imgRefs) > 0 {
++				imgRefs = queued.imgRefs
++			}
++			if len(queued.blobs) > 0 {
++				blobs = queued.blobs
++			}
+ 		}
+-		s.cacheContentBlobsLocked(ev.Content)
+-		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageRefsFromContent(ev.Content, labels)); item != nil {
++		s.putMemBlobsLocked(blobs)
++		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), imgRefs); item != nil {
+ 			s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 		}
+ 		s.broadcastLocked("run_state", s.buildRunStateLocked())
+@@ -380,7 +532,7 @@ func (s *Server) finishRunLocked(err error) {
+ 		s.queuedSteering = nil
+ 	}
+ 
+-	s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
++	s.broadcastLocked("stats", s.statsDTOLocked())
+ 	s.broadcastLocked("run_state", s.buildRunStateLocked())
+ 
+ 	if err == nil && len(s.queuedFollowUps) > 0 {
+@@ -428,18 +580,25 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
+ 	return rs
+ }
+ 
++func thinkingStyleString(style llm.ThinkingStyle) string {
++	switch style {
++	case llm.ThinkingStyleLevel:
++		return "level"
++	case llm.ThinkingStyleBudget:
++		return "budget"
++	default:
++		return "none"
++	}
++}
++
+ func (s *Server) buildSnapshotLocked() SnapshotDTO {
+ 	models := make([]ModelDTO, len(llm.DefaultGeminiModels))
+ 	for i, m := range llm.DefaultGeminiModels {
+-		style := "budget"
+-		if m.ThinkingStyle == llm.ThinkingStyleLevel {
+-			style = "level"
+-		}
+ 		models[i] = ModelDTO{
+ 			ID:            m.ID,
+ 			Description:   m.Description,
+ 			ContextWindow: m.ContextWindow,
+-			ThinkingStyle: style,
++			ThinkingStyle: thinkingStyleString(m.ThinkingStyle),
+ 			AllowDisable:  m.AllowDisable,
+ 		}
+ 	}
+@@ -449,7 +608,7 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
+ 	}
+ 	return SnapshotDTO{
+ 		Items:          s.transcript.snapshot(),
+-		Stats:          statsDTOFromRuntime(s.rt),
++		Stats:          s.statsDTOLocked(),
+ 		RunState:       s.buildRunStateLocked(),
+ 		Models:         models,
+ 		ThinkingLevels: levels,
+@@ -458,25 +617,44 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
+ 	}
+ }
+ 
+-func statsDTOFromRuntime(rt *agent.Runtime) StatsDTO {
+-	st := rt.Stats()
++func (s *Server) effectiveSessionDir() string {
++	if s.resolvedSessionDir != "" {
++		return s.resolvedSessionDir
++	}
++	return s.rt.SessionDir()
++}
++
++func (s *Server) loadActiveMeta() (string, session.SessionMeta) {
++	st := s.rt.Stats()
++	if st.SessionPath == "" {
++		return st.SessionID, session.SessionMeta{}
++	}
++	return st.SessionID, session.GetSessionMeta(s.rt.CWD(), s.effectiveSessionDir(), st.SessionID)
++}
++
++func (s *Server) statsDTOLocked() StatsDTO {
++	st := s.rt.Stats()
+ 	var meta session.SessionMeta
+-	if st.SessionPath != "" {
+-		meta = session.GetSessionMeta(rt.CWD(), rt.SessionDir(), st.SessionID)
++	if st.SessionPath != "" && s.activeMetaID == st.SessionID {
++		meta = s.activeMeta
+ 	}
++	modelInfo := llm.LookupModel(st.Model)
+ 	return StatsDTO{
+-		SessionID:     st.SessionID,
+-		SessionPath:   st.SessionPath,
+-		Title:         meta.Title,
+-		Pinned:        meta.Pinned,
+-		ParentID:      st.ParentID,
+-		BranchFromID:  st.BranchFromID,
+-		Ephemeral:     st.SessionPath == "",
+-		CWD:           filepath.ToSlash(st.CWD),
+-		Model:         st.Model,
+-		ThinkingLevel: string(st.ThinkingLevel),
+-		ContextTokens: st.ContextTokens,
+-		ContextWindow: st.ContextWindow,
++		SessionID:        st.SessionID,
++		SessionPath:      st.SessionPath,
++		Title:            meta.Title,
++		Pinned:           meta.Pinned,
++		ParentID:         st.ParentID,
++		BranchFromID:     st.BranchFromID,
++		Ephemeral:        st.SessionPath == "",
++		CWD:              filepath.ToSlash(st.CWD),
++		Model:            st.Model,
++		ModelDescription: modelInfo.Description,
++		ThinkingStyle:    thinkingStyleString(modelInfo.ThinkingStyle),
++		AllowDisable:     modelInfo.AllowDisable,
++		ThinkingLevel:    string(st.ThinkingLevel),
++		ContextTokens:    st.ContextTokens,
++		ContextWindow:    st.ContextWindow,
+ 		TotalUsage: UsageDTO{
+ 			InputTokens:   st.TotalUsage.InputTokens,
+ 			OutputTokens:  st.TotalUsage.OutputTokens,
+diff --git a/internal/web/broker.go b/internal/web/broker.go
+index b18012a..213a7ee 100644
+--- a/internal/web/broker.go
++++ b/internal/web/broker.go
+@@ -93,6 +93,12 @@ func (b *sseBroker) stopPendingDeltaLocked() {
+ 	b.pendingDelta.buf.Reset()
+ }
+ 
++type deltaPayload struct {
++	ID    string `json:"id"`
++	Kind  string `json:"kind"`
++	Delta string `json:"delta"`
++}
++
+ func (b *sseBroker) flushDeltaLocked() {
+ 	if b.pendingDelta.timer != nil {
+ 		b.pendingDelta.timer.Stop()
+@@ -113,10 +119,10 @@ func (b *sseBroker) flushDeltaLocked() {
+ 	if len(b.subs) == 0 {
+ 		return
+ 	}
+-	data, err := json.Marshal(map[string]any{
+-		"id":    id,
+-		"kind":  kind,
+-		"delta": delta,
++	data, err := json.Marshal(deltaPayload{
++		ID:    id,
++		Kind:  kind,
++		Delta: delta,
+ 	})
+ 	if err != nil {
+ 		return
+@@ -136,6 +142,14 @@ func (b *sseBroker) broadcastLocked(event string, payload any) {
+ 	b.broadcastRawLocked(event, data)
+ }
+ 
++func (b *sseBroker) broadcastPreMarshaledLocked(event string, data []byte) {
++	b.flushDeltaLocked()
++	if len(b.subs) == 0 || len(data) == 0 {
++		return
++	}
++	b.broadcastRawLocked(event, data)
++}
++
+ func (b *sseBroker) broadcastRawLocked(event string, data []byte) {
+ 	if len(b.subs) == 0 {
+ 		return
+diff --git a/internal/web/handlers.go b/internal/web/handlers.go
+new file mode 100644
+index 0000000..efe5039
+--- /dev/null
++++ b/internal/web/handlers.go
+@@ -0,0 +1,628 @@
++package web
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"strconv"
++	"strings"
++
++	"pi-go/internal/app"
++	"pi-go/internal/llm"
++	"pi-go/internal/session"
++)
++
++type inputRequest struct {
++	Text   string `json:"text"`
++	Images []struct {
++		Name       string `json:"name"`
++		MIMEType   string `json:"mimeType"`
++		DataBase64 string `json:"dataBase64"`
++	} `json:"images"`
++}
++
++func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, maxInputBodyBytes)
++
++	var (
++		text    string
++		uploads []app.ImageUpload
++		err     error
++	)
++	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
++	if strings.HasPrefix(ct, "multipart/form-data") {
++		text, uploads, err = parseMultipartInput(r)
++	} else {
++		text, uploads, err = parseJSONInput(r)
++	}
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	if strings.TrimSpace(text) == "" && len(uploads) == 0 {
++		writeJSONError(w, http.StatusBadRequest, "empty input")
++		return
++	}
++
++	// Resolve @image files, SHA-256 digests, and blob metadata OUTSIDE s.mu so slow/large file
++	// reads and hashing never block SSE or /api/cancel.
++	prep := prepareInput(s.rt.CWD(), text, uploads)
++	quit, status := s.submitPrepared(prep)
++
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":     true,
++		"status": status,
++		"quit":   quit,
++	})
++	if quit && s.onQuit != nil {
++		go s.onQuit()
++	}
++}
++
++func parseJSONInput(r *http.Request) (string, []app.ImageUpload, error) {
++	var req inputRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		return "", nil, fmt.Errorf("invalid JSON payload: %w", err)
++	}
++	uploads := make([]app.ImageUpload, 0, len(req.Images))
++	for _, img := range req.Images {
++		rawB64 := strings.TrimSpace(img.DataBase64)
++		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
++			rawB64 = rawB64[idx+1:]
++		}
++		data, err := base64.StdEncoding.DecodeString(rawB64)
++		if err != nil {
++			return "", nil, fmt.Errorf("invalid base64 image %q", img.Name)
++		}
++		uploads = append(uploads, app.ImageUpload{
++			Name:     img.Name,
++			MIMEType: img.MIMEType,
++			Data:     data,
++		})
++	}
++	return req.Text, uploads, nil
++}
++
++func parseMultipartInput(r *http.Request) (string, []app.ImageUpload, error) {
++	mr, err := r.MultipartReader()
++	if err != nil {
++		return "", nil, fmt.Errorf("invalid multipart payload: %w", err)
++	}
++	var (
++		text    string
++		uploads []app.ImageUpload
++	)
++	for {
++		part, err := mr.NextPart()
++		if errors.Is(err, io.EOF) {
++			break
++		}
++		if err != nil {
++			return "", nil, fmt.Errorf("read multipart payload: %w", err)
++		}
++		switch part.FormName() {
++		case "text":
++			b, rerr := io.ReadAll(io.LimitReader(part, 4<<20))
++			_ = part.Close()
++			if rerr != nil {
++				return "", nil, fmt.Errorf("read text field: %w", rerr)
++			}
++			text = string(b)
++		case "images":
++			data, rerr := io.ReadAll(io.LimitReader(part, app.MaxInlineImageBytes+1))
++			_ = part.Close()
++			if rerr != nil {
++				return "", nil, fmt.Errorf("read image %q: %w", part.FileName(), rerr)
++			}
++			mimeType := strings.TrimSpace(part.Header.Get("Content-Type"))
++			if mimeType == "" || mimeType == "application/octet-stream" {
++				mimeType = http.DetectContentType(data)
++			}
++			uploads = append(uploads, app.ImageUpload{
++				Name:     part.FileName(),
++				MIMEType: mimeType,
++				Data:     data,
++			})
++		default:
++			_, _ = io.Copy(io.Discard, part)
++			_ = part.Close()
++		}
++	}
++	return text, uploads, nil
++}
++
++func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
++	s.mu.Lock()
++	cancel := s.cancelRun
++	wasRunning := s.running
++	s.mu.Unlock()
++
++	if cancel != nil {
++		cancel()
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":        true,
++		"cancelled": wasRunning,
++	})
++}
++
++func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryDTO {
++	createdAt := ""
++	if !item.CreatedAt.IsZero() {
++		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
++	}
++	return SessionSummaryDTO{
++		ID:           item.ID,
++		Path:         item.Path,
++		Title:        item.Title,
++		Pinned:       item.Pinned,
++		ParentID:     item.ParentID,
++		BranchFromID: item.BranchFromID,
++		Model:        item.Model,
++		CreatedAt:    createdAt,
++		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
++		MessageCount: item.MessageCount,
++		FileSize:     item.FileSize,
++		Preview:      item.Preview,
++		Current:      item.ID == currentID,
++	}
++}
++
++func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
++	list, err := session.ListSessions(s.rt.CWD(), s.effectiveSessionDir())
++	if err != nil {
++		writeJSONError(w, http.StatusInternalServerError, err.Error())
++		return
++	}
++	curID := s.rt.Store().ID()
++	out := make([]SessionSummaryDTO, 0, len(list))
++	for _, item := range list {
++		out = append(out, summaryToDTO(item, curID))
++	}
++	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
++}
++
++func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
++	q := strings.TrimSpace(r.URL.Query().Get("q"))
++	if q == "" {
++		writeJSON(w, http.StatusOK, map[string]any{"results": []SessionSearchResultDTO{}})
++		return
++	}
++	limit := 30
++	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
++		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 100 {
++			limit = n
++		}
++	}
++	hits, err := session.SearchSessions(r.Context(), s.rt.CWD(), s.effectiveSessionDir(), q, limit)
++	if err != nil {
++		if errors.Is(err, context.Canceled) {
++			return
++		}
++		writeJSONError(w, http.StatusInternalServerError, err.Error())
++		return
++	}
++	curID := s.rt.Store().ID()
++	out := make([]SessionSearchResultDTO, 0, len(hits))
++	for _, h := range hits {
++		out = append(out, SessionSearchResultDTO{
++			Session:  summaryToDTO(h.Summary, curID),
++			Matches:  h.Matches,
++			HitCount: h.HitCount,
++		})
++	}
++	writeJSON(w, http.StatusOK, map[string]any{"results": out})
++}
++
++type patchSessionRequest struct {
++	Title  *string `json:"title"`
++	Pinned *bool   `json:"pinned"`
++}
++
++func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	id := strings.TrimSpace(r.PathValue("id"))
++	if id == "" {
++		writeJSONError(w, http.StatusBadRequest, "missing session id")
++		return
++	}
++	var req patchSessionRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++	if req.Title == nil && req.Pinned == nil {
++		writeJSONError(w, http.StatusBadRequest, "nothing to update")
++		return
++	}
++	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
++		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
++		return
++	}
++
++	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.effectiveSessionDir(), id, req.Title, req.Pinned)
++	if err != nil {
++		writeJSONError(w, http.StatusInternalServerError, err.Error())
++		return
++	}
++
++	s.mu.Lock()
++	if id == s.rt.Store().ID() {
++		s.activeMetaID = id
++		s.activeMeta = meta
++		s.broadcastLocked("stats", s.statsDTOLocked())
++	}
++	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
++	s.mu.Unlock()
++
++	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
++}
++
++type sessionOpFollowup struct {
++	event   string
++	payload any
++}
++
++// runExclusiveSessionOp serializes session-mutating operations against active runs and other
++// switches, keeping s.switching held until the post-mutation snapshot is marshaled and queued
++// to SSE subscribers so concurrent /api/input turns cannot race ahead of the snapshot frame.
++func (s *Server) runExclusiveSessionOp(
++	busyMsg string,
++	op func() (errStatus int, followups []sessionOpFollowup, err error),
++) (int, error) {
++	s.mu.Lock()
++	if s.running || s.switching {
++		s.mu.Unlock()
++		return http.StatusConflict, errors.New(busyMsg)
++	}
++	s.switching = true
++	baseSeq := s.transcript.seq
++	s.mu.Unlock()
++
++	released := false
++	defer func() {
++		if !released {
++			s.mu.Lock()
++			s.switching = false
++			s.mu.Unlock()
++		}
++	}()
++
++	errStatus, followups, err := op()
++	if err != nil {
++		if errStatus == 0 {
++			errStatus = http.StatusInternalServerError
++		}
++		return errStatus, err
++	}
++
++	s.commitReloadedTranscript(&released, baseSeq, followups)
++	return http.StatusOK, nil
++}
++
++// commitReloadedTranscript rebuilds the transcript view, refreshes active session metadata,
++// and marshals the snapshot OUTSIDE s.mu before atomically broadcasting and clearing s.switching.
++func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, followups []sessionOpFollowup) {
++	var next webTranscript
++	next.seq = baseSeq
++	next.loadFromStore(s.rt, s.rt.Store())
++	metaID, meta := s.loadActiveMeta()
++
++	s.mu.Lock()
++	s.transcript = next
++	s.activeMetaID = metaID
++	s.activeMeta = meta
++	snap := s.buildSnapshotLocked()
++	s.mu.Unlock()
++
++	snapBytes, marshalErr := json.Marshal(snap)
++
++	s.mu.Lock()
++	if marshalErr == nil {
++		s.broker.flushDeltaLocked()
++		s.broker.broadcastRawLocked("snapshot", snapBytes)
++		for _, f := range followups {
++			s.broker.broadcastLocked(f.event, f.payload)
++		}
++	}
++	s.switching = false
++	*released = true
++	s.mu.Unlock()
++}
++
++func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
++	id := strings.TrimSpace(r.PathValue("id"))
++	if id == "" {
++		writeJSONError(w, http.StatusBadRequest, "missing session id")
++		return
++	}
++
++	s.mu.Lock()
++	deletingCurrent := id == s.rt.Store().ID()
++	cwd := s.rt.CWD()
++	sessDir := s.effectiveSessionDir()
++	s.mu.Unlock()
++
++	if deletingCurrent {
++		var deletedID string
++		var switched bool
++		code, err := s.runExclusiveSessionOp("cannot delete the active session while a run is in progress", func() (int, []sessionOpFollowup, error) {
++			var delErr error
++			deletedID, delErr = session.DeleteSession(cwd, sessDir, id)
++			if delErr != nil {
++				return http.StatusNotFound, nil, delErr
++			}
++			if s.rt.Store().ID() == deletedID {
++				if newErr := s.rt.NewSession(); newErr != nil {
++					return http.StatusInternalServerError, nil, newErr
++				}
++				switched = true
++			}
++			return http.StatusOK, []sessionOpFollowup{
++				{event: "sessions_changed", payload: map[string]any{"deletedId": deletedID}},
++				{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)}},
++			}, nil
++		})
++		if err != nil {
++			writeJSONError(w, code, err.Error())
++			return
++		}
++		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": switched})
++		return
++	}
++
++	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
++	if delErr != nil {
++		writeJSONError(w, http.StatusNotFound, delErr.Error())
++		return
++	}
++
++	s.mu.Lock()
++	s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
++	s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
++	s.mu.Unlock()
++	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
++}
++
++type turnCutRequest struct {
++	EntryID string `json:"entryId"`
++	Mode    string `json:"mode"` // "before" or "after"
++}
++
++func parseCutMode(raw string) (session.CutMode, error) {
++	switch strings.ToLower(strings.TrimSpace(raw)) {
++	case "", string(session.CutBefore):
++		return session.CutBefore, nil
++	case string(session.CutAfter):
++		return session.CutAfter, nil
++	default:
++		return "", fmt.Errorf("invalid mode %q (expected before or after)", raw)
++	}
++}
++
++func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	var req turnCutRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++	mode, err := parseCutMode(req.Mode)
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	res, err := s.rt.InspectRewind(req.EntryID, mode)
++	if err != nil {
++		writeJSONError(w, http.StatusNotFound, err.Error())
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"removedEntries": res.RemovedEntries,
++		"hadSideEffects": res.HadSideEffects,
++		"restoredText":   res.RestoredText,
++	})
++}
++
++func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	var req turnCutRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++	mode, err := parseCutMode(req.Mode)
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++
++	var res session.RewindResult
++	code, opErr := s.runExclusiveSessionOp("cannot rewind while a run or switch is active", func() (int, []sessionOpFollowup, error) {
++		var rewindErr error
++		res, rewindErr = s.rt.RewindTo(req.EntryID, mode)
++		if rewindErr != nil {
++			return http.StatusBadRequest, nil, rewindErr
++		}
++		followups := []sessionOpFollowup{
++			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
++		}
++		if res.RemovedEntries > 0 {
++			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
++			if res.HadSideEffects {
++				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
++			}
++			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
++		}
++		return http.StatusOK, followups, nil
++	})
++	if opErr != nil {
++		writeJSONError(w, code, opErr.Error())
++		return
++	}
++
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":             true,
++		"removedEntries": res.RemovedEntries,
++		"hadSideEffects": res.HadSideEffects,
++		"restoredText":   res.RestoredText,
++	})
++}
++
++func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	var req turnCutRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++	mode, err := parseCutMode(req.Mode)
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++
++	var oldID, newID, restoredText string
++	code, opErr := s.runExclusiveSessionOp("cannot branch while a run or switch is active", func() (int, []sessionOpFollowup, error) {
++		var forkErr error
++		oldID, newID, restoredText, forkErr = s.rt.ForkAt(req.EntryID, mode)
++		if forkErr != nil {
++			return http.StatusBadRequest, nil, forkErr
++		}
++		return http.StatusOK, []sessionOpFollowup{
++			{event: "sessions_changed", payload: map[string]any{"id": newID}},
++			{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID)}},
++		}, nil
++	})
++	if opErr != nil {
++		writeJSONError(w, code, opErr.Error())
++		return
++	}
++
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":           true,
++		"oldSessionId": oldID,
++		"newSessionId": newID,
++		"restoredText": restoredText,
++	})
++}
++
++type switchSessionRequest struct {
++	Ref string `json:"ref"`
++}
++
++func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	var req switchSessionRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++	ref := strings.TrimSpace(req.Ref)
++	if ref == "" {
++		writeJSONError(w, http.StatusBadRequest, "missing session ref")
++		return
++	}
++
++	cwd := s.rt.CWD()
++	sessDir := s.effectiveSessionDir()
++	code, opErr := s.runExclusiveSessionOp("cannot switch sessions while a run or switch is active", func() (int, []sessionOpFollowup, error) {
++		// Perform directory lookup & JSONL replay outside s.mu so SSE and /api/ping stay responsive.
++		path, resolveErr := app.ResolveResumeTarget(cwd, sessDir, ref)
++		if resolveErr != nil {
++			return http.StatusNotFound, nil, resolveErr
++		}
++		if switchErr := s.rt.SwitchSession(path); switchErr != nil {
++			return http.StatusInternalServerError, nil, switchErr
++		}
++		toastMsg := fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel())
++		return http.StatusOK, []sessionOpFollowup{
++			{event: "toast", payload: map[string]any{"message": toastMsg}},
++		}, nil
++	})
++	if opErr != nil {
++		writeJSONError(w, code, opErr.Error())
++		return
++	}
++
++	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
++}
++
++type configRequest struct {
++	Model    string `json:"model"`
++	Thinking string `json:"thinking"`
++}
++
++func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
++	var req configRequest
++	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
++		return
++	}
++
++	modelID := strings.TrimSpace(req.Model)
++	var (
++		wantThinking bool
++		thinkingLvl  llm.ThinkingLevel
++	)
++	if t := strings.TrimSpace(req.Thinking); t != "" {
++		lvl, ok := llm.ParseThinkingLevel(t)
++		if !ok {
++			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid thinking level %q", t))
++			return
++		}
++		wantThinking = true
++		thinkingLvl = lvl
++	}
++
++	s.mu.Lock()
++	if s.running || s.switching {
++		s.mu.Unlock()
++		writeJSONError(w, http.StatusConflict, "cannot change model or thinking level while a run is active")
++		return
++	}
++	s.switching = true
++	s.mu.Unlock()
++
++	released := false
++	defer func() {
++		if !released {
++			s.mu.Lock()
++			s.switching = false
++			s.mu.Unlock()
++		}
++	}()
++
++	if modelID != "" {
++		if err := s.rt.SetModel(modelID); err != nil {
++			writeJSONError(w, http.StatusBadRequest, err.Error())
++			return
++		}
++	}
++	if wantThinking {
++		if err := s.rt.SetThinking(thinkingLvl); err != nil {
++			writeJSONError(w, http.StatusBadRequest, err.Error())
++			return
++		}
++	}
++
++	s.mu.Lock()
++	st := s.statsDTOLocked()
++	s.broadcastLocked("stats", st)
++	s.switching = false
++	released = true
++	s.mu.Unlock()
++
++	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stats": st})
++}
++
++func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query().Get("q")
++	files := s.fileCache.Match(s.rt.CWD(), q, 24)
++	writeJSON(w, http.StatusOK, map[string]any{"files": files})
++}
+diff --git a/internal/web/server.go b/internal/web/server.go
+index 4dbc86f..b573678 100644
+--- a/internal/web/server.go
++++ b/internal/web/server.go
+@@ -2,15 +2,11 @@ package web
+ 
+ import (
+ 	"context"
+-	"crypto/rand"
+ 	"crypto/sha256"
+-	"crypto/subtle"
+-	"encoding/base64"
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+-	"io"
+ 	"net"
+ 	"net/http"
+ 	"os"
+@@ -25,7 +21,6 @@ import (
+ 
+ 	"pi-go/internal/agent"
+ 	"pi-go/internal/app"
+-	"pi-go/internal/llm"
+ 	"pi-go/internal/session"
+ )
+ 
+@@ -67,9 +62,12 @@ type StatsDTO struct {
+ 	ParentID      string   `json:"parentId,omitempty"`
+ 	BranchFromID  string   `json:"branchFromId,omitempty"`
+ 	Ephemeral     bool     `json:"ephemeral,omitempty"`
+-	CWD           string   `json:"cwd"`
+-	Model         string   `json:"model"`
+-	ThinkingLevel string   `json:"thinkingLevel"`
++	CWD              string   `json:"cwd"`
++	Model            string   `json:"model"`
++	ModelDescription string   `json:"modelDescription,omitempty"`
++	ThinkingStyle    string   `json:"thinkingStyle,omitempty"`
++	AllowDisable     bool     `json:"allowDisable"`
++	ThinkingLevel    string   `json:"thinkingLevel"`
+ 	ContextTokens int      `json:"contextTokens"`
+ 	ContextWindow int      `json:"contextWindow"`
+ 	TotalUsage    UsageDTO `json:"totalUsage"`
+@@ -130,19 +128,27 @@ type SessionSearchResultDTO struct {
+ 	HitCount int                     `json:"hitCount"`
+ }
+ 
++type memBlob struct {
++	hash string
++	data []byte
++}
++
+ // Server serves the embedded WebUI, REST actions, and live SSE event stream over a shared agent.Runtime.
+ type Server struct {
+-	rt           *agent.Runtime
+-	token        string
+-	allowedHosts map[string]struct{}
+-	cookieName   string
+-	onQuit       func()
++	rt                 *agent.Runtime
++	token              string
++	allowedHosts       map[string]struct{}
++	cookieName         string
++	resolvedSessionDir string
++	onQuit             func()
+ 
+ 	fileCache app.FileIndexCache
+ 	mux       *http.ServeMux
+ 
+ 	mu              sync.Mutex
+ 	transcript      webTranscript
++	activeMetaID    string
++	activeMeta      session.SessionMeta
+ 	switching       bool
+ 	running         bool
+ 	runningPrompt   bool
+@@ -166,16 +172,19 @@ type Server struct {
+ // (e.g. in unit tests), Host/Origin checks still block cross-site requests and require auth.
+ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Server {
+ 	allowedHosts, cookieName := buildHostPolicy(allowedHost)
++	resolvedSessDir, _ := session.ResolveSessionDir(rt.CWD(), rt.SessionDir())
+ 	s := &Server{
+-		rt:           rt,
+-		token:        token,
+-		allowedHosts: allowedHosts,
+-		cookieName:   cookieName,
+-		onQuit:       onQuit,
+-		broker:       newSSEBroker(),
+-		shutdownCh:   make(chan struct{}),
++		rt:                 rt,
++		token:              token,
++		allowedHosts:       allowedHosts,
++		cookieName:         cookieName,
++		resolvedSessionDir: resolvedSessDir,
++		onQuit:             onQuit,
++		broker:             newSSEBroker(),
++		shutdownCh:         make(chan struct{}),
+ 	}
+ 	s.transcript.loadFromStore(rt, rt.Store())
++	s.activeMetaID, s.activeMeta = s.loadActiveMeta()
+ 	s.fileCache.Warmup(rt.CWD())
+ 
+ 	mux := http.NewServeMux()
+@@ -200,25 +209,6 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
+ 	return s
+ }
+ 
+-// buildHostPolicy derives the allowed Host headers (exact bound host:port plus localhost:<port>)
+-// and a per-port cookie name so multiple concurrent `pi` instances on 127.0.0.1 never overwrite
+-// each other's session cookies (RFC 6265 cookies are scoped by host, not port).
+-func buildHostPolicy(allowedHost string) (map[string]struct{}, string) {
+-	allowedHost = strings.TrimSpace(allowedHost)
+-	if allowedHost == "" {
+-		return nil, tokenCookiePrefix
+-	}
+-	hosts := map[string]struct{}{
+-		strings.ToLower(allowedHost): {},
+-	}
+-	cookie := tokenCookiePrefix
+-	if _, port, err := net.SplitHostPort(allowedHost); err == nil && port != "" {
+-		hosts["localhost:"+port] = struct{}{}
+-		cookie = tokenCookiePrefix + "_" + port
+-	}
+-	return hosts, cookie
+-}
+-
+ // CookieName returns the port-scoped auth cookie name used by this server instance.
+ func (s *Server) CookieName() string {
+ 	return s.cookieName
+@@ -330,113 +320,7 @@ func Run(ctx context.Context, rt *agent.Runtime, opts Options) error {
+ 	}
+ }
+ 
+-func validateLoopbackAddr(addr string) error {
+-	host, _, err := net.SplitHostPort(addr)
+-	if err != nil {
+-		return fmt.Errorf("invalid --addr %q (expected host:port, e.g. 127.0.0.1:0): %w", addr, err)
+-	}
+-	if host == "" {
+-		return fmt.Errorf("refusing --addr %q: must bind to a loopback address (127.0.0.1, ::1, or localhost)", addr)
+-	}
+-	if strings.EqualFold(host, "localhost") {
+-		return nil
+-	}
+-	ip := net.ParseIP(host)
+-	if ip == nil || !ip.IsLoopback() {
+-		return fmt.Errorf("refusing non-loopback --addr %q: pi-go grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
+-	}
+-	return nil
+-}
+-
+-func generateToken() (string, error) {
+-	var b [32]byte
+-	if _, err := rand.Read(b[:]); err != nil {
+-		return "", err
+-	}
+-	return hex.EncodeToString(b[:]), nil
+-}
+-
+-// --- Auth & Security Middleware ---
+-
+-func (s *Server) validToken(candidate string) bool {
+-	if s.token == "" || candidate == "" {
+-		return false
+-	}
+-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(s.token)) == 1
+-}
+-
+-func (s *Server) isAuthenticated(r *http.Request) bool {
+-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+-		if s.validToken(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))) {
+-			return true
+-		}
+-	}
+-	if c, err := r.Cookie(s.cookieName); err == nil && s.validToken(c.Value) {
+-		return true
+-	}
+-	return false
+-}
+-
+-func (s *Server) validateHost(r *http.Request) bool {
+-	if len(s.allowedHosts) == 0 {
+-		return true
+-	}
+-	_, ok := s.allowedHosts[strings.ToLower(strings.TrimSpace(r.Host))]
+-	return ok
+-}
+-
+-func (s *Server) validateSameOrigin(r *http.Request) bool {
+-	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+-		if sfs != "same-origin" && sfs != "none" {
+-			return false
+-		}
+-	}
+-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+-		if len(s.allowedHosts) == 0 {
+-			return false
+-		}
+-		lower := strings.ToLower(origin)
+-		if !strings.HasPrefix(lower, "http://") {
+-			return false
+-		}
+-		originHost := strings.TrimPrefix(lower, "http://")
+-		if _, ok := s.allowedHosts[originHost]; !ok {
+-			return false
+-		}
+-	}
+-	return true
+-}
+-
+-func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+-	return func(w http.ResponseWriter, r *http.Request) {
+-		w.Header().Set("Cache-Control", "no-store")
+-		w.Header().Set("X-Content-Type-Options", "nosniff")
+-
+-		if !s.validateHost(r) {
+-			writeJSONError(w, http.StatusForbidden, "invalid Host header")
+-			return
+-		}
+-		if !s.validateSameOrigin(r) {
+-			writeJSONError(w, http.StatusForbidden, "cross-origin request rejected")
+-			return
+-		}
+-		if !s.isAuthenticated(r) {
+-			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
+-			return
+-		}
+-		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+-			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+-			allowMultipart := r.URL.Path == "/api/input" && strings.HasPrefix(ct, "multipart/form-data")
+-			if ct != "" && !strings.HasPrefix(ct, "application/json") && !allowMultipart {
+-				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+-				return
+-			}
+-		}
+-		next(w, r)
+-	}
+-}
+-
+-// --- HTTP Handlers ---
++// --- Core HTTP Handlers ---
+ 
+ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+ 	if r.URL.Path != "/" {
+@@ -584,597 +468,47 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
+-type inputRequest struct {
+-	Text   string `json:"text"`
+-	Images []struct {
+-		Name       string `json:"name"`
+-		MIMEType   string `json:"mimeType"`
+-		DataBase64 string `json:"dataBase64"`
+-	} `json:"images"`
+-}
+-
+-func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, maxInputBodyBytes)
+-
+-	var (
+-		text    string
+-		uploads []app.ImageUpload
+-		err     error
+-	)
+-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+-	if strings.HasPrefix(ct, "multipart/form-data") {
+-		text, uploads, err = parseMultipartInput(r)
+-	} else {
+-		text, uploads, err = parseJSONInput(r)
+-	}
+-	if err != nil {
+-		writeJSONError(w, http.StatusBadRequest, err.Error())
+-		return
+-	}
+-	if strings.TrimSpace(text) == "" && len(uploads) == 0 {
+-		writeJSONError(w, http.StatusBadRequest, "empty input")
+-		return
+-	}
+-
+-	// Resolve @image files on disk OUTSIDE s.mu so slow/large file reads never block SSE or /api/cancel.
+-	prep := prepareInput(s.rt.CWD(), text, uploads)
+-
+-	s.mu.Lock()
+-	quit, status := s.submitPreparedLocked(prep)
+-	s.mu.Unlock()
+-
+-	writeJSON(w, http.StatusOK, map[string]any{
+-		"ok":     true,
+-		"status": status,
+-		"quit":   quit,
+-	})
+-	if quit && s.onQuit != nil {
+-		go s.onQuit()
+-	}
+-}
+-
+-func parseJSONInput(r *http.Request) (string, []app.ImageUpload, error) {
+-	var req inputRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		return "", nil, fmt.Errorf("invalid JSON payload: %w", err)
+-	}
+-	uploads := make([]app.ImageUpload, 0, len(req.Images))
+-	for _, img := range req.Images {
+-		rawB64 := strings.TrimSpace(img.DataBase64)
+-		if idx := strings.Index(rawB64, ","); strings.HasPrefix(rawB64, "data:") && idx >= 0 {
+-			rawB64 = rawB64[idx+1:]
+-		}
+-		data, err := base64.StdEncoding.DecodeString(rawB64)
+-		if err != nil {
+-			return "", nil, fmt.Errorf("invalid base64 image %q", img.Name)
+-		}
+-		uploads = append(uploads, app.ImageUpload{
+-			Name:     img.Name,
+-			MIMEType: img.MIMEType,
+-			Data:     data,
+-		})
+-	}
+-	return req.Text, uploads, nil
+-}
+-
+-func parseMultipartInput(r *http.Request) (string, []app.ImageUpload, error) {
+-	mr, err := r.MultipartReader()
+-	if err != nil {
+-		return "", nil, fmt.Errorf("invalid multipart payload: %w", err)
+-	}
+-	var (
+-		text    string
+-		uploads []app.ImageUpload
+-	)
+-	for {
+-		part, err := mr.NextPart()
+-		if errors.Is(err, io.EOF) {
+-			break
+-		}
+-		if err != nil {
+-			return "", nil, fmt.Errorf("read multipart payload: %w", err)
+-		}
+-		switch part.FormName() {
+-		case "text":
+-			b, rerr := io.ReadAll(io.LimitReader(part, 4<<20))
+-			_ = part.Close()
+-			if rerr != nil {
+-				return "", nil, fmt.Errorf("read text field: %w", rerr)
+-			}
+-			text = string(b)
+-		case "images":
+-			data, rerr := io.ReadAll(io.LimitReader(part, app.MaxInlineImageBytes+1))
+-			_ = part.Close()
+-			if rerr != nil {
+-				return "", nil, fmt.Errorf("read image %q: %w", part.FileName(), rerr)
+-			}
+-			mimeType := strings.TrimSpace(part.Header.Get("Content-Type"))
+-			if mimeType == "" || mimeType == "application/octet-stream" {
+-				mimeType = http.DetectContentType(data)
+-			}
+-			uploads = append(uploads, app.ImageUpload{
+-				Name:     part.FileName(),
+-				MIMEType: mimeType,
+-				Data:     data,
+-			})
+-		default:
+-			_, _ = io.Copy(io.Discard, part)
+-			_ = part.Close()
+-		}
+-	}
+-	return text, uploads, nil
+-}
+-
+-func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+-	s.mu.Lock()
+-	cancel := s.cancelRun
+-	wasRunning := s.running
+-	s.mu.Unlock()
+-
+-	if cancel != nil {
+-		cancel()
+-	}
+-	writeJSON(w, http.StatusOK, map[string]any{
+-		"ok":        true,
+-		"cancelled": wasRunning,
+-	})
+-}
+-
+-func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryDTO {
+-	createdAt := ""
+-	if !item.CreatedAt.IsZero() {
+-		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
+-	}
+-	return SessionSummaryDTO{
+-		ID:           item.ID,
+-		Path:         item.Path,
+-		Title:        item.Title,
+-		Pinned:       item.Pinned,
+-		ParentID:     item.ParentID,
+-		BranchFromID: item.BranchFromID,
+-		Model:        item.Model,
+-		CreatedAt:    createdAt,
+-		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
+-		MessageCount: item.MessageCount,
+-		FileSize:     item.FileSize,
+-		Preview:      item.Preview,
+-		Current:      item.ID == currentID,
+-	}
+-}
+-
+-func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+-	list, err := session.ListSessions(s.rt.CWD(), s.rt.SessionDir())
+-	if err != nil {
+-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+-		return
+-	}
+-	curID := s.rt.Store().ID()
+-	out := make([]SessionSummaryDTO, 0, len(list))
+-	for _, item := range list {
+-		out = append(out, summaryToDTO(item, curID))
+-	}
+-	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
+-}
+-
+-func (s *Server) handleSearchSessions(w http.ResponseWriter, r *http.Request) {
+-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+-	if q == "" {
+-		writeJSON(w, http.StatusOK, map[string]any{"results": []SessionSearchResultDTO{}})
+-		return
+-	}
+-	limit := 30
+-	if rawLim := strings.TrimSpace(r.URL.Query().Get("limit")); rawLim != "" {
+-		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 100 {
+-			limit = n
+-		}
+-	}
+-	hits, err := session.SearchSessions(r.Context(), s.rt.CWD(), s.rt.SessionDir(), q, limit)
+-	if err != nil {
+-		if errors.Is(err, context.Canceled) {
+-			return
+-		}
+-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+-		return
+-	}
+-	curID := s.rt.Store().ID()
+-	out := make([]SessionSearchResultDTO, 0, len(hits))
+-	for _, h := range hits {
+-		out = append(out, SessionSearchResultDTO{
+-			Session:  summaryToDTO(h.Summary, curID),
+-			Matches:  h.Matches,
+-			HitCount: h.HitCount,
+-		})
+-	}
+-	writeJSON(w, http.StatusOK, map[string]any{"results": out})
+-}
+-
+-type patchSessionRequest struct {
+-	Title  *string `json:"title"`
+-	Pinned *bool   `json:"pinned"`
+-}
+-
+-func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	id := strings.TrimSpace(r.PathValue("id"))
+-	if id == "" {
+-		writeJSONError(w, http.StatusBadRequest, "missing session id")
+-		return
+-	}
+-	var req patchSessionRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-	if req.Title == nil && req.Pinned == nil {
+-		writeJSONError(w, http.StatusBadRequest, "nothing to update")
+-		return
+-	}
+-	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
+-		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
+-		return
+-	}
+-
+-	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.rt.SessionDir(), id, req.Title, req.Pinned)
+-	if err != nil {
+-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+-		return
+-	}
++// --- Blob Cache & Endpoint ---
+ 
+-	s.mu.Lock()
+-	if id == s.rt.Store().ID() {
+-		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
+-	}
+-	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
+-	s.mu.Unlock()
+-
+-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
+-}
+-
+-type sessionOpFollowup struct {
+-	event   string
+-	payload any
+-}
+-
+-// runExclusiveSessionOp serializes session-mutating operations against active runs and other
+-// switches, keeping s.switching held until the post-mutation snapshot is marshaled and queued
+-// to SSE subscribers so concurrent /api/input turns cannot race ahead of the snapshot frame.
+-func (s *Server) runExclusiveSessionOp(
+-	busyMsg string,
+-	op func() (errStatus int, followups []sessionOpFollowup, err error),
+-) (int, error) {
+-	s.mu.Lock()
+-	if s.running || s.switching {
+-		s.mu.Unlock()
+-		return http.StatusConflict, errors.New(busyMsg)
+-	}
+-	s.switching = true
+-	s.mu.Unlock()
+-
+-	released := false
+-	defer func() {
+-		if !released {
+-			s.mu.Lock()
+-			s.switching = false
+-			s.mu.Unlock()
+-		}
+-	}()
+-
+-	errStatus, followups, err := op()
+-	if err != nil {
+-		if errStatus == 0 {
+-			errStatus = http.StatusInternalServerError
+-		}
+-		return errStatus, err
+-	}
+-
+-	s.mu.Lock()
+-	s.transcript.loadFromStore(s.rt, s.rt.Store())
+-	snap := s.buildSnapshotLocked()
+-	s.mu.Unlock()
+-
+-	snapBytes, marshalErr := json.Marshal(snap)
+-
+-	s.mu.Lock()
+-	if marshalErr == nil {
+-		s.broker.flushDeltaLocked()
+-		s.broker.broadcastRawLocked("snapshot", snapBytes)
+-		for _, f := range followups {
+-			s.broker.broadcastLocked(f.event, f.payload)
+-		}
+-	}
+-	s.switching = false
+-	released = true
+-	s.mu.Unlock()
+-	return http.StatusOK, nil
+-}
+-
+-func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+-	id := strings.TrimSpace(r.PathValue("id"))
+-	if id == "" {
+-		writeJSONError(w, http.StatusBadRequest, "missing session id")
+-		return
+-	}
+-
+-	s.mu.Lock()
+-	deletingCurrent := id == s.rt.Store().ID()
+-	cwd := s.rt.CWD()
+-	sessDir := s.rt.SessionDir()
+-	s.mu.Unlock()
+-
+-	if deletingCurrent {
+-		var deletedID string
+-		var switched bool
+-		code, err := s.runExclusiveSessionOp("cannot delete the active session while a run is in progress", func() (int, []sessionOpFollowup, error) {
+-			var delErr error
+-			deletedID, delErr = session.DeleteSession(cwd, sessDir, id)
+-			if delErr != nil {
+-				return http.StatusNotFound, nil, delErr
+-			}
+-			if s.rt.Store().ID() == deletedID {
+-				if newErr := s.rt.NewSession(); newErr != nil {
+-					return http.StatusInternalServerError, nil, newErr
+-				}
+-				switched = true
+-			}
+-			return http.StatusOK, []sessionOpFollowup{
+-				{event: "sessions_changed", payload: map[string]any{"deletedId": deletedID}},
+-				{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)}},
+-			}, nil
+-		})
+-		if err != nil {
+-			writeJSONError(w, code, err.Error())
+-			return
+-		}
+-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": switched})
+-		return
+-	}
+-
+-	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
+-	if delErr != nil {
+-		writeJSONError(w, http.StatusNotFound, delErr.Error())
+-		return
+-	}
+-
+-	s.mu.Lock()
+-	s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
+-	s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
+-	s.mu.Unlock()
+-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
+-}
+-
+-type turnCutRequest struct {
+-	EntryID string `json:"entryId"`
+-	Mode    string `json:"mode"` // "before" or "after"
+-}
+-
+-func parseCutMode(raw string) (session.CutMode, error) {
+-	switch strings.ToLower(strings.TrimSpace(raw)) {
+-	case "", string(session.CutBefore):
+-		return session.CutBefore, nil
+-	case string(session.CutAfter):
+-		return session.CutAfter, nil
+-	default:
+-		return "", fmt.Errorf("invalid mode %q (expected before or after)", raw)
+-	}
+-}
+-
+-func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	var req turnCutRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-	mode, err := parseCutMode(req.Mode)
+-	if err != nil {
+-		writeJSONError(w, http.StatusBadRequest, err.Error())
+-		return
+-	}
+-	res, err := s.rt.InspectRewind(req.EntryID, mode)
+-	if err != nil {
+-		writeJSONError(w, http.StatusNotFound, err.Error())
+-		return
+-	}
+-	writeJSON(w, http.StatusOK, map[string]any{
+-		"removedEntries": res.RemovedEntries,
+-		"hadSideEffects": res.HadSideEffects,
+-		"restoredText":   res.RestoredText,
+-	})
+-}
+-
+-func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	var req turnCutRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-	mode, err := parseCutMode(req.Mode)
+-	if err != nil {
+-		writeJSONError(w, http.StatusBadRequest, err.Error())
+-		return
+-	}
+-
+-	var res session.RewindResult
+-	code, opErr := s.runExclusiveSessionOp("cannot rewind while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+-		var rewindErr error
+-		res, rewindErr = s.rt.RewindTo(req.EntryID, mode)
+-		if rewindErr != nil {
+-			return http.StatusBadRequest, nil, rewindErr
+-		}
+-		followups := []sessionOpFollowup{
+-			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
+-		}
+-		if res.RemovedEntries > 0 {
+-			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
+-			if res.HadSideEffects {
+-				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
+-			}
+-			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
+-		}
+-		return http.StatusOK, followups, nil
+-	})
+-	if opErr != nil {
+-		writeJSONError(w, code, opErr.Error())
+-		return
+-	}
+-
+-	writeJSON(w, http.StatusOK, map[string]any{
+-		"ok":             true,
+-		"removedEntries": res.RemovedEntries,
+-		"hadSideEffects": res.HadSideEffects,
+-		"restoredText":   res.RestoredText,
+-	})
+-}
+-
+-func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	var req turnCutRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-	mode, err := parseCutMode(req.Mode)
+-	if err != nil {
+-		writeJSONError(w, http.StatusBadRequest, err.Error())
+-		return
++func extractBlobsWithRefs(c *genai.Content, refs []app.ImageAttachmentRef) []memBlob {
++	if c == nil {
++		return nil
+ 	}
+-
+-	var oldID, newID, restoredText string
+-	code, opErr := s.runExclusiveSessionOp("cannot branch while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+-		var forkErr error
+-		oldID, newID, restoredText, forkErr = s.rt.ForkAt(req.EntryID, mode)
+-		if forkErr != nil {
+-			return http.StatusBadRequest, nil, forkErr
++	var out []memBlob
++	imgIdx := 0
++	for _, p := range c.Parts {
++		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
++			continue
+ 		}
+-		return http.StatusOK, []sessionOpFollowup{
+-			{event: "sessions_changed", payload: map[string]any{"id": newID}},
+-			{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID)}},
+-		}, nil
+-	})
+-	if opErr != nil {
+-		writeJSONError(w, code, opErr.Error())
+-		return
+-	}
+-
+-	writeJSON(w, http.StatusOK, map[string]any{
+-		"ok":           true,
+-		"oldSessionId": oldID,
+-		"newSessionId": newID,
+-		"restoredText": restoredText,
+-	})
+-}
+-
+-type switchSessionRequest struct {
+-	Ref string `json:"ref"`
+-}
+-
+-func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	var req switchSessionRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-	ref := strings.TrimSpace(req.Ref)
+-	if ref == "" {
+-		writeJSONError(w, http.StatusBadRequest, "missing session ref")
+-		return
+-	}
+-
+-	cwd := s.rt.CWD()
+-	sessDir := s.rt.SessionDir()
+-	code, opErr := s.runExclusiveSessionOp("cannot switch sessions while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+-		// Perform directory lookup & JSONL replay outside s.mu so SSE and /api/ping stay responsive.
+-		path, resolveErr := app.ResolveResumeTarget(cwd, sessDir, ref)
+-		if resolveErr != nil {
+-			return http.StatusNotFound, nil, resolveErr
++		if _, ok := app.NormalizeImageMIME(p.InlineData.MIMEType); !ok {
++			imgIdx++
++			continue
+ 		}
+-		if switchErr := s.rt.SwitchSession(path); switchErr != nil {
+-			return http.StatusInternalServerError, nil, switchErr
++		var hash string
++		if imgIdx < len(refs) && session.IsValidSHA256Hex(refs[imgIdx].SHA256) {
++			hash = refs[imgIdx].SHA256
++		} else {
++			sum := sha256.Sum256(p.InlineData.Data)
++			hash = hex.EncodeToString(sum[:])
+ 		}
+-		toastMsg := fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel())
+-		return http.StatusOK, []sessionOpFollowup{
+-			{event: "toast", payload: map[string]any{"message": toastMsg}},
+-		}, nil
+-	})
+-	if opErr != nil {
+-		writeJSONError(w, code, opErr.Error())
+-		return
++		out = append(out, memBlob{hash: hash, data: p.InlineData.Data})
++		imgIdx++
+ 	}
+-
+-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+-}
+-
+-type configRequest struct {
+-	Model    string `json:"model"`
+-	Thinking string `json:"thinking"`
++	return out
+ }
+ 
+-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+-	var req configRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+-		return
+-	}
+-
+-	s.mu.Lock()
+-	if s.running || s.switching {
+-		s.mu.Unlock()
+-		writeJSONError(w, http.StatusConflict, "cannot change model or thinking level while a run is active")
++func (s *Server) putMemBlobsLocked(blobs []memBlob) {
++	if len(blobs) == 0 {
+ 		return
+ 	}
+-	if m := strings.TrimSpace(req.Model); m != "" {
+-		if err := s.rt.SetModel(m); err != nil {
+-			s.mu.Unlock()
+-			writeJSONError(w, http.StatusBadRequest, err.Error())
+-			return
+-		}
++	if s.memBlobs == nil {
++		s.memBlobs = make(map[string][]byte)
+ 	}
+-	if t := strings.TrimSpace(req.Thinking); t != "" {
+-		lvl, ok := llm.ParseThinkingLevel(t)
+-		if !ok {
+-			s.mu.Unlock()
+-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid thinking level %q", t))
+-			return
+-		}
+-		if err := s.rt.SetThinking(lvl); err != nil {
+-			s.mu.Unlock()
+-			writeJSONError(w, http.StatusBadRequest, err.Error())
+-			return
+-		}
+-	}
+-	st := statsDTOFromRuntime(s.rt)
+-	s.broadcastLocked("stats", st)
+-	s.mu.Unlock()
+-
+-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stats": st})
+-}
+-
+-func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
+-	q := r.URL.Query().Get("q")
+-	files := s.fileCache.Match(s.rt.CWD(), q, 24)
+-	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+-}
+-
+-func (s *Server) cacheContentBlobsLocked(c *genai.Content) {
+-	if c == nil {
+-		return
+-	}
+-	for _, p := range c.Parts {
+-		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
++	for _, b := range blobs {
++		if b.hash == "" || len(b.data) == 0 {
+ 			continue
+ 		}
+-		if _, ok := app.NormalizeImageMIME(p.InlineData.MIMEType); !ok {
+-			continue
+-		}
+-		sum := sha256.Sum256(p.InlineData.Data)
+-		hash := hex.EncodeToString(sum[:])
+-		if s.memBlobs == nil {
+-			s.memBlobs = make(map[string][]byte)
+-		}
+-		if _, exists := s.memBlobs[hash]; exists {
++		if _, exists := s.memBlobs[b.hash]; exists {
+ 			continue
+ 		}
+ 		if len(s.memBlobOrder) >= maxMemBlobs {
+@@ -1182,8 +516,8 @@ func (s *Server) cacheContentBlobsLocked(c *genai.Content) {
+ 			s.memBlobOrder = s.memBlobOrder[1:]
+ 			delete(s.memBlobs, evict)
+ 		}
+-		s.memBlobs[hash] = p.InlineData.Data
+-		s.memBlobOrder = append(s.memBlobOrder, hash)
++		s.memBlobs[b.hash] = b.data
++		s.memBlobOrder = append(s.memBlobOrder, b.hash)
+ 	}
+ }
+ 
+@@ -1236,7 +570,7 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
+ 
+ 	var data []byte
+ 	if s.rt.Store().FilePath() != "" {
+-		if diskData, err := session.ReadBlob(s.rt.CWD(), s.rt.SessionDir(), hash); err == nil {
++		if diskData, err := session.ReadBlob(s.rt.CWD(), s.effectiveSessionDir(), hash); err == nil {
+ 			data = diskData
+ 		}
+ 	}
+diff --git a/internal/web/server_test.go b/internal/web/server_test.go
+index e9b2024..9960a50 100644
+--- a/internal/web/server_test.go
++++ b/internal/web/server_test.go
+@@ -503,8 +503,8 @@ done:
+ 	if len(snap2.Items) < 3 {
+ 		t.Fatalf("expected at least 3 items in reconnect snapshot, got %d: %+v", len(snap2.Items), snap2.Items)
+ 	}
+-	if snap2.Items[0].Kind != "user" || len(snap2.Items[0].Images) != 1 || !strings.Contains(snap2.Items[0].Images[0], "shot.png") {
+-		t.Fatalf("expected uploaded image badge in snapshot item 0, got %+v", snap2.Items[0])
++	if snap2.Items[0].Kind != "user" || len(snap2.Items[0].ImageRefs) != 1 || !strings.Contains(snap2.Items[0].ImageRefs[0].Label, "shot.png") {
++		t.Fatalf("expected uploaded image ref in snapshot item 0, got %+v", snap2.Items[0])
+ 	}
+ }
+ 
+@@ -877,7 +877,7 @@ func TestWebMultipartUploadDroppedImagesAndInterruptedToolReplay(t *testing.T) {
+ 					Item ViewItem `json:"item"`
+ 				}
+ 				_ = json.Unmarshal([]byte(f.Data), &add)
+-				if add.Item.Kind == "user" && len(add.Item.Images) == 1 && strings.Contains(add.Item.Images[0], "first.png") {
++				if add.Item.Kind == "user" && len(add.Item.ImageRefs) == 1 && strings.Contains(add.Item.ImageRefs[0].Label, "first.png") {
+ 					sawFirstImg = true
+ 				}
+ 			}
+@@ -1278,6 +1278,9 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
+ 	if !sawPro || !sawFlash {
+ 		t.Fatalf("expected curated Pro and Flash models in snapshot, got %+v", snap.Models)
+ 	}
++	if snap.Stats.ThinkingStyle != "level" || snap.Stats.AllowDisable || snap.Stats.ModelDescription == "" {
++		t.Fatalf("expected model thinking metadata on StatsDTO, got %+v", snap.Stats)
++	}
+ 	foundComp := false
+ 	for _, it := range snap.Items {
+ 		if it.Kind == "compaction" {
+@@ -1359,14 +1362,21 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	sawTruncReplay := false
++	sawReadMetaReplay := false
+ 	for _, it := range snap2.Items {
+ 		if it.Kind == "assistant" && it.StopReason == "length" {
+ 			sawTruncReplay = true
+ 		}
++		if it.Kind == "tool" && it.ToolName == "read" && strings.Contains(it.ToolMeta, "3 lines") {
++			sawReadMetaReplay = true
++		}
+ 	}
+ 	if !sawTruncReplay {
+ 		t.Fatalf("expected StopReason=length in reconnected snapshot, got %+v", snap2.Items)
+ 	}
++	if !sawReadMetaReplay {
++		t.Fatalf("expected persisted ToolMeta ('3 lines') replayed on read tool in snapshot, got %+v", snap2.Items)
++	}
+ 
+ 	// 4. GET /api/sessions exposes Model and CreatedAt on SessionSummaryDTO.
+ 	sReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions", nil)
+@@ -1783,3 +1793,96 @@ func TestWebImageBlobEndpointAndSecurity(t *testing.T) {
+ 		t.Fatalf("expected 200 from ephemeral memory blob fallback, got code=%d", recMem.Code)
+ 	}
+ }
++
++func TestWebPingUnblockedDuringExclusiveOpAndCachedMetaSync(t *testing.T) {
++	dir := t.TempDir()
++	sessDir := filepath.Join(dir, "sessions")
++	store, err := session.New(dir, sessDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := store.AppendContent(llm.UserContent("hello"), "", "", nil); err != nil {
++		t.Fatal(err)
++	}
++
++	rt := agent.NewRuntime(agent.Config{
++		Stream:     noopStream,
++		Tools:      tool.DefaultRegistry(dir, ""),
++		Store:      store,
++		CWD:        dir,
++		SessionDir: sessDir,
++		Model:      "gemini-2.5-pro",
++	})
++
++	const tok = "sync-tok"
++	srv := NewServer(rt, tok, "", nil)
++	defer srv.Stop()
++
++	// 1. /api/ping must remain responsive while runExclusiveSessionOp is executing.
++	opEntered := make(chan struct{})
++	releaseOp := make(chan struct{})
++	opDone := make(chan error, 1)
++	go func() {
++		_, opErr := srv.runExclusiveSessionOp("busy", func() (int, []sessionOpFollowup, error) {
++			close(opEntered)
++			<-releaseOp
++			return http.StatusOK, nil, nil
++		})
++		opDone <- opErr
++	}()
++	<-opEntered
++
++	pingDone := make(chan int, 1)
++	go func() {
++		rec := httptest.NewRecorder()
++		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
++		req.Header.Set("Authorization", "Bearer "+tok)
++		srv.ServeHTTP(rec, req)
++		pingDone <- rec.Code
++	}()
++	select {
++	case code := <-pingDone:
++		if code != http.StatusOK {
++			t.Fatalf("expected 200 from /api/ping during exclusive op, got %d", code)
++		}
++	case <-time.After(time.Second):
++		close(releaseOp)
++		t.Fatalf("/api/ping blocked during runExclusiveSessionOp")
++	}
++	close(releaseOp)
++	if err := <-opDone; err != nil {
++		t.Fatalf("runExclusiveSessionOp: %v", err)
++	}
++
++	// 2. PATCH /api/sessions/{id} updates cached activeMeta reflected in buildSnapshotLocked().
++	patchRec := httptest.NewRecorder()
++	patchReq := httptest.NewRequest(http.MethodPatch, "/api/sessions/"+store.ID(), strings.NewReader(`{"title":"Cached Title","pinned":true}`))
++	patchReq.Header.Set("Content-Type", "application/json")
++	patchReq.Header.Set("Authorization", "Bearer "+tok)
++	srv.ServeHTTP(patchRec, patchReq)
++	if patchRec.Code != http.StatusOK {
++		t.Fatalf("PATCH session failed: code=%d body=%s", patchRec.Code, patchRec.Body.String())
++	}
++	srv.mu.Lock()
++	snap := srv.buildSnapshotLocked()
++	srv.mu.Unlock()
++	if snap.Stats.Title != "Cached Title" || !snap.Stats.Pinned {
++		t.Fatalf("expected cached stats Title='Cached Title' Pinned=true, got %+v", snap.Stats)
++	}
++
++	// 3. /rename slash command also refreshes cached activeMeta.
++	renameRec := httptest.NewRecorder()
++	renameReq := httptest.NewRequest(http.MethodPost, "/api/input", strings.NewReader(`{"text":"/rename Slash Renamed"}`))
++	renameReq.Header.Set("Content-Type", "application/json")
++	renameReq.Header.Set("Authorization", "Bearer "+tok)
++	srv.ServeHTTP(renameRec, renameReq)
++	if renameRec.Code != http.StatusOK {
++		t.Fatalf("/rename failed: code=%d body=%s", renameRec.Code, renameRec.Body.String())
++	}
++	srv.mu.Lock()
++	snap2 := srv.buildSnapshotLocked()
++	srv.mu.Unlock()
++	if snap2.Stats.Title != "Slash Renamed" {
++		t.Fatalf("expected cached stats Title='Slash Renamed' after /rename, got %+v", snap2.Stats)
++	}
++}
+diff --git a/internal/web/transcript.go b/internal/web/transcript.go
+index 46daf32..12afb57 100644
+--- a/internal/web/transcript.go
++++ b/internal/web/transcript.go
+@@ -8,9 +8,9 @@ import (
+ 
+ 	"pi-go/internal/agent"
+ 	"pi-go/internal/app"
+-	"pi-go/internal/fsutil"
+ 	"pi-go/internal/llm"
+ 	"pi-go/internal/session"
++	"pi-go/internal/tool"
+ )
+ 
+ // ImageAttachmentDTO describes a renderable image attachment on a user transcript card.
+@@ -31,7 +31,6 @@ type ViewItem struct {
+ 
+ 	// user / assistant / notice
+ 	Text       string               `json:"text,omitempty"`
+-	Images     []string             `json:"images,omitempty"`
+ 	ImageRefs  []ImageAttachmentDTO `json:"imageRefs,omitempty"`
+ 	Thought    string               `json:"thought,omitempty"`
+ 	StopReason string               `json:"stopReason,omitempty"`
+@@ -122,9 +121,6 @@ func (li *liveItem) materialize() ViewItem {
+ 	if li.thoughtBuf != nil {
+ 		out.Thought = li.thoughtBuf.String()
+ 	}
+-	if len(li.item.Images) > 0 {
+-		out.Images = append([]string(nil), li.item.Images...)
+-	}
+ 	if len(li.item.ImageRefs) > 0 {
+ 		out.ImageRefs = append([]ImageAttachmentDTO(nil), li.item.ImageRefs...)
+ 	}
+@@ -165,14 +161,12 @@ func (t *webTranscript) snapshot() []ViewItem {
+ 	return out
+ }
+ 
+-func toImageDTOs(refs []app.ImageAttachmentRef) ([]string, []ImageAttachmentDTO) {
++func toImageDTOs(refs []app.ImageAttachmentRef) []ImageAttachmentDTO {
+ 	if len(refs) == 0 {
+-		return nil, nil
++		return nil
+ 	}
+-	labels := make([]string, len(refs))
+ 	dtos := make([]ImageAttachmentDTO, len(refs))
+ 	for i, r := range refs {
+-		labels[i] = r.Label
+ 		dto := ImageAttachmentDTO{
+ 			Label:    r.Label,
+ 			SHA256:   r.SHA256,
+@@ -184,21 +178,19 @@ func toImageDTOs(refs []app.ImageAttachmentRef) ([]string, []ImageAttachmentDTO)
+ 		}
+ 		dtos[i] = dto
+ 	}
+-	return labels, dtos
++	return dtos
+ }
+ 
+ func (t *webTranscript) appendUser(entryID, text string, refs []app.ImageAttachmentRef) *ViewItem {
+ 	if text == "" && len(refs) == 0 {
+ 		return nil
+ 	}
+-	labels, dtos := toImageDTOs(refs)
+ 	item := ViewItem{
+ 		ID:        t.nextID(),
+ 		EntryID:   entryID,
+ 		Kind:      "user",
+ 		Text:      text,
+-		Images:    labels,
+-		ImageRefs: dtos,
++		ImageRefs: toImageDTOs(refs),
+ 	}
+ 	t.items = append(t.items, liveItem{item: item})
+ 	return &t.items[len(t.items)-1].item
+@@ -381,53 +373,22 @@ func (t *webTranscript) finishTool(key, output, diff string, meta map[string]any
+ }
+ 
+ func formatToolMeta(meta map[string]any) string {
+-	if len(meta) == 0 {
++	return tool.FormatMeta(meta)
++}
++
++func lookupCallMap(m map[string]string, callID string, respIdx int) string {
++	if len(m) == 0 {
+ 		return ""
+ 	}
+-	var parts []string
+-	if code, ok := metaInt(meta["exit_code"]); ok && code != 0 {
+-		parts = append(parts, fmt.Sprintf("exit %d", code))
+-	}
+-	if dur, ok := meta["duration"].(string); ok && strings.TrimSpace(dur) != "" {
+-		parts = append(parts, strings.TrimSpace(dur))
+-	}
+-	if edits, ok := metaInt(meta["edits"]); ok && edits > 0 {
+-		if edits == 1 {
+-			parts = append(parts, "1 edit")
+-		} else {
+-			parts = append(parts, fmt.Sprintf("%d edits", edits))
++	if callID != "" {
++		if v, ok := m[callID]; ok {
++			return v
+ 		}
+ 	}
+-	if lines, ok := metaInt(meta["lines"]); ok && lines > 0 {
+-		parts = append(parts, fmt.Sprintf("%d lines", lines))
+-	} else if totalLines, ok := metaInt(meta["total_lines"]); ok && totalLines > 0 {
+-		parts = append(parts, fmt.Sprintf("%d lines", totalLines))
+-	}
+-	if nBytes, ok := metaInt(meta["bytes"]); ok && nBytes > 0 {
+-		parts = append(parts, fsutil.FormatSize(nBytes))
+-	} else if sz, ok := metaInt(meta["file_size"]); ok && sz > 0 && len(parts) == 0 {
+-		parts = append(parts, fsutil.FormatSize(sz))
+-	}
+-	if trunc, ok := meta["truncated"].(bool); ok && trunc {
+-		parts = append(parts, "truncated")
+-	}
+-	return strings.Join(parts, " · ")
++	return m[fmt.Sprintf("#%d", respIdx)]
+ }
+ 
+-func metaInt(v any) (int64, bool) {
+-	switch n := v.(type) {
+-	case int:
+-		return int64(n), true
+-	case int64:
+-		return n, true
+-	case float64:
+-		return int64(n), true
+-	default:
+-		return 0, false
+-	}
+-}
+-
+-func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs map[string]string) {
++func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs, metas map[string]string) {
+ 	for respIdx, fr := range responses {
+ 		idx := -1
+ 		if fr.ID != "" && t.toolIndexByKey != nil {
+@@ -450,15 +411,9 @@ func (t *webTranscript) applyToolResponses(respEntryID string, responses []*gena
+ 			t.items[idx].item.ResponseEntryID = respEntryID
+ 		}
+ 		text, isErr := llm.FunctionResponseText(fr)
+-		diff := ""
+-		if len(diffs) > 0 {
+-			if d, ok := diffs[fr.ID]; ok && fr.ID != "" {
+-				diff = d
+-			} else if d, ok := diffs[fmt.Sprintf("#%d", respIdx)]; ok {
+-				diff = d
+-			}
+-		}
+-		t.finishToolByIndex(idx, text, diff, "", isErr)
++		diff := lookupCallMap(diffs, fr.ID, respIdx)
++		meta := lookupCallMap(metas, fr.ID, respIdx)
++		t.finishToolByIndex(idx, text, diff, meta, isErr)
+ 	}
+ }
+ 
+@@ -563,7 +518,7 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
+ 		switch e.Content.Role {
+ 		case genai.RoleUser:
+ 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
+-				t.applyToolResponses(e.ID, responses, e.ToolDiffs)
++				t.applyToolResponses(e.ID, responses, e.ToolDiffs, e.ToolMeta)
+ 			}
+ 			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageRefsFromEntry(e))
+ 		case genai.RoleModel:
+-- 
+2.53.0.windows.1
+

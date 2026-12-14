@@ -1,0 +1,284 @@
+From 0772d6a44710951b585320f346aa4cdf4a8acb16 Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Mon, 14 Dec 2026 03:28:47 -0500
+Subject: [PATCH] Refactor tool registry locking, streaming read probe, and
+ write overwrite diffs
+
+- Lock all read methods on tool.Registry with mu.RLock/RUnlock (releasing before Execute).
+- Export shared tool.FormatMeta for consistent tool metadata formatting across packages.
+- Replace f.Seek in read binary probing with io.MultiReader.
+- Emit Result.Diff via generateDisplayDiff when write overwrites an existing non-binary text file <= 256KB with changed content.
+- Add unit tests covering write overwrite diffs and FormatMeta.
+---
+ internal/tool/read.go       |  5 +--
+ internal/tool/tool.go       | 65 ++++++++++++++++++++++++++++++++++---
+ internal/tool/tools_test.go | 58 +++++++++++++++++++++++++++++++++
+ internal/tool/write.go      | 16 ++++++++-
+ 4 files changed, 134 insertions(+), 10 deletions(-)
+
+diff --git a/internal/tool/read.go b/internal/tool/read.go
+index ea7cd39..07fcb57 100644
+--- a/internal/tool/read.go
++++ b/internal/tool/read.go
+@@ -125,9 +125,6 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
+ 			Output: fmt.Sprintf("[Binary file: %s (%s). Cannot display as text.]", args.Path, FormatSize(int(info.Size()))),
+ 		}, nil
+ 	}
+-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+-		return Result{}, err
+-	}
+ 
+ 	startLine := 0
+ 	if args.Offset != nil {
+@@ -144,7 +141,7 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
+ 		maxUserLines = *args.Limit
+ 	}
+ 
+-	reader := bufio.NewReaderSize(f, 64*1024)
++	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(probe[:n]), f), 64*1024)
+ 	var (
+ 		selected       []string
+ 		selectedBytes  int
+diff --git a/internal/tool/tool.go b/internal/tool/tool.go
+index c167ba4..6209b2b 100644
+--- a/internal/tool/tool.go
++++ b/internal/tool/tool.go
+@@ -93,13 +93,15 @@ func (r *Registry) Register(t Tool) {
+ 
+ // Get retrieves a tool by name.
+ func (r *Registry) Get(name string) (Tool, bool) {
++	r.mu.RLock()
+ 	t, ok := r.tools[name]
++	r.mu.RUnlock()
+ 	return t, ok
+ }
+ 
+ // IsReadOnly reports whether name refers to a registered tool opting into parallel read-only execution.
+ func (r *Registry) IsReadOnly(name string) bool {
+-	t, ok := r.tools[name]
++	t, ok := r.Get(name)
+ 	if !ok {
+ 		return false
+ 	}
+@@ -109,7 +111,7 @@ func (r *Registry) IsReadOnly(name string) bool {
+ 
+ // FileOps returns the workspace paths read or modified by a tool call if the tool implements FileTool.
+ func (r *Registry) FileOps(name string, args map[string]any) FileOp {
+-	t, ok := r.tools[name]
++	t, ok := r.Get(name)
+ 	if !ok {
+ 		return FileOp{}
+ 	}
+@@ -122,7 +124,7 @@ func (r *Registry) FileOps(name string, args map[string]any) FileOp {
+ 
+ // SummarizeArgs returns a concise 1-line argument summary if the tool implements ArgSummarizer.
+ func (r *Registry) SummarizeArgs(name string, args map[string]any) (string, bool) {
+-	t, ok := r.tools[name]
++	t, ok := r.Get(name)
+ 	if !ok {
+ 		return "", false
+ 	}
+@@ -135,15 +137,20 @@ func (r *Registry) SummarizeArgs(name string, args map[string]any) (string, bool
+ 
+ // Names returns all registered tool names in registration order.
+ func (r *Registry) Names() []string {
+-	return append([]string(nil), r.order...)
++	r.mu.RLock()
++	out := append([]string(nil), r.order...)
++	r.mu.RUnlock()
++	return out
+ }
+ 
+ // All returns all registered tools in registration order.
+ func (r *Registry) All() []Tool {
++	r.mu.RLock()
+ 	out := make([]Tool, 0, len(r.order))
+ 	for _, name := range r.order {
+ 		out = append(out, r.tools[name])
+ 	}
++	r.mu.RUnlock()
+ 	return out
+ }
+ 
+@@ -184,7 +191,7 @@ func (r *Registry) GenAITools() []*genai.Tool {
+ 
+ // Execute dispatches a tool invocation by name with raw JSON arguments.
+ func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage, onUpdate func(string)) (Result, error) {
+-	t, ok := r.tools[name]
++	t, ok := r.Get(name)
+ 	if !ok {
+ 		return Result{}, fmt.Errorf("unknown tool %q", name)
+ 	}
+@@ -209,6 +216,54 @@ func ResolvePath(cwd, raw string) string {
+ 	return fsutil.ResolvePath(cwd, raw)
+ }
+ 
++// FormatMeta formats structured tool Result.Meta into a concise 1-line summary for UI display and persistence.
++func FormatMeta(meta map[string]any) string {
++	if len(meta) == 0 {
++		return ""
++	}
++	var parts []string
++	if code, ok := metaInt(meta["exit_code"]); ok && code != 0 {
++		parts = append(parts, fmt.Sprintf("exit %d", code))
++	}
++	if dur, ok := meta["duration"].(string); ok && strings.TrimSpace(dur) != "" {
++		parts = append(parts, strings.TrimSpace(dur))
++	}
++	if edits, ok := metaInt(meta["edits"]); ok && edits > 0 {
++		if edits == 1 {
++			parts = append(parts, "1 edit")
++		} else {
++			parts = append(parts, fmt.Sprintf("%d edits", edits))
++		}
++	}
++	if lines, ok := metaInt(meta["lines"]); ok && lines > 0 {
++		parts = append(parts, fmt.Sprintf("%d lines", lines))
++	} else if totalLines, ok := metaInt(meta["total_lines"]); ok && totalLines > 0 {
++		parts = append(parts, fmt.Sprintf("%d lines", totalLines))
++	}
++	if nBytes, ok := metaInt(meta["bytes"]); ok && nBytes > 0 {
++		parts = append(parts, fsutil.FormatSize(nBytes))
++	} else if sz, ok := metaInt(meta["file_size"]); ok && sz > 0 && len(parts) == 0 {
++		parts = append(parts, fsutil.FormatSize(sz))
++	}
++	if trunc, ok := meta["truncated"].(bool); ok && trunc {
++		parts = append(parts, "truncated")
++	}
++	return strings.Join(parts, " · ")
++}
++
++func metaInt(v any) (int64, bool) {
++	switch n := v.(type) {
++	case int:
++		return int64(n), true
++	case int64:
++		return n, true
++	case float64:
++		return int64(n), true
++	default:
++		return 0, false
++	}
++}
++
+ // fileLocker serializes mutations targeting the same file path.
+ type fileLocker struct {
+ 	mu    sync.Mutex
+diff --git a/internal/tool/tools_test.go b/internal/tool/tools_test.go
+index 4e1fec2..59e557a 100644
+--- a/internal/tool/tools_test.go
++++ b/internal/tool/tools_test.go
+@@ -487,3 +487,61 @@ func TestAnchoredDiffLargeFileDisjointEditsAndByteTruncateTail(t *testing.T) {
+ 		t.Fatalf("unexpected TruncateTail single oversized line: %+v", resBytes)
+ 	}
+ }
++
++func TestWriteToolOverwriteDiff(t *testing.T) {
++	dir := t.TempDir()
++	reg := DefaultRegistry(dir, "")
++
++	// 1. New file produces no diff.
++	res, err := reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nbeta\n"}`), nil)
++	if err != nil {
++		t.Fatalf("initial write failed: %v", err)
++	}
++	if res.Diff != "" {
++		t.Fatalf("expected empty diff for new file, got:\n%s", res.Diff)
++	}
++
++	// 2. Identical overwrite produces no diff.
++	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nbeta\n"}`), nil)
++	if err != nil {
++		t.Fatalf("identical write failed: %v", err)
++	}
++	if res.Diff != "" {
++		t.Fatalf("expected empty diff for identical overwrite, got:\n%s", res.Diff)
++	}
++
++	// 3. Overwriting an existing text file produces a compact diff.
++	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nBETA\ngamma\n"}`), nil)
++	if err != nil {
++		t.Fatalf("overwrite failed: %v", err)
++	}
++	if !strings.Contains(res.Diff, "-2 beta") || !strings.Contains(res.Diff, "+2 BETA") || !strings.Contains(res.Diff, "+3 gamma") {
++		t.Fatalf("unexpected write overwrite diff:\n%s", res.Diff)
++	}
++
++	// 4. Overwriting a binary file skips diff generation cleanly.
++	if err := os.WriteFile(filepath.Join(dir, "bin.dat"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"bin.dat","content":"now text\n"}`), nil)
++	if err != nil {
++		t.Fatalf("binary overwrite failed: %v", err)
++	}
++	if res.Diff != "" {
++		t.Fatalf("expected empty diff when overwriting binary file, got:\n%s", res.Diff)
++	}
++
++	// 5. Files exceeding writeDiffMaxFileBytes skip diff generation.
++	big := strings.Repeat("x", writeDiffMaxFileBytes+16)
++	if err := os.WriteFile(filepath.Join(dir, "huge.txt"), []byte(big), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	rawHuge, _ := json.Marshal(map[string]string{"path": "huge.txt", "content": "small\n"})
++	res, err = reg.Execute(context.Background(), "write", rawHuge, nil)
++	if err != nil {
++		t.Fatalf("huge overwrite failed: %v", err)
++	}
++	if res.Diff != "" {
++		t.Fatalf("expected empty diff for oversized file > %d bytes, got %d bytes", writeDiffMaxFileBytes, len(res.Diff))
++	}
++}
+diff --git a/internal/tool/write.go b/internal/tool/write.go
+index dabbb5d..b5b9056 100644
+--- a/internal/tool/write.go
++++ b/internal/tool/write.go
+@@ -1,6 +1,7 @@
+ package tool
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+@@ -12,6 +13,8 @@ import (
+ 	"pi-go/internal/fsutil"
+ )
+ 
++const writeDiffMaxFileBytes = 256 * 1024
++
+ // WriteTool creates or overwrites files, creating parent directories automatically.
+ type WriteTool struct {
+ 	cwd    string
+@@ -99,8 +102,18 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
+ 	}
+ 
+ 	perm := os.FileMode(0o644)
+-	if info, err := os.Stat(targetPath); err == nil {
++	var diffText string
++	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() {
+ 		perm = info.Mode().Perm()
++		if info.Size() <= writeDiffMaxFileBytes && len(args.Content) <= writeDiffMaxFileBytes && strings.IndexByte(args.Content, 0) == -1 {
++			if oldBytes, rerr := os.ReadFile(targetPath); rerr == nil && bytes.IndexByte(oldBytes, 0) == -1 {
++				oldNorm := normalizeToLF(strings.TrimPrefix(string(oldBytes), utf8BOM))
++				newNorm := normalizeToLF(strings.TrimPrefix(args.Content, utf8BOM))
++				if oldNorm != newNorm {
++					diffText = generateDisplayDiff(oldNorm, newNorm, 3)
++				}
++			}
++		}
+ 	}
+ 	if err := fsutil.AtomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
+ 		return Result{}, err
+@@ -109,6 +122,7 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
+ 	lines := len(splitLinesForCounting(args.Content))
+ 	return Result{
+ 		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(args.Content), lines),
++		Diff:   diffText,
+ 		Meta:   map[string]any{"bytes": len(args.Content), "lines": lines},
+ 	}, nil
+ }
+-- 
+2.53.0.windows.1
+
