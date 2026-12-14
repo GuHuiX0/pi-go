@@ -286,15 +286,14 @@ func TestStoreIsolatesReturnedPointers(t *testing.T) {
 			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read", Args: map[string]any{"path": "orig.go"}}},
 		},
 	}
-	appended, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
-	if err != nil {
-		t.Fatal(err)
+	appendedID, err := store.AppendContent(orig, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})
+	if err != nil || appendedID == "" {
+		t.Fatalf("AppendContent failed: id=%q err=%v", appendedID, err)
 	}
 
-	// Mutate caller's input, returned Entry, Entries(), and BuildContext() outputs.
+	// Mutate caller's input, Entries(), and BuildContext() outputs.
 	orig.Parts[0].Text = "MUTATED_ORIG"
 	orig.Parts[1].FunctionCall.Args["path"] = "MUTATED_ORIG"
-	appended.Content.Parts[0].Text = "MUTATED_APPENDED"
 
 	entries := store.Entries()
 	entries[0].Content.Parts[0].Text = "MUTATED_ENTRIES"
@@ -392,17 +391,18 @@ func TestStoreToolDiffsForkAndUndo(t *testing.T) {
 			{FunctionCall: &genai.FunctionCall{ID: "e1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
 		},
 	}, "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 50, OutputTokens: 20, TotalTokens: 70})
-	_, _ = store.AppendContentWithDiffs(
+	_, _ = store.AppendContentWithToolData(
 		genai.NewContentFromParts([]*genai.Part{
 			llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "e1", Name: "edit"}, "Successfully edited a.go", nil),
 		}, genai.RoleUser),
 		"", "", nil,
 		map[string]string{"e1": "-1 old\n+1 new"},
+		map[string]string{"e1": "1 edit"},
 	)
 	_, _ = store.AppendContent(llm.UserContent("turn 2"), "", "", nil)
 	_, _ = store.AppendContent(genai.NewContentFromText("answer 2", genai.RoleModel), "gemini-2.5-pro", "stop", &llm.Usage{InputTokens: 90, OutputTokens: 15, TotalTokens: 105})
 
-	// 1. Reopen from disk preserves ToolDiffs.
+	// 1. Reopen from disk preserves ToolDiffs and ToolMeta.
 	reopened, err := Open(store.FilePath())
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -410,6 +410,9 @@ func TestStoreToolDiffsForkAndUndo(t *testing.T) {
 	entries := reopened.Entries()
 	if entries[2].ToolDiffs["e1"] != "-1 old\n+1 new" {
 		t.Fatalf("expected ToolDiffs preserved on disk, got %+v", entries[2].ToolDiffs)
+	}
+	if entries[2].ToolMeta["e1"] != "1 edit" {
+		t.Fatalf("expected ToolMeta preserved on disk, got %+v", entries[2].ToolMeta)
 	}
 
 	// 2. Fork clones into an independent session file with a new ID.
@@ -636,8 +639,8 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u1, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
-	m1, _ := s.AppendContent(&genai.Content{
+	u1ID, _ := s.AppendContent(llm.UserContent("turn one"), "", "", nil)
+	m1ID, _ := s.AppendContent(&genai.Content{
 		Role: genai.RoleModel,
 		Parts: []*genai.Part{
 			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "edit", Args: map[string]any{"path": "a.go"}}},
@@ -646,20 +649,20 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
 	_, _ = s.AppendContent(genai.NewContentFromParts([]*genai.Part{
 		llm.NewFunctionResponsePart(&genai.FunctionCall{ID: "c1", Name: "edit"}, "ok", nil),
 	}, genai.RoleUser), "", "", nil)
-	u2, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
+	u2ID, _ := s.AppendContent(llm.UserContent("turn two"), "", "", nil)
 	_, _ = s.AppendContent(genai.NewContentFromText("reply two", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
 	_, _ = s.AppendContent(llm.UserContent("turn three"), "", "", nil)
 	_, _ = s.AppendContent(genai.NewContentFromText("reply three", genai.RoleModel), "gemini-2.5-pro", "stop", nil)
 
-	// 1. ForkAt(m1.ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
-	branchAfterTool, restored, err := s.ForkAt(m1.ID, CutAfter, sessDir)
+	// 1. ForkAt(m1ID, CutAfter) keeps m1 AND its paired FunctionResponse (3 entries total).
+	branchAfterTool, restored, err := s.ForkAt(m1ID, CutAfter, sessDir)
 	if err != nil {
 		t.Fatalf("ForkAt CutAfter failed: %v", err)
 	}
 	if restored != "" {
 		t.Fatalf("expected empty restoredText for CutAfter, got %q", restored)
 	}
-	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1.ID {
+	if branchAfterTool.ParentID() != s.ID() || branchAfterTool.BranchFromID() != m1ID {
 		t.Fatalf("unexpected branch parent metadata: parent=%q from=%q", branchAfterTool.ParentID(), branchAfterTool.BranchFromID())
 	}
 	if len(branchAfterTool.Entries()) != 3 {
@@ -669,12 +672,12 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1.ID {
+	if reopenedBranch.ParentID() != s.ID() || reopenedBranch.BranchFromID() != m1ID {
 		t.Fatalf("branch header metadata lost on reopen: parent=%q from=%q", reopenedBranch.ParentID(), reopenedBranch.BranchFromID())
 	}
 
-	// 2. ForkAt(u2.ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
-	branchBeforeU2, restoredU2, err := s.ForkAt(u2.ID, CutBefore, sessDir)
+	// 2. ForkAt(u2ID, CutBefore) copies prefix before turn two and returns turn two text for editing.
+	branchBeforeU2, restoredU2, err := s.ForkAt(u2ID, CutBefore, sessDir)
 	if err != nil {
 		t.Fatalf("ForkAt CutBefore failed: %v", err)
 	}
@@ -684,16 +687,16 @@ func TestRewindToAndForkAtWithParentMetadata(t *testing.T) {
 
 	// 3. InspectRewind and RewindTo on original session detect side effects accurately.
 	isMut := func(c *genai.FunctionCall) bool { return c != nil && c.Name != "read" }
-	prevU2, err := s.InspectRewind(u2.ID, CutBefore, isMut)
+	prevU2, err := s.InspectRewind(u2ID, CutBefore, isMut)
 	if err != nil || prevU2.RemovedEntries != 4 || prevU2.HadSideEffects || prevU2.RestoredText != "turn two" {
 		t.Fatalf("unexpected InspectRewind(u2): %+v err=%v", prevU2, err)
 	}
-	prevU1, err := s.InspectRewind(u1.ID, CutBefore, isMut)
+	prevU1, err := s.InspectRewind(u1ID, CutBefore, isMut)
 	if err != nil || prevU1.RemovedEntries != 7 || !prevU1.HadSideEffects {
 		t.Fatalf("expected HadSideEffects=true when rewinding past edit tool, got %+v err=%v", prevU1, err)
 	}
 
-	rw, err := s.RewindTo(u2.ID, CutBefore, isMut)
+	rw, err := s.RewindTo(u2ID, CutBefore, isMut)
 	if err != nil || rw.RemovedEntries != 4 || rw.RestoredText != "turn two" {
 		t.Fatalf("unexpected RewindTo(u2): %+v err=%v", rw, err)
 	}
@@ -726,7 +729,7 @@ func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = sB.AppendContent(llm.UserContent("beta postgres schema"), "", "", nil)
-	bashEntry, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
+	bashEntryID, _ := sB.AppendBash(BashRecord{Command: "echo unique_needle_42", Output: "unique_needle_42"})
 
 	// Rename & pin older session A without modifying its JSONL file ModTime.
 	title := "K8s Setup"
@@ -753,7 +756,7 @@ func TestSessionMetaRenamePinDeleteAndSearch(t *testing.T) {
 
 	// Cross-session search finds bash output by EntryID and custom title match.
 	hits, err := SearchSessions(context.Background(), dir, sessDir, "unique_needle_42", 10)
-	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntry.ID {
+	if err != nil || len(hits) != 1 || hits[0].Summary.ID != sB.ID() || len(hits[0].Matches) == 0 || hits[0].Matches[0].EntryID != bashEntryID {
 		t.Fatalf("unexpected bash search hits: %+v err=%v", hits, err)
 	}
 	titleHits, err := SearchSessions(context.Background(), dir, sessDir, "k8s setup", 10)
@@ -872,5 +875,89 @@ func TestSearchSessionsPrefilterEscapedCharsCJKAndTrueHitCount(t *testing.T) {
 	}
 	if len(parHits) != 3 || parHits[0].Summary.ID != ids[3] || parHits[1].Summary.ID != ids[2] || parHits[2].Summary.ID != ids[0] {
 		t.Fatalf("expected newest-first order [%s %s %s], got %+v", ids[3], ids[2], ids[0], parHits)
+	}
+}
+
+func TestSearchSessionsEarlyStopAndContainsFoldASCII(t *testing.T) {
+	cases := []struct {
+		haystack string
+		needle   string
+		want     bool
+	}{
+		{"anything", "", true},
+		{"", "a", false},
+		{"AbC", "abc", true},
+		{"xxAxAbC", "abc", true},
+		{"prefix_Token", "token", true},
+		{"Token_suffix", "token", true},
+		{"ab", "abc", false},
+		{"xxabxx", "abc", false},
+	}
+	for _, tc := range cases {
+		if got := containsFoldASCII([]byte(tc.haystack), tc.needle); got != tc.want {
+			t.Fatalf("containsFoldASCII(%q, %q) = %v, want %v", tc.haystack, tc.needle, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+	var ids []string
+	base := time.Now().Add(-20 * time.Minute)
+	for i := 0; i < 10; i++ {
+		s, err := New(dir, sessDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, s.ID())
+		if i%2 == 0 {
+			_, _ = s.AppendContent(llm.UserContent("early_stop_marker"), "", "", nil)
+		} else {
+			_, _ = s.AppendContent(llm.UserContent("unrelated"), "", "", nil)
+		}
+		ts := base.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(s.FilePath(), ts, ts)
+	}
+
+	hits, err := SearchSessions(context.Background(), dir, sessDir, "early_stop_marker", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Matching sessions in chronological creation order are 0,2,4,6,8 -> newest 3 must be 8,6,4.
+	if len(hits) != 3 || hits[0].Summary.ID != ids[8] || hits[1].Summary.ID != ids[6] || hits[2].Summary.ID != ids[4] {
+		t.Fatalf("expected deterministic newest 3 hits [%s %s %s], got %+v", ids[8], ids[6], ids[4], hits)
+	}
+}
+
+func TestBoundedSummaryAndMetaCacheEviction(t *testing.T) {
+	summaryCacheMu.Lock()
+	clear(summaryCache)
+	summaryCacheOrder = nil
+	for i := 0; i < maxSummaryCacheEntries+5; i++ {
+		k := filepath.Join("/tmp/sum", strings.Repeat("a", 1+i%5), time.Unix(int64(i), 0).Format("150405")+string(rune('a'+i%26)))
+		// Ensure distinct keys
+		k = k + "-" + string(rune('0'+i/100)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10))
+		putCachedSummaryLocked(k, cachedSessionSummary{size: int64(i)})
+	}
+	sumLen := len(summaryCache)
+	clear(summaryCache)
+	summaryCacheOrder = nil
+	summaryCacheMu.Unlock()
+	if sumLen != maxSummaryCacheEntries {
+		t.Fatalf("expected bounded summaryCache len=%d, got %d", maxSummaryCacheEntries, sumLen)
+	}
+
+	metaCacheMu.Lock()
+	clear(metaCache)
+	metaCacheOrder = nil
+	for i := 0; i < maxMetaCacheEntries+5; i++ {
+		k := "/tmp/meta/" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+		putMetaCacheLocked(k, cachedMetaFile{size: int64(i)})
+	}
+	metaLen := len(metaCache)
+	clear(metaCache)
+	metaCacheOrder = nil
+	metaCacheMu.Unlock()
+	if metaLen != maxMetaCacheEntries {
+		t.Fatalf("expected bounded metaCache len=%d, got %d", maxMetaCacheEntries, metaLen)
 	}
 }

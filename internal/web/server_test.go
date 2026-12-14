@@ -1217,13 +1217,13 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u0, err := store.AppendContent(llm.UserContent("older turn"), "", "", nil)
+	u0ID, err := store.AppendContent(llm.UserContent("older turn"), "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = store.AppendCompaction(session.CompactionRecord{
 		Summary:      "Summary of earlier work.",
-		FirstKeptID:  u0.ID,
+		FirstKeptID:  u0ID,
 		TokensBefore: 12345,
 		Reason:       "auto",
 	})
@@ -1282,8 +1282,8 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 	for _, it := range snap.Items {
 		if it.Kind == "compaction" {
 			foundComp = true
-			if it.CompactFirstKeptID != u0.ID || it.CompactReason != "auto" {
-				t.Fatalf("expected compaction firstKeptId=%q reason=auto, got %+v", u0.ID, it)
+			if it.CompactFirstKeptID != u0ID || it.CompactReason != "auto" {
+				t.Fatalf("expected compaction firstKeptId=%q reason=auto, got %+v", u0ID, it)
 			}
 		}
 	}

@@ -80,16 +80,6 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
 }
 
-// SlashCommandHasArgs reports whether a built-in slash command accepts an argument after a space.
-func SlashCommandHasArgs(name string) bool {
-	for _, c := range BuiltinCommands {
-		if c.Name == name {
-			return c.HasArgs
-		}
-	}
-	return false
-}
-
 // CommandAction specifies what the frontend should do after handling a slash command.
 type CommandAction int
 
@@ -367,23 +357,4 @@ func formatSessionsList(list []session.SessionSummary, currentID string) string 
 	}
 	sb.WriteString("\nUse /resume <index|id> to switch.")
 	return sb.String()
-}
-
-// SlashHints returns matching slash command hints for the current input prefix.
-func SlashHints(input string) string {
-	trimmed := strings.TrimSpace(input)
-	if !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, " ") {
-		return ""
-	}
-	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-	var matches []string
-	for _, c := range BuiltinCommands {
-		if prefix == "" || strings.HasPrefix(c.Name, prefix) {
-			matches = append(matches, "/"+c.Name)
-		}
-	}
-	if len(matches) == 0 {
-		return ""
-	}
-	return "Commands: " + strings.Join(matches, "  ")
 }

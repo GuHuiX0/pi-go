@@ -47,7 +47,6 @@ const (
 	EventToolStart        EventKind = "tool_start"
 	EventToolUpdate       EventKind = "tool_update"
 	EventToolEnd          EventKind = "tool_end"
-	EventUsage            EventKind = "usage"
 	EventAssistantEnd     EventKind = "assistant_end"
 	EventCompactionStart  EventKind = "compaction_start"
 	EventCompactionEnd    EventKind = "compaction_end"
@@ -56,7 +55,6 @@ const (
 	EventBashEnd          EventKind = "bash_end"
 	EventSteeringInjected EventKind = "steering_injected"
 	EventError            EventKind = "error"
-	EventTurnEnd          EventKind = "turn_end"
 )
 
 // Event carries incremental updates from the agent loop to the UI.
@@ -536,13 +534,13 @@ func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, 
 		return false, nil
 	}
 	for _, sc := range queued {
-		entry, perr := store.AppendContent(sc, "", "", nil)
+		entryID, perr := store.AppendContent(sc, "", "", nil)
 		if perr != nil {
 			perr = fmt.Errorf("persist steering message: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return false, perr
 		}
-		send(Event{Kind: EventSteeringInjected, EntryID: entry.ID, Content: llm.CloneContent(sc)})
+		send(Event{Kind: EventSteeringInjected, EntryID: entryID, Content: llm.CloneContentSharedMedia(sc)})
 	}
 	return true, nil
 }
@@ -560,21 +558,20 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 	if userContent == nil || len(userContent.Parts) == 0 {
 		return errors.New("prompt content cannot be empty")
 	}
-	content := llm.CloneContent(userContent)
+	content := userContent
 	if content.Role == "" {
-		content.Role = genai.RoleUser
+		content = &genai.Content{Role: genai.RoleUser, Parts: userContent.Parts}
 	}
 
 	store := r.Store()
-	userEntry, err := store.AppendContent(content, "", "", nil)
+	userEntryID, err := store.AppendContent(content, "", "", nil)
 	if err != nil {
 		err = fmt.Errorf("persist user message: %w", err)
 		send(Event{Kind: EventError, Err: err})
 		return err
 	}
 
-	send(Event{Kind: EventTurnStart, EntryID: userEntry.ID})
-	defer send(Event{Kind: EventTurnEnd})
+	send(Event{Kind: EventTurnStart, EntryID: userEntryID})
 
 	overflowRetried := false
 	callSeq := 0
@@ -614,10 +611,6 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 			OnThought: func(delta string) {
 				send(Event{Kind: EventThoughtDelta, Delta: delta})
 			},
-			OnUsage: func(u llm.Usage) {
-				uCopy := u
-				send(Event{Kind: EventUsage, Usage: &uCopy})
-			},
 		})
 
 		if err != nil {
@@ -628,8 +621,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 				}
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
-				entry, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
-				send(Event{Kind: EventAssistantEnd, EntryID: entry.ID, StopReason: turnRes.StopReason, Content: partial})
+				entryID, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				send(Event{Kind: EventAssistantEnd, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -638,13 +631,13 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		}
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
-			modelEntry, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+			modelEntryID, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
 			if perr != nil {
 				perr = fmt.Errorf("persist model turn: %w", perr)
 				send(Event{Kind: EventError, Err: perr})
 				return perr
 			}
-			send(Event{Kind: EventAssistantEnd, EntryID: modelEntry.ID, StopReason: turnRes.StopReason, Content: turnRes.Content})
+			send(Event{Kind: EventAssistantEnd, EntryID: modelEntryID, StopReason: turnRes.StopReason, Content: turnRes.Content})
 		}
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
@@ -661,10 +654,10 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 
 		// Execute requested function calls, running consecutive read-only calls concurrently,
 		// and always persist a matching FunctionResponse for every call in original order.
-		respParts, toolDiffs, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
+		respParts, toolDiffs, toolMeta, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
-		if _, perr := store.AppendContentWithDiffs(toolTurn, "", "", nil, toolDiffs); perr != nil {
+		if _, perr := store.AppendContentWithToolData(toolTurn, "", "", nil, toolDiffs, toolMeta); perr != nil {
 			perr = fmt.Errorf("persist tool responses: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return perr
@@ -685,9 +678,10 @@ func (r *Runtime) executeToolCalls(
 	calls []*genai.FunctionCall,
 	callSeq *int,
 	send func(Event),
-) ([]*genai.Part, map[string]string, error) {
+) ([]*genai.Part, map[string]string, map[string]string, error) {
 	respParts := make([]*genai.Part, len(calls))
 	diffs := make([]string, len(calls))
+	metas := make([]string, len(calls))
 	var cancelErr error
 
 	for i := 0; i < len(calls); {
@@ -710,7 +704,7 @@ func (r *Runtime) executeToolCalls(
 		batchLen := batchEnd - i
 		if batchLen == 1 {
 			key := nextCallKey(calls[i], callSeq)
-			respParts[i], diffs[i] = r.runSingleToolCall(ctx, calls[i], key, send)
+			respParts[i], diffs[i], metas[i] = r.runSingleToolCall(ctx, calls[i], key, send)
 		} else {
 			keys := make([]string, batchLen)
 			for off := 0; off < batchLen; off++ {
@@ -728,7 +722,7 @@ func (r *Runtime) executeToolCalls(
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					respParts[idx], diffs[idx] = r.runToolCallBody(ctx, call, key, send)
+					respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, call, key, send)
 				}()
 			}
 			wg.Wait()
@@ -740,21 +734,27 @@ func (r *Runtime) executeToolCalls(
 		i = batchEnd
 	}
 
-	var toolDiffs map[string]string
-	for idx, d := range diffs {
-		if d == "" {
+	toolDiffs := collectPerCallStrings(calls, diffs)
+	toolMeta := collectPerCallStrings(calls, metas)
+	return respParts, toolDiffs, toolMeta, cancelErr
+}
+
+func collectPerCallStrings(calls []*genai.FunctionCall, vals []string) map[string]string {
+	var out map[string]string
+	for idx, v := range vals {
+		if v == "" {
 			continue
 		}
-		if toolDiffs == nil {
-			toolDiffs = make(map[string]string)
+		if out == nil {
+			out = make(map[string]string)
 		}
 		key := fmt.Sprintf("#%d", idx)
 		if calls[idx] != nil && calls[idx].ID != "" {
 			key = calls[idx].ID
 		}
-		toolDiffs[key] = d
+		out[key] = v
 	}
-	return respParts, toolDiffs, cancelErr
+	return out
 }
 
 func nextCallKey(call *genai.FunctionCall, seq *int) string {
@@ -765,12 +765,12 @@ func nextCallKey(call *genai.FunctionCall, seq *int) string {
 	return fmt.Sprintf("call_%d", *seq)
 }
 
-func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
+func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
 	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
 	return r.runToolCallBody(ctx, call, callKey, send)
 }
 
-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string) {
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
 	var (
 		res     tool.Result
 		toolErr error
@@ -795,7 +795,7 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
 		ToolResult:   &resCopy,
 		Err:          toolErr,
 	})
-	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff
+	return llm.NewFunctionResponsePart(call, res.Output, toolErr), res.Diff, tool.FormatMeta(res.Meta)
 }
 
 // ExecBash executes an interactive !cmd (included in context) or !!cmd (local only).
@@ -826,12 +826,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		ExcludeFromContext: excludeFromContext,
 	}
 	store := r.Store()
-	bashEntry, perr := store.AppendBash(rec)
+	bashEntryID, perr := store.AppendBash(rec)
 	if perr != nil {
 		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
 		return rec, perr
 	}
-	send(Event{Kind: EventBashEnd, EntryID: bashEntry.ID, Bash: &rec})
+	send(Event{Kind: EventBashEnd, EntryID: bashEntryID, Bash: &rec})
 	return rec, nil
 }
 
@@ -877,11 +877,11 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 		return session.CompactionRecord{}, err
 	}
 	rec.Reason = reason
-	compEntry, perr := store.AppendCompaction(rec)
+	compEntryID, perr := store.AppendCompaction(rec)
 	if perr != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: perr})
 		return session.CompactionRecord{}, perr
 	}
-	send(Event{Kind: EventCompactionEnd, EntryID: compEntry.ID, Reason: reason, Compaction: &rec})
+	send(Event{Kind: EventCompactionEnd, EntryID: compEntryID, Reason: reason, Compaction: &rec})
 	return rec, nil
 }

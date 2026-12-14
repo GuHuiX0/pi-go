@@ -33,9 +33,29 @@ type cachedSessionSummary struct {
 }
 
 var (
-	summaryCacheMu sync.RWMutex
-	summaryCache   = make(map[string]cachedSessionSummary)
+	summaryCacheMu    sync.RWMutex
+	summaryCache      = make(map[string]cachedSessionSummary)
+	summaryCacheOrder []string
 )
+
+func putCachedSummaryLocked(path string, entry cachedSessionSummary) {
+	if _, exists := summaryCache[path]; !exists {
+		for len(summaryCache) >= maxSummaryCacheEntries && len(summaryCacheOrder) > 0 {
+			oldest := summaryCacheOrder[0]
+			summaryCacheOrder = summaryCacheOrder[1:]
+			if _, ok := summaryCache[oldest]; ok {
+				delete(summaryCache, oldest)
+				break
+			}
+		}
+		if len(summaryCache) >= maxSummaryCacheEntries {
+			clear(summaryCache)
+			summaryCacheOrder = nil
+		}
+		summaryCacheOrder = append(summaryCacheOrder, path)
+	}
+	summaryCache[path] = entry
+}
 
 func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary {
 	modNano := modTime.UnixNano()
@@ -49,14 +69,11 @@ func getCachedSummary(path string, size int64, modTime time.Time) SessionSummary
 	sum := summarizeSessionFile(path, size, modTime)
 
 	summaryCacheMu.Lock()
-	if len(summaryCache) >= maxSummaryCacheEntries {
-		clear(summaryCache)
-	}
-	summaryCache[path] = cachedSessionSummary{
+	putCachedSummaryLocked(path, cachedSessionSummary{
 		size:        size,
 		modTimeNano: modNano,
 		summary:     sum,
-	}
+	})
 	summaryCacheMu.Unlock()
 	return sum
 }

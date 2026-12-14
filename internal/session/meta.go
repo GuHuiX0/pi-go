@@ -33,10 +33,30 @@ type cachedMetaFile struct {
 }
 
 var (
-	metaWriteMu sync.Mutex
-	metaCacheMu sync.RWMutex
-	metaCache   = make(map[string]cachedMetaFile)
+	metaWriteMu    sync.Mutex
+	metaCacheMu    sync.RWMutex
+	metaCache      = make(map[string]cachedMetaFile)
+	metaCacheOrder []string
 )
+
+func putMetaCacheLocked(dir string, entry cachedMetaFile) {
+	if _, exists := metaCache[dir]; !exists {
+		for len(metaCache) >= maxMetaCacheEntries && len(metaCacheOrder) > 0 {
+			oldest := metaCacheOrder[0]
+			metaCacheOrder = metaCacheOrder[1:]
+			if _, ok := metaCache[oldest]; ok {
+				delete(metaCache, oldest)
+				break
+			}
+		}
+		if len(metaCache) >= maxMetaCacheEntries {
+			clear(metaCache)
+			metaCacheOrder = nil
+		}
+		metaCacheOrder = append(metaCacheOrder, dir)
+	}
+	metaCache[dir] = entry
+}
 
 func cloneMetaMap(src map[string]SessionMeta) map[string]SessionMeta {
 	dst := make(map[string]SessionMeta, len(src))
@@ -82,14 +102,11 @@ func loadMetaFileCached(dir string) map[string]SessionMeta {
 	}
 
 	metaCacheMu.Lock()
-	if len(metaCache) >= maxMetaCacheEntries {
-		clear(metaCache)
-	}
-	metaCache[dir] = cachedMetaFile{
+	putMetaCacheLocked(dir, cachedMetaFile{
 		size:        size,
 		modTimeNano: modNano,
 		data:        parsed,
-	}
+	})
 	metaCacheMu.Unlock()
 	return parsed
 }
@@ -114,14 +131,11 @@ func saveMetaFileLocked(dir string, meta map[string]SessionMeta) error {
 	if info, serr := os.Stat(path); serr == nil {
 		snapshot := cloneMetaMap(meta)
 		metaCacheMu.Lock()
-		if len(metaCache) >= maxMetaCacheEntries {
-			clear(metaCache)
-		}
-		metaCache[dir] = cachedMetaFile{
+		putMetaCacheLocked(dir, cachedMetaFile{
 			size:        info.Size(),
 			modTimeNano: info.ModTime().UnixNano(),
 			data:        snapshot,
-		}
+		})
 		metaCacheMu.Unlock()
 	} else {
 		metaCacheMu.Lock()

@@ -143,15 +143,17 @@ func entryModelContextTokens(e Entry) int {
 // EstimateContextTokens estimates the current prompt size using the latest valid model usage
 // (recorded after any compaction) plus estimated tokens of any subsequent entries.
 func EstimateContextTokens(entries []Entry) int {
-	view := buildContextFromEntries(entries, false)
-	if len(view.Contents) == 0 {
+	if len(entries) == 0 {
 		return 0
 	}
 
+	lastComp := findLastCompactionIndex(entries)
+	keptStart, compIdx := activeEntryRange(entries, lastComp)
+
 	// Look for the latest valid model usage recorded after the most recent compaction.
 	startIdx := 0
-	if view.LastCompactionIndex >= 0 {
-		startIdx = view.LastCompactionIndex + 1
+	if compIdx >= 0 {
+		startIdx = compIdx + 1
 	}
 
 	lastUsageEntry := -1
@@ -166,21 +168,12 @@ func EstimateContextTokens(entries []Entry) int {
 
 	if lastUsageEntry == -1 {
 		total := 0
-		if view.LastCompactionIndex >= 0 {
-			comp := entries[view.LastCompactionIndex].Compaction
-			total += EstimateContentTokens(llm.UserContent(FormatCompactionContextMessage(*comp)))
-			if comp.FirstKeptID != "" {
-				found := false
-				for i := 0; i < view.LastCompactionIndex; i++ {
-					if entries[i].ID == comp.FirstKeptID {
-						found = true
-					}
-					if found {
-						total += estimateEntryTokens(entries[i])
-					}
-				}
+		if compIdx >= 0 {
+			total += EstimateContentTokens(llm.UserContent(FormatCompactionContextMessage(*entries[compIdx].Compaction)))
+			for i := keptStart; i < compIdx; i++ {
+				total += estimateEntryTokens(entries[i])
 			}
-			for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
+			for i := compIdx + 1; i < len(entries); i++ {
 				total += estimateEntryTokens(entries[i])
 			}
 			return total
@@ -230,32 +223,31 @@ func PrepareCompaction(entries []Entry, cfg CompactionConfig) CompactionPlan {
 
 	tokensBefore := EstimateContextTokens(entries)
 
-	lastCompIdx := -1
+	lastCompIdx := findLastCompactionIndex(entries)
 	var prevComp *CompactionRecord
-	for i := len(entries) - 1; i >= 0; i-- {
-		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
-			lastCompIdx = i
-			cp := *entries[i].Compaction
-			prevComp = &cp
-			break
-		}
+	if lastCompIdx >= 0 {
+		cp := *entries[lastCompIdx].Compaction
+		prevComp = &cp
 	}
+	keptStart, compIdx := activeEntryRange(entries, lastCompIdx)
 
 	var active []Entry
-	if lastCompIdx >= 0 && prevComp.FirstKeptID != "" {
-		found := false
-		for i := 0; i < lastCompIdx; i++ {
-			if entries[i].ID == prevComp.FirstKeptID {
-				found = true
-			}
-			if found && isConversationEntry(entries[i]) {
+	if compIdx >= 0 {
+		for i := keptStart; i < compIdx; i++ {
+			if isConversationEntry(entries[i]) {
 				active = append(active, entries[i])
 			}
 		}
-	}
-	for i := lastCompIdx + 1; i < len(entries); i++ {
-		if isConversationEntry(entries[i]) {
-			active = append(active, entries[i])
+		for i := compIdx + 1; i < len(entries); i++ {
+			if isConversationEntry(entries[i]) {
+				active = append(active, entries[i])
+			}
+		}
+	} else {
+		for i := range entries {
+			if isConversationEntry(entries[i]) {
+				active = append(active, entries[i])
+			}
 		}
 	}
 

@@ -101,6 +101,7 @@ type Entry struct {
 	StopReason   string            `json:"stop_reason,omitempty"`
 	Usage        *llm.Usage        `json:"usage,omitempty"`
 	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
+	ToolMeta     map[string]string `json:"tool_meta,omitempty"`
 	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
 	Bash         *BashRecord       `json:"bash,omitempty"`
 	Compaction   *CompactionRecord `json:"compaction,omitempty"`
@@ -326,6 +327,13 @@ func cloneEntry(e Entry) Entry {
 		}
 		cp.ToolDiffs = diffs
 	}
+	if len(e.ToolMeta) > 0 {
+		metas := make(map[string]string, len(e.ToolMeta))
+		for k, v := range e.ToolMeta {
+			metas[k] = v
+		}
+		cp.ToolMeta = metas
+	}
 	if len(e.BlobRefs) > 0 {
 		refs := make(map[int]BlobRef, len(e.BlobRefs))
 		for k, v := range e.BlobRefs {
@@ -354,41 +362,58 @@ func cloneEntry(e Entry) Entry {
 	return cp
 }
 
-// AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata.
-func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (Entry, error) {
+// AppendContent persists a native Gemini *genai.Content turn with optional model/usage metadata
+// and returns the assigned entry ID.
+func (s *Store) AppendContent(content *genai.Content, model, stopReason string, usage *llm.Usage) (string, error) {
 	return s.AppendContentWithDiffs(content, model, stopReason, usage, nil)
 }
 
 // AppendContentWithDiffs persists a native Gemini *genai.Content turn plus optional UI tool diffs
-// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens).
-func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (Entry, error) {
+// (kept out of FunctionResponse payloads so diffs never inflate Gemini prompt tokens)
+// and returns the assigned entry ID.
+func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs map[string]string) (string, error) {
+	return s.AppendContentWithToolData(content, model, stopReason, usage, toolDiffs, nil)
+}
+
+// AppendContentWithToolData persists a native Gemini *genai.Content turn plus optional UI tool
+// diffs and formatted metadata summaries (kept out of FunctionResponse payloads) and returns the
+// assigned entry ID.
+func (s *Store) AppendContentWithToolData(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs, toolMeta map[string]string) (string, error) {
 	var uCopy *llm.Usage
 	if usage != nil {
 		u := *usage
 		uCopy = &u
 	}
-	var diffsCopy map[string]string
-	if len(toolDiffs) > 0 {
-		diffsCopy = make(map[string]string, len(toolDiffs))
-		for k, v := range toolDiffs {
-			if v != "" {
-				diffsCopy[k] = v
-			}
-		}
-		if len(diffsCopy) == 0 {
-			diffsCopy = nil
-		}
-	}
+	diffsCopy := cloneNonEmptyStringMap(toolDiffs)
+	metaCopy := cloneNonEmptyStringMap(toolMeta)
 	return s.appendEntry(Entry{
 		Type:       EntryContent,
 		ID:         newID(),
 		Timestamp:  time.Now().UTC(),
-		Content:    llm.CloneContent(content),
+		Content:    llm.CloneContentSharedMedia(content),
 		Model:      model,
 		StopReason: stopReason,
 		Usage:      uCopy,
 		ToolDiffs:  diffsCopy,
+		ToolMeta:   metaCopy,
 	})
+}
+
+func cloneNonEmptyStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for k, v := range src {
+		if v == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(src))
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
@@ -626,7 +651,7 @@ func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error
 	})
 }
 
-func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
+func (s *Store) AppendBash(rec BashRecord) (string, error) {
 	r := rec
 	return s.appendEntry(Entry{
 		Type:      EntryBash,
@@ -636,7 +661,7 @@ func (s *Store) AppendBash(rec BashRecord) (Entry, error) {
 	})
 }
 
-func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
+func (s *Store) AppendCompaction(rec CompactionRecord) (string, error) {
 	r := rec
 	if len(r.ReadFiles) > 0 {
 		r.ReadFiles = append([]string(nil), r.ReadFiles...)
@@ -652,7 +677,7 @@ func (s *Store) AppendCompaction(rec CompactionRecord) (Entry, error) {
 	})
 }
 
-func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, error) {
+func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (string, error) {
 	return s.appendEntry(Entry{
 		Type:      EntryConfig,
 		ID:        newID(),
@@ -661,13 +686,13 @@ func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (Entry, e
 	})
 }
 
-func (s *Store) appendEntry(e Entry) (Entry, error) {
+func (s *Store) appendEntry(e Entry) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.filePath != "" {
 		if err := s.persistLocked(e); err != nil {
-			return Entry{}, err
+			return "", err
 		}
 	}
 	s.entries = append(s.entries, e)
@@ -675,7 +700,7 @@ func (s *Store) appendEntry(e Entry) (Entry, error) {
 		s.lastCompactionIdx = len(s.entries) - 1
 	}
 	s.applyStatsEntryLocked(e)
-	return cloneEntry(e), nil
+	return e.ID, nil
 }
 
 func (s *Store) applyStatsEntryLocked(e Entry) {
@@ -716,8 +741,10 @@ func (s *Store) recomputeStatsLocked() {
 }
 
 func (s *Store) persistLocked(e Entry) error {
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-		return err
+	if !s.headerSaved {
+		if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
+			return err
+		}
 	}
 	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -769,23 +796,37 @@ func (s *Store) LastConfig() (model string, thinking llm.ThinkingLevel) {
 	return model, thinking
 }
 
+func findLastCompactionIndex(entries []Entry) int {
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Type == EntryCompaction && entries[i].Compaction != nil {
+			return i
+		}
+	}
+	return -1
+}
+
+// activeEntryRange returns the kept pre-compaction start index and compaction index for entries.
+// When lastCompIdx is -1 (or out of range / not a compaction entry), it returns (0, -1).
+func activeEntryRange(entries []Entry, lastCompIdx int) (keptStart int, compIdx int) {
+	if lastCompIdx < 0 || lastCompIdx >= len(entries) || entries[lastCompIdx].Compaction == nil {
+		return 0, -1
+	}
+	firstKeptID := entries[lastCompIdx].Compaction.FirstKeptID
+	if firstKeptID == "" {
+		return lastCompIdx + 1, lastCompIdx
+	}
+	for i := lastCompIdx - 1; i >= 0; i-- {
+		if entries[i].ID == firstKeptID {
+			return i, lastCompIdx
+		}
+	}
+	return lastCompIdx + 1, lastCompIdx
+}
+
 // activeEntryIndicesLocked returns the indices of entries active in the current context window
 // (starting at the last compaction's FirstKeptID if compacted, skipping pre-compaction turns).
 func (s *Store) activeEntryIndicesLocked() (keptStart int, compIdx int) {
-	compIdx = s.lastCompactionIdx
-	if compIdx < 0 || compIdx >= len(s.entries) || s.entries[compIdx].Compaction == nil {
-		return 0, -1
-	}
-	firstKeptID := s.entries[compIdx].Compaction.FirstKeptID
-	if firstKeptID == "" {
-		return compIdx + 1, compIdx
-	}
-	for i := compIdx - 1; i >= 0; i-- {
-		if s.entries[i].ID == firstKeptID {
-			return i, compIdx
-		}
-	}
-	return compIdx + 1, compIdx
+	return activeEntryRange(s.entries, s.lastCompactionIdx)
 }
 
 func (s *Store) needsActiveHydrationLocked() bool {
@@ -937,26 +978,19 @@ func buildContextFromEntries(entries []Entry, clone bool) ContextView {
 		return view
 	}
 
-	comp := entries[view.LastCompactionIndex].Compaction
+	keptStart, compIdx := activeEntryRange(entries, view.LastCompactionIndex)
+	comp := entries[compIdx].Compaction
 
 	// 1. Compaction checkpoint summary.
 	view.Contents = append(view.Contents, llm.UserContent(FormatCompactionContextMessage(*comp)))
 
 	// 2. Kept entries from first_kept_id up to compaction boundary.
-	if comp.FirstKeptID != "" {
-		found := false
-		for i := 0; i < view.LastCompactionIndex; i++ {
-			if entries[i].ID == comp.FirstKeptID {
-				found = true
-			}
-			if found {
-				appendEntry(entries[i])
-			}
-		}
+	for i := keptStart; i < compIdx; i++ {
+		appendEntry(entries[i])
 	}
 
 	// 3. Entries appended after the compaction boundary.
-	for i := view.LastCompactionIndex + 1; i < len(entries); i++ {
+	for i := compIdx + 1; i < len(entries); i++ {
 		appendEntry(entries[i])
 	}
 

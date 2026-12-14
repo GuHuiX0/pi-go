@@ -160,3 +160,30 @@ func TestGitIgnoreAwareFileIndex(t *testing.T) {
 		t.Fatalf("expected .gitignore files excluded from autocomplete index, got %+v", names)
 	}
 }
+
+func TestMatchFilePathsEmptyQuerySelection(t *testing.T) {
+	raw := []string{
+		"internal/web/static/transcript.js",
+		"README.md",
+		"go.mod",
+		"a.go",
+		"b.go",
+		"cmd/pi/main.go",
+		"main.go",
+		"go.sum",
+	}
+	indexed := make([]IndexedFile, len(raw))
+	for i, p := range raw {
+		indexed[i] = makeIndexedFile(p)
+	}
+	got := MatchFilePaths(indexed, "", 4)
+	want := []string{"a.go", "b.go", "go.mod", "go.sum"}
+	if len(got) != len(want) {
+		t.Fatalf("MatchFilePaths empty query len=%d, want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("MatchFilePaths[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}

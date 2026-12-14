@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -41,7 +42,6 @@ type searchLine struct {
 		Role  string `json:"role"`
 		Parts []struct {
 			Text         string `json:"text"`
-			Thought      bool   `json:"thought"`
 			FunctionCall *struct {
 				Name string         `json:"name"`
 				Args map[string]any `json:"args"`
@@ -127,20 +127,34 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 	}
 
 	if workers <= 1 {
+		hitsCount := 0
 		for i := range sessions {
 			if err := searchOne(i); err != nil {
 				return nil, err
 			}
+			if slots[i].HitCount > 0 {
+				hitsCount++
+				if hitsCount >= limit {
+					break
+				}
+			}
 		}
 	} else {
-		var nextIdx atomic.Int64
-		var wg sync.WaitGroup
+		var (
+			nextIdx    atomic.Int64
+			stop       atomic.Bool
+			progressMu sync.Mutex
+			done       = make([]bool, len(sessions))
+			watermark  int
+			prefixHits int
+			wg         sync.WaitGroup
+		)
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
 				defer wg.Done()
 				for {
-					if ctx != nil && ctx.Err() != nil {
+					if stop.Load() || (ctx != nil && ctx.Err() != nil) {
 						return
 					}
 					idx := int(nextIdx.Add(1) - 1)
@@ -148,6 +162,18 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 						return
 					}
 					_ = searchOne(idx)
+					progressMu.Lock()
+					done[idx] = true
+					for watermark < len(sessions) && done[watermark] {
+						if slots[watermark].HitCount > 0 {
+							prefixHits++
+						}
+						watermark++
+					}
+					if prefixHits >= limit {
+						stop.Store(true)
+					}
+					progressMu.Unlock()
 				}
 			}()
 		}
@@ -203,18 +229,30 @@ func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
 		return false
 	}
 	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
 	limit := hLen - nLen
-	for i := 0; i <= limit; i++ {
-		b := haystack[i]
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
+	for pos := 0; pos <= limit; {
+		rem := haystack[pos : limit+1]
+		idx := bytes.IndexByte(rem, first)
+		if firstUpper != first && idx != 0 {
+			searchWin := rem
+			if idx > 0 {
+				searchWin = rem[:idx]
+			}
+			if uIdx := bytes.IndexByte(searchWin, firstUpper); uIdx >= 0 {
+				idx = uIdx
+			}
 		}
-		if b != first {
-			continue
+		if idx < 0 {
+			return false
 		}
+		cand := pos + idx
 		matched := true
 		for j := 1; j < nLen; j++ {
-			hb := haystack[i+j]
+			hb := haystack[cand+j]
 			if hb >= 'A' && hb <= 'Z' {
 				hb += 'a' - 'A'
 			}
@@ -226,6 +264,7 @@ func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
 		if matched {
 			return true
 		}
+		pos = cand + 1
 	}
 	return false
 }

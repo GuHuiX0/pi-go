@@ -424,6 +424,16 @@ func StripFunctionCalls(c *genai.Content) *genai.Content {
 
 // CloneContent returns a deep copy of c safe to mutate independently.
 func CloneContent(c *genai.Content) *genai.Content {
+	return cloneContent(c, true)
+}
+
+// CloneContentSharedMedia clones c with mutable fields copied while sharing immutable InlineData.Data
+// slices read-only, avoiding multi-MB byte copies on append/API prep.
+func CloneContentSharedMedia(c *genai.Content) *genai.Content {
+	return cloneContent(c, false)
+}
+
+func cloneContent(c *genai.Content, copyMedia bool) *genai.Content {
 	if c == nil {
 		return nil
 	}
@@ -431,7 +441,7 @@ func CloneContent(c *genai.Content) *genai.Content {
 	if len(c.Parts) > 0 {
 		out.Parts = make([]*genai.Part, len(c.Parts))
 		for i, p := range c.Parts {
-			out.Parts[i] = ClonePart(p)
+			out.Parts[i] = clonePart(p, copyMedia)
 		}
 	}
 	return out

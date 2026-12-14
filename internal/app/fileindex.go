@@ -16,7 +16,7 @@ import (
 const (
 	MaxAutocompleteFiles = 3000
 	MaxAutocompleteDepth = 8
-	fileIndexCacheTTL    = 3 * time.Second
+	fileIndexCacheTTL    = 15 * time.Second
 )
 
 var ignoredCompleteDirs = map[string]struct{}{
@@ -237,6 +237,9 @@ func walkWorkspaceFiles(root string, maxFiles, maxDepth int) []IndexedFile {
 // MatchFilePaths ranks indexed workspace files by prefix, basename prefix, and substring match.
 func MatchFilePaths(files []IndexedFile, query string, limit int) []string {
 	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" && limit > 0 && limit < len(files) {
+		return selectShortestPaths(files, limit)
+	}
 	type scored struct {
 		path string
 		rank int
@@ -271,4 +274,57 @@ func MatchFilePaths(files []IndexedFile, query string, limit int) []string {
 		out[i] = h.path
 	}
 	return out
+}
+
+func worsePath(a, b string) bool {
+	if len(a) != len(b) {
+		return len(a) > len(b)
+	}
+	return a > b
+}
+
+// selectShortestPaths returns the top limit paths ordered by (len(path), path) using a bounded
+// max-heap in O(N log limit) time instead of sorting all workspace files.
+func selectShortestPaths(files []IndexedFile, limit int) []string {
+	h := make([]string, 0, limit)
+	for _, f := range files {
+		p := f.Path
+		if len(h) < limit {
+			h = append(h, p)
+			for idx := len(h) - 1; idx > 0; {
+				parent := (idx - 1) / 2
+				if !worsePath(h[idx], h[parent]) {
+					break
+				}
+				h[idx], h[parent] = h[parent], h[idx]
+				idx = parent
+			}
+			continue
+		}
+		if worsePath(h[0], p) {
+			h[0] = p
+			for idx := 0; ; {
+				left := 2*idx + 1
+				if left >= limit {
+					break
+				}
+				largest := left
+				if right := left + 1; right < limit && worsePath(h[right], h[left]) {
+					largest = right
+				}
+				if !worsePath(h[largest], h[idx]) {
+					break
+				}
+				h[idx], h[largest] = h[largest], h[idx]
+				idx = largest
+			}
+		}
+	}
+	sort.Slice(h, func(i, j int) bool {
+		if len(h[i]) != len(h[j]) {
+			return len(h[i]) < len(h[j])
+		}
+		return h[i] < h[j]
+	})
+	return h
 }

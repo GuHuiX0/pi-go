@@ -183,24 +183,6 @@ func resolveExistingImagePath(cwd, rawRef string) (string, bool) {
 	return "", false
 }
 
-// InlineImageLabelsFromContent extracts display labels for inline binary parts in a Content.
-func InlineImageLabelsFromContent(c *genai.Content) []string {
-	if c == nil {
-		return nil
-	}
-	var out []string
-	for _, p := range c.Parts {
-		if p != nil && p.InlineData != nil {
-			mime := p.InlineData.MIMEType
-			if mime == "" {
-				mime = "application/octet-stream"
-			}
-			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
-		}
-	}
-	return out
-}
-
 // ImageAttachmentRef pairs a display label with its content-addressed SHA-256 digest and metadata.
 type ImageAttachmentRef struct {
 	Label    string
@@ -273,20 +255,6 @@ func InlineImageRefsFromEntry(e session.Entry) []ImageAttachmentRef {
 				Size:     ref.Size,
 			})
 		}
-	}
-	return out
-}
-
-// InlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
-// parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
-func InlineImageLabelsFromEntry(e session.Entry) []string {
-	refs := InlineImageRefsFromEntry(e)
-	if len(refs) == 0 {
-		return nil
-	}
-	out := make([]string, len(refs))
-	for i, r := range refs {
-		out[i] = r.Label
 	}
 	return out
 }
