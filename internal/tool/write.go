@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 
 	"pi-go/internal/fsutil"
 )
+
+const writeDiffMaxFileBytes = 256 * 1024
 
 // WriteTool creates or overwrites files, creating parent directories automatically.
 type WriteTool struct {
@@ -99,8 +102,18 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	}
 
 	perm := os.FileMode(0o644)
-	if info, err := os.Stat(targetPath); err == nil {
+	var diffText string
+	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() {
 		perm = info.Mode().Perm()
+		if info.Size() <= writeDiffMaxFileBytes && len(args.Content) <= writeDiffMaxFileBytes && strings.IndexByte(args.Content, 0) == -1 {
+			if oldBytes, rerr := os.ReadFile(targetPath); rerr == nil && bytes.IndexByte(oldBytes, 0) == -1 {
+				oldNorm := normalizeToLF(strings.TrimPrefix(string(oldBytes), utf8BOM))
+				newNorm := normalizeToLF(strings.TrimPrefix(args.Content, utf8BOM))
+				if oldNorm != newNorm {
+					diffText = generateDisplayDiff(oldNorm, newNorm, 3)
+				}
+			}
+		}
 	}
 	if err := fsutil.AtomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
 		return Result{}, err
@@ -109,6 +122,7 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	lines := len(splitLinesForCounting(args.Content))
 	return Result{
 		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(args.Content), lines),
+		Diff:   diffText,
 		Meta:   map[string]any{"bytes": len(args.Content), "lines": lines},
 	}, nil
 }

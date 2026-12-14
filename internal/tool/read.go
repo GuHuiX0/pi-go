@@ -125,9 +125,6 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 			Output: fmt.Sprintf("[Binary file: %s (%s). Cannot display as text.]", args.Path, FormatSize(int(info.Size()))),
 		}, nil
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return Result{}, err
-	}
 
 	startLine := 0
 	if args.Offset != nil {
@@ -144,7 +141,7 @@ func (t *ReadTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(
 		maxUserLines = *args.Limit
 	}
 
-	reader := bufio.NewReaderSize(f, 64*1024)
+	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(probe[:n]), f), 64*1024)
 	var (
 		selected       []string
 		selectedBytes  int

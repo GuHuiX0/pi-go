@@ -93,13 +93,15 @@ func (r *Registry) Register(t Tool) {
 
 // Get retrieves a tool by name.
 func (r *Registry) Get(name string) (Tool, bool) {
+	r.mu.RLock()
 	t, ok := r.tools[name]
+	r.mu.RUnlock()
 	return t, ok
 }
 
 // IsReadOnly reports whether name refers to a registered tool opting into parallel read-only execution.
 func (r *Registry) IsReadOnly(name string) bool {
-	t, ok := r.tools[name]
+	t, ok := r.Get(name)
 	if !ok {
 		return false
 	}
@@ -109,7 +111,7 @@ func (r *Registry) IsReadOnly(name string) bool {
 
 // FileOps returns the workspace paths read or modified by a tool call if the tool implements FileTool.
 func (r *Registry) FileOps(name string, args map[string]any) FileOp {
-	t, ok := r.tools[name]
+	t, ok := r.Get(name)
 	if !ok {
 		return FileOp{}
 	}
@@ -122,7 +124,7 @@ func (r *Registry) FileOps(name string, args map[string]any) FileOp {
 
 // SummarizeArgs returns a concise 1-line argument summary if the tool implements ArgSummarizer.
 func (r *Registry) SummarizeArgs(name string, args map[string]any) (string, bool) {
-	t, ok := r.tools[name]
+	t, ok := r.Get(name)
 	if !ok {
 		return "", false
 	}
@@ -135,15 +137,20 @@ func (r *Registry) SummarizeArgs(name string, args map[string]any) (string, bool
 
 // Names returns all registered tool names in registration order.
 func (r *Registry) Names() []string {
-	return append([]string(nil), r.order...)
+	r.mu.RLock()
+	out := append([]string(nil), r.order...)
+	r.mu.RUnlock()
+	return out
 }
 
 // All returns all registered tools in registration order.
 func (r *Registry) All() []Tool {
+	r.mu.RLock()
 	out := make([]Tool, 0, len(r.order))
 	for _, name := range r.order {
 		out = append(out, r.tools[name])
 	}
+	r.mu.RUnlock()
 	return out
 }
 
@@ -184,7 +191,7 @@ func (r *Registry) GenAITools() []*genai.Tool {
 
 // Execute dispatches a tool invocation by name with raw JSON arguments.
 func (r *Registry) Execute(ctx context.Context, name string, args json.RawMessage, onUpdate func(string)) (Result, error) {
-	t, ok := r.tools[name]
+	t, ok := r.Get(name)
 	if !ok {
 		return Result{}, fmt.Errorf("unknown tool %q", name)
 	}
@@ -207,6 +214,54 @@ func (r *Registry) ExecuteMap(ctx context.Context, name string, args map[string]
 // ResolvePath resolves a model-supplied path relative to cwd, expanding ~ and stripping leading @.
 func ResolvePath(cwd, raw string) string {
 	return fsutil.ResolvePath(cwd, raw)
+}
+
+// FormatMeta formats structured tool Result.Meta into a concise 1-line summary for UI display and persistence.
+func FormatMeta(meta map[string]any) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	var parts []string
+	if code, ok := metaInt(meta["exit_code"]); ok && code != 0 {
+		parts = append(parts, fmt.Sprintf("exit %d", code))
+	}
+	if dur, ok := meta["duration"].(string); ok && strings.TrimSpace(dur) != "" {
+		parts = append(parts, strings.TrimSpace(dur))
+	}
+	if edits, ok := metaInt(meta["edits"]); ok && edits > 0 {
+		if edits == 1 {
+			parts = append(parts, "1 edit")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d edits", edits))
+		}
+	}
+	if lines, ok := metaInt(meta["lines"]); ok && lines > 0 {
+		parts = append(parts, fmt.Sprintf("%d lines", lines))
+	} else if totalLines, ok := metaInt(meta["total_lines"]); ok && totalLines > 0 {
+		parts = append(parts, fmt.Sprintf("%d lines", totalLines))
+	}
+	if nBytes, ok := metaInt(meta["bytes"]); ok && nBytes > 0 {
+		parts = append(parts, fsutil.FormatSize(nBytes))
+	} else if sz, ok := metaInt(meta["file_size"]); ok && sz > 0 && len(parts) == 0 {
+		parts = append(parts, fsutil.FormatSize(sz))
+	}
+	if trunc, ok := meta["truncated"].(bool); ok && trunc {
+		parts = append(parts, "truncated")
+	}
+	return strings.Join(parts, " · ")
+}
+
+func metaInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 // fileLocker serializes mutations targeting the same file path.

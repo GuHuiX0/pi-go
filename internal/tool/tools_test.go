@@ -487,3 +487,61 @@ func TestAnchoredDiffLargeFileDisjointEditsAndByteTruncateTail(t *testing.T) {
 		t.Fatalf("unexpected TruncateTail single oversized line: %+v", resBytes)
 	}
 }
+
+func TestWriteToolOverwriteDiff(t *testing.T) {
+	dir := t.TempDir()
+	reg := DefaultRegistry(dir, "")
+
+	// 1. New file produces no diff.
+	res, err := reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nbeta\n"}`), nil)
+	if err != nil {
+		t.Fatalf("initial write failed: %v", err)
+	}
+	if res.Diff != "" {
+		t.Fatalf("expected empty diff for new file, got:\n%s", res.Diff)
+	}
+
+	// 2. Identical overwrite produces no diff.
+	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nbeta\n"}`), nil)
+	if err != nil {
+		t.Fatalf("identical write failed: %v", err)
+	}
+	if res.Diff != "" {
+		t.Fatalf("expected empty diff for identical overwrite, got:\n%s", res.Diff)
+	}
+
+	// 3. Overwriting an existing text file produces a compact diff.
+	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"note.txt","content":"alpha\nBETA\ngamma\n"}`), nil)
+	if err != nil {
+		t.Fatalf("overwrite failed: %v", err)
+	}
+	if !strings.Contains(res.Diff, "-2 beta") || !strings.Contains(res.Diff, "+2 BETA") || !strings.Contains(res.Diff, "+3 gamma") {
+		t.Fatalf("unexpected write overwrite diff:\n%s", res.Diff)
+	}
+
+	// 4. Overwriting a binary file skips diff generation cleanly.
+	if err := os.WriteFile(filepath.Join(dir, "bin.dat"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = reg.Execute(context.Background(), "write", json.RawMessage(`{"path":"bin.dat","content":"now text\n"}`), nil)
+	if err != nil {
+		t.Fatalf("binary overwrite failed: %v", err)
+	}
+	if res.Diff != "" {
+		t.Fatalf("expected empty diff when overwriting binary file, got:\n%s", res.Diff)
+	}
+
+	// 5. Files exceeding writeDiffMaxFileBytes skip diff generation.
+	big := strings.Repeat("x", writeDiffMaxFileBytes+16)
+	if err := os.WriteFile(filepath.Join(dir, "huge.txt"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawHuge, _ := json.Marshal(map[string]string{"path": "huge.txt", "content": "small\n"})
+	res, err = reg.Execute(context.Background(), "write", rawHuge, nil)
+	if err != nil {
+		t.Fatalf("huge overwrite failed: %v", err)
+	}
+	if res.Diff != "" {
+		t.Fatalf("expected empty diff for oversized file > %d bytes, got %d bytes", writeDiffMaxFileBytes, len(res.Diff))
+	}
+}
