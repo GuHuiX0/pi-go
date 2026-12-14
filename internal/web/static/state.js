@@ -100,6 +100,8 @@ export const state = {
   dirtyBashes: new Set(),
   pendingScroll: false,
   rafScheduled: false,
+  programmaticScroll: false,
+  lastScrollTop: 0,
   runTimer: null,
   toastTimer: null,
   wasRunning: false,
@@ -173,23 +175,6 @@ export function repoName(cwd) {
   if (!cwd) return 'pi-go';
   const parts = cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
   return parts[parts.length - 1] || cwd;
-}
-
-export function lookupModelInfo(modelId) {
-  const id = String(modelId || '').trim();
-  const found = state.models.find((m) => m.id.toLowerCase() === id.toLowerCase());
-  if (found) return found;
-  const lower = id.toLowerCase();
-  let thinkingStyle = 'budget';
-  if (lower.includes('gemini-3') || lower.includes('gemini-4')) thinkingStyle = 'level';
-  else if (lower.includes('gemini-2.0') || lower.includes('gemini-1.5')) thinkingStyle = 'none';
-  return {
-    id,
-    description: 'Custom Gemini model',
-    contextWindow: 1048576,
-    thinkingStyle,
-    allowDisable: !lower.includes('pro'),
-  };
 }
 
 export function syncSelectValue(sel, val) {

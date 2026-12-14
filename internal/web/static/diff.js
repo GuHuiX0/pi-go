@@ -138,6 +138,7 @@ export function mountDiffViewer(container, diffText, maxInitial = DIFF_INITIAL_M
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'diff-more-btn';
+  btn.dataset.diffMore = '1';
   btn.textContent = `Show remaining ${remaining} lines`;
   btn.addEventListener('click', () => {
     btn.remove();

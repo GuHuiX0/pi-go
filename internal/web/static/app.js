@@ -10,7 +10,6 @@ import {
   fmtTokens,
   initTheme,
   isSidebarCollapsed,
-  lookupModelInfo,
   repoName,
   showToast,
   syncSelectValue,
@@ -32,6 +31,7 @@ import {
   scheduleFrameFlush,
   scheduleToolFlush,
   scrollToBottom,
+  setExpandAllTools,
   syncAssistantThought,
   syncAssistantTruncBadge,
   syncReadOnlyGroups,
@@ -44,19 +44,25 @@ import { initComposerEvents, initComposerResizeObserver, submitInput } from './c
 
 // --- Stats, RunState & Snapshot ---
 
-function syncThinkingOptions(modelId) {
-  const info = lookupModelInfo(modelId);
-  el.modelSelect.title = info.description
-    ? `${info.description} · ${fmtTokens(info.contextWindow)} ctx`
+function syncThinkingOptions(st) {
+  const modelId = st?.model || '';
+  const listed = state.models.find((m) => m.id.toLowerCase() === modelId.toLowerCase());
+  const description = st?.modelDescription || listed?.description || '';
+  const contextWindow = st?.contextWindow || listed?.contextWindow || 1048576;
+  const thinkingStyle = st?.thinkingStyle || listed?.thinkingStyle || 'budget';
+  const allowDisable = st?.allowDisable ?? listed?.allowDisable ?? true;
+
+  el.modelSelect.title = description
+    ? `${description} · ${fmtTokens(contextWindow)} ctx`
     : (modelId || 'Gemini model');
 
-  const noThinking = info.thinkingStyle === 'none';
+  const noThinking = thinkingStyle === 'none';
   for (const opt of el.thinkingSelect.options) {
     opt.disabled = false;
-    if (opt.value === 'off' && !info.allowDisable && !noThinking) {
+    if (opt.value === 'off' && !allowDisable && !noThinking) {
       opt.disabled = true;
       opt.textContent = 'think:off (n/a)';
-    } else if (opt.value === 'minimal' && info.thinkingStyle === 'level' && !info.allowDisable) {
+    } else if (opt.value === 'minimal' && thinkingStyle === 'level' && !allowDisable) {
       opt.textContent = 'think:minimal (→low)';
     } else {
       opt.textContent = `think:${opt.value}`;
@@ -65,7 +71,7 @@ function syncThinkingOptions(modelId) {
   el.thinkingSelect.disabled = Boolean(state.runState.running) || noThinking;
   el.thinkingSelect.title = noThinking
     ? 'Thinking config is not used by this model'
-    : (!info.allowDisable ? 'Thinking effort (Pro models cannot fully disable thinking)' : 'Thinking effort');
+    : (!allowDisable ? 'Thinking effort (Pro models cannot fully disable thinking)' : 'Thinking effort');
 }
 
 function applyStats(st) {
@@ -120,7 +126,7 @@ function applyStats(st) {
 
   syncSelectValue(el.modelSelect, st.model);
   syncSelectValue(el.thinkingSelect, st.thinkingLevel);
-  syncThinkingOptions(st.model);
+  syncThinkingOptions(st);
 }
 
 function renderRunBannerText() {
@@ -154,7 +160,7 @@ function applyRunState(rs) {
 
   el.runBanner.classList.toggle('show', busy);
   el.modelSelect.disabled = busy;
-  el.thinkingSelect.disabled = busy || lookupModelInfo(state.stats?.model).thinkingStyle === 'none';
+  el.thinkingSelect.disabled = busy || state.stats?.thinkingStyle === 'none';
   el.btnUndo.disabled = busy;
   el.btnFork.disabled = busy;
   el.btnCompact.disabled = busy;
@@ -208,6 +214,8 @@ function applySnapshot(snap) {
   state.dirtyTools.clear();
   state.dirtyBashes.clear();
   state.pendingScroll = false;
+  state.programmaticScroll = false;
+  state.lastScrollTop = 0;
   state.olderItems = [];
   state.olderBanner = null;
   el.transcript.innerHTML = '';
@@ -484,14 +492,7 @@ function initControls() {
   el.btnExpand.addEventListener('click', () => {
     state.expandTools = !state.expandTools;
     el.btnExpand.classList.toggle('active', state.expandTools);
-    for (const rec of state.items.values()) {
-      if (rec.refs) rec.refs.userToggled = false;
-    }
-    el.transcript.querySelectorAll('details.ro-group').forEach((g) => {
-      delete g.dataset.userToggled;
-      g.open = state.expandTools;
-    });
-    el.transcript.querySelectorAll('details.box-card, .card-compact details').forEach((d) => { d.open = state.expandTools; });
+    setExpandAllTools(state.expandTools);
   });
 
   el.btnUndo.addEventListener('click', () => submitInput('/undo'));

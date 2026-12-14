@@ -5,7 +5,11 @@ import { allTranscriptItems, revealItemById } from './transcript.js';
 
 const supportsCustomHighlight =
   typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
-const MAX_HIGHLIGHT_RANGES = 2000;
+const MAX_HIGHLIGHT_RANGES = 400;
+const HIGHLIGHT_WINDOW = 25;
+const FIND_DEBOUNCE_MS = 120;
+
+let findTimer = null;
 
 function clearTextHighlights() {
   if (!supportsCustomHighlight) return;
@@ -51,15 +55,20 @@ function scrollRangeIntoView(range) {
   return true;
 }
 
-function applyTextHighlights(activeRec) {
+function applyTextHighlights(activeRec, precomputedActiveRanges = null) {
   if (!supportsCustomHighlight) return;
   clearTextHighlights();
   const q = state.find.query;
   if (!q) return;
 
+  const matches = state.find.matches;
+  const center = state.find.index >= 0 ? state.find.index : Math.max(0, matches.length - 1);
+  const lo = Math.max(0, center - HIGHLIGHT_WINDOW);
+  const hi = Math.min(matches.length - 1, center + HIGHLIGHT_WINDOW);
+
   const allRanges = [];
-  for (const m of state.find.matches) {
-    const rec = state.items.get(m.id);
+  for (let i = lo; i <= hi; i++) {
+    const rec = state.items.get(matches[i].id);
     if (!rec) continue;
     collectRangesInNode(rec.node, q, allRanges, MAX_HIGHLIGHT_RANGES);
     if (allRanges.length >= MAX_HIGHLIGHT_RANGES) break;
@@ -69,11 +78,12 @@ function applyTextHighlights(activeRec) {
   }
 
   if (activeRec) {
-    const activeRanges = [];
-    collectRangesInNode(activeRec.node, q, activeRanges, 200);
+    const activeRanges = precomputedActiveRanges || [];
+    if (!precomputedActiveRanges) {
+      collectRangesInNode(activeRec.node, q, activeRanges, 200);
+    }
     if (activeRanges.length > 0) {
       CSS.highlights.set('find-active', new Highlight(...activeRanges));
-      scrollRangeIntoView(activeRanges[0]);
     }
   }
 }
@@ -108,16 +118,33 @@ export function focusRecord(rec, opts = {}) {
   rec.node.classList.add('card-host', 'search-focus');
   state.focusedNode = rec.node;
   state.followTail = false;
-  rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
-  // Wait one frame so lazily hydrated <details> bodies mount before measuring exact text ranges.
   if (opts.highlight && supportsCustomHighlight) {
+    // Wait one frame so lazily hydrated <details> bodies mount before checking ranges & scrolling once.
     requestAnimationFrame(() => {
-      if (state.find.open && state.focusedNode === rec.node) {
-        applyTextHighlights(rec);
+      if (!state.find.open || state.focusedNode !== rec.node) return;
+      const q = state.find.query;
+      let activeRanges = [];
+      if (q) {
+        collectRangesInNode(rec.node, q, activeRanges, 200);
+        if (activeRanges.length === 0) {
+          const moreBtns = rec.node.querySelectorAll('button[data-diff-more], button[data-pre-more]');
+          if (moreBtns.length > 0) {
+            moreBtns.forEach((btn) => btn.click());
+            activeRanges = [];
+            collectRangesInNode(rec.node, q, activeRanges, 200);
+          }
+        }
+      }
+      applyTextHighlights(rec, activeRanges);
+      if (activeRanges.length === 0 || !scrollRangeIntoView(activeRanges[0])) {
+        rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     });
+    return;
   }
+
+  rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 export function focusEntryById(entryId) {
@@ -170,10 +197,12 @@ export function openFindBar() {
   el.findBar.classList.remove('is-hidden');
   el.findInput.focus();
   el.findInput.select();
-  if (el.findInput.value) runFind(false);
+  if (el.findInput.value) runFind(false, { force: true });
 }
 
 export function closeFindBar() {
+  clearTimeout(findTimer);
+  findTimer = null;
   state.find.open = false;
   state.find.matches = [];
   state.find.index = -1;
@@ -183,8 +212,9 @@ export function closeFindBar() {
   el.composer.focus();
 }
 
-export function runFind(jump = true) {
+export function runFind(jump = true, opts = {}) {
   const q = el.findInput.value.trim().toLowerCase();
+  const force = Boolean(opts.force);
   state.find.query = q;
   state.find.matches = [];
   state.find.index = -1;
@@ -199,6 +229,11 @@ export function runFind(jump = true) {
   }
   if (state.find.matches.length === 0) {
     el.findCount.textContent = '0 / 0';
+    clearSearchFocus();
+    return;
+  }
+  if (q.length < 2 && !force) {
+    el.findCount.textContent = `${state.find.matches.length} matches (type more or Enter)`;
     clearSearchFocus();
     return;
   }
@@ -220,9 +255,17 @@ function jumpToFindMatch() {
 }
 
 export function stepFind(delta) {
+  if (state.find.matches.length === 0 && el.findInput.value.trim()) {
+    runFind(true, { force: true });
+    return;
+  }
   const n = state.find.matches.length;
   if (!n) return;
-  state.find.index = (state.find.index + delta + n) % n;
+  if (state.find.index < 0) {
+    state.find.index = delta < 0 ? n - 1 : 0;
+  } else {
+    state.find.index = (state.find.index + delta + n) % n;
+  }
   jumpToFindMatch();
 }
 
@@ -231,9 +274,32 @@ export function initFind() {
   el.findClose.addEventListener('click', closeFindBar);
   el.findPrev.addEventListener('click', () => stepFind(-1));
   el.findNext.addEventListener('click', () => stepFind(1));
-  el.findInput.addEventListener('input', () => runFind(true));
+  el.findInput.addEventListener('input', () => {
+    clearTimeout(findTimer);
+    if (!el.findInput.value.trim()) {
+      runFind(false);
+      return;
+    }
+    findTimer = setTimeout(() => {
+      findTimer = null;
+      runFind(true);
+    }, FIND_DEBOUNCE_MS);
+  });
   el.findInput.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closeFindBar(); return; }
-    if (e.key === 'Enter') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (findTimer) {
+        clearTimeout(findTimer);
+        findTimer = null;
+        runFind(true, { force: true });
+        return;
+      }
+      if (state.find.index < 0 && el.findInput.value.trim()) {
+        runFind(true, { force: true });
+        return;
+      }
+      stepFind(e.shiftKey ? -1 : 1);
+    }
   });
 }

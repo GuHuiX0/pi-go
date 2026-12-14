@@ -1415,6 +1415,7 @@ func TestWebStaticETagAndNotModified(t *testing.T) {
 		"/static/markdown.js",
 		"/static/diff.js",
 		"/static/modal.js",
+		"/static/cards.js",
 		"/static/transcript.js",
 		"/static/find.js",
 		"/static/sidebar.js",

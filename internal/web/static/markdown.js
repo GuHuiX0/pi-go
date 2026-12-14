@@ -244,17 +244,28 @@ export function renderMarkdown(text) {
 
 function resetLiveCode(refs) {
   refs.liveCodeEl = null;
+  refs.liveCodeStart = 0;
   refs.liveCodeFenceLen = 0;
   refs.liveCodeScanPos = 0;
   refs.liveCodeRendered = 0;
 }
 
+function clearTailTimer(refs) {
+  if (refs.tailTimer) {
+    clearTimeout(refs.tailTimer);
+    refs.tailTimer = null;
+  }
+}
+
 function createLiveCodeNode(refs, lang, fenceLen, scanPos, codeStart) {
+  clearTailTimer(refs);
+  refs.lastTailText = '';
   refs.mdTail.innerHTML =
     `<div class="code-wrap"><div class="code-head"><span>${escHtml(lang)}</span>` +
     `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
     `<pre><code></code></pre></div>`;
   refs.liveCodeEl = refs.mdTail.querySelector('pre code');
+  refs.liveCodeStart = codeStart;
   refs.liveCodeFenceLen = fenceLen;
   refs.liveCodeScanPos = scanPos;
   refs.liveCodeRendered = codeStart;
@@ -269,47 +280,84 @@ function appendLiveCodeDelta(text, refs, completeLineEnd) {
   }
 }
 
+function promoteLiveCodeNode(text, refs, codeEnd, nextCommittedOffset) {
+  if (codeEnd > refs.liveCodeRendered) {
+    refs.liveCodeEl.insertAdjacentText('beforeend', text.slice(refs.liveCodeRendered, codeEnd));
+  } else if (codeEnd < refs.liveCodeRendered) {
+    const last = refs.liveCodeEl.lastChild;
+    if (last && last.nodeType === 3 && last.data.endsWith('\n') && refs.liveCodeRendered - codeEnd === 1) {
+      last.deleteData(last.length - 1, 1);
+    } else {
+      refs.liveCodeEl.textContent = text.slice(refs.liveCodeStart, codeEnd);
+    }
+  }
+  const codeWrap = refs.mdTail.firstElementChild;
+  if (codeWrap) {
+    refs.mdBlocks.appendChild(codeWrap);
+  }
+  refs.mdTail.innerHTML = '';
+  refs.lastTailText = '';
+  refs.committedOffset = nextCommittedOffset;
+  resetLiveCode(refs);
+}
+
+function findClosingFence(text, scanPos, fenceLen, allowEOF) {
+  while (scanPos < text.length) {
+    const nl = text.indexOf('\n', scanPos);
+    if (nl === -1) {
+      if (allowEOF && isClosingFence(text.slice(scanPos), fenceLen)) {
+        return { closingLineStart: scanPos, closedAt: text.length, nextScanPos: text.length };
+      }
+      break;
+    }
+    const line = text.slice(scanPos, nl);
+    const nextPos = nl + 1;
+    if (isClosingFence(line, fenceLen)) {
+      return { closingLineStart: scanPos, closedAt: nextPos, nextScanPos: nextPos };
+    }
+    scanPos = nextPos;
+  }
+  return { closingLineStart: -1, closedAt: -1, nextScanPos: scanPos };
+}
+
 // Scans only the uncommitted suffix of a streaming assistant message:
 // - Commits completed fenced blocks and blank-line-delimited blocks into mdBlocks in O(1) amortized time.
-// - Streams open fenced code blocks directly into a persistent <code> node without rebuilding DOM or losing selection.
+// - Streams open fenced code blocks directly into a persistent <code> node and promotes it directly on close.
 export function flushIncrementalMarkdown(item, refs) {
   const text = item.text || '';
   if (!item.streaming) {
-    resetLiveCode(refs);
+    clearTailTimer(refs);
+    if (refs.liveCodeEl) {
+      const res = findClosingFence(text, refs.liveCodeScanPos, refs.liveCodeFenceLen, true);
+      if (res.closedAt !== -1) {
+        let codeEnd = res.closingLineStart;
+        if (codeEnd > refs.liveCodeStart && text[codeEnd - 1] === '\n') codeEnd--;
+        promoteLiveCodeNode(text, refs, codeEnd, res.closedAt);
+      } else {
+        promoteLiveCodeNode(text, refs, text.length, text.length);
+      }
+    }
     const rem = text.slice(refs.committedOffset);
     if (rem) {
       refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(rem));
       refs.committedOffset = text.length;
     }
     if (refs.mdTail.innerHTML !== '') refs.mdTail.innerHTML = '';
+    refs.lastTailText = '';
     return;
   }
 
   // Fast path: currently streaming inside an open fenced code block.
   if (refs.liveCodeEl) {
-    let scanPos = refs.liveCodeScanPos;
-    let closedAt = -1;
-    while (scanPos < text.length) {
-      const nl = text.indexOf('\n', scanPos);
-      if (nl === -1) break;
-      const line = text.slice(scanPos, nl);
-      const nextPos = nl + 1;
-      if (isClosingFence(line, refs.liveCodeFenceLen)) {
-        closedAt = nextPos;
-        break;
-      }
-      scanPos = nextPos;
-    }
-    if (closedAt === -1) {
-      refs.liveCodeScanPos = scanPos;
-      appendLiveCodeDelta(text, refs, scanPos);
+    const res = findClosingFence(text, refs.liveCodeScanPos, refs.liveCodeFenceLen, false);
+    if (res.closedAt === -1) {
+      refs.liveCodeScanPos = res.nextScanPos;
+      appendLiveCodeDelta(text, refs, res.nextScanPos);
       return;
     }
-    const chunk = text.slice(refs.committedOffset, closedAt);
-    refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
-    refs.committedOffset = closedAt;
-    refs.mdTail.innerHTML = '';
-    resetLiveCode(refs);
+    let codeEnd = res.closingLineStart;
+    if (codeEnd > refs.liveCodeStart && text[codeEnd - 1] === '\n') codeEnd--;
+    promoteLiveCodeNode(text, refs, codeEnd, res.closedAt);
   }
 
   const baseOffset = refs.committedOffset;
@@ -380,5 +428,28 @@ export function flushIncrementalMarkdown(item, refs) {
   }
 
   const tail = text.slice(refs.committedOffset);
-  refs.mdTail.innerHTML = tail ? renderMarkdown(tail) : '';
+  if (tail === (refs.lastTailText || '')) return;
+  if (!tail) {
+    clearTailTimer(refs);
+    refs.lastTailText = '';
+    if (refs.mdTail.innerHTML !== '') refs.mdTail.innerHTML = '';
+    return;
+  }
+  if (tail.length > 2000) {
+    const interval = tail.length > 6000 ? 120 : 80;
+    const elapsed = Date.now() - (refs.lastTailPaintAt || 0);
+    if (elapsed < interval) {
+      if (!refs.tailTimer) {
+        refs.tailTimer = setTimeout(() => {
+          refs.tailTimer = null;
+          flushIncrementalMarkdown(item, refs);
+        }, interval - elapsed);
+      }
+      return;
+    }
+  }
+  clearTailTimer(refs);
+  refs.lastTailPaintAt = Date.now();
+  refs.lastTailText = tail;
+  refs.mdTail.innerHTML = renderMarkdown(tail);
 }

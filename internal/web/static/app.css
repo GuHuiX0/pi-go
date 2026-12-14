@@ -798,12 +798,6 @@ body.is-running .card-actions {
   font-size: 14.5px;
   line-height: 1.55;
 }
-.img-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
 .img-thumbs {
   display: flex;
   flex-wrap: wrap;
