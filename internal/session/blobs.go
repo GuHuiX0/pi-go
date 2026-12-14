@@ -155,7 +155,8 @@ func hydrateEntryBlobs(sessionFilePath string, e *Entry) {
 	e.BlobRefs = nil
 }
 
-func isValidSHA256Hex(s string) bool {
+// IsValidSHA256Hex reports whether s is a canonical 64-character lowercase hexadecimal SHA-256 digest.
+func IsValidSHA256Hex(s string) bool {
 	if len(s) != 64 {
 		return false
 	}
@@ -166,4 +167,20 @@ func isValidSHA256Hex(s string) bool {
 		}
 	}
 	return true
+}
+
+func isValidSHA256Hex(s string) bool {
+	return IsValidSHA256Hex(s)
+}
+
+// ReadBlob loads a content-addressed binary blob from <resolvedSessionDir>/blobs/<sha256>.
+func ReadBlob(cwd, sessionDir, sha256Hex string) ([]byte, error) {
+	if !IsValidSHA256Hex(sha256Hex) {
+		return nil, fmt.Errorf("invalid blob hash %q", sha256Hex)
+	}
+	dir, err := ResolveSessionDir(cwd, sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(dir, "blobs", sha256Hex))
 }

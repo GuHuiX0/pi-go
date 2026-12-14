@@ -13,6 +13,15 @@ import (
 	"pi-go/internal/session"
 )
 
+// ImageAttachmentDTO describes a renderable image attachment on a user transcript card.
+type ImageAttachmentDTO struct {
+	Label    string `json:"label"`
+	SHA256   string `json:"sha256,omitempty"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Size     int    `json:"size,omitempty"`
+	URL      string `json:"url,omitempty"`
+}
+
 // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
 type ViewItem struct {
 	ID              string `json:"id"`
@@ -21,12 +30,13 @@ type ViewItem struct {
 	Kind            string `json:"kind"` // user, assistant, tool, bash, compaction, notice
 
 	// user / assistant / notice
-	Text       string   `json:"text,omitempty"`
-	Images     []string `json:"images,omitempty"`
-	Thought    string   `json:"thought,omitempty"`
-	StopReason string   `json:"stopReason,omitempty"`
-	Streaming  bool     `json:"streaming,omitempty"`
-	IsError    bool     `json:"isError,omitempty"`
+	Text       string               `json:"text,omitempty"`
+	Images     []string             `json:"images,omitempty"`
+	ImageRefs  []ImageAttachmentDTO `json:"imageRefs,omitempty"`
+	Thought    string               `json:"thought,omitempty"`
+	StopReason string               `json:"stopReason,omitempty"`
+	Streaming  bool                 `json:"streaming,omitempty"`
+	IsError    bool                 `json:"isError,omitempty"`
 
 	// tool
 	ToolKey      string `json:"toolKey,omitempty"`
@@ -115,6 +125,9 @@ func (li *liveItem) materialize() ViewItem {
 	if len(li.item.Images) > 0 {
 		out.Images = append([]string(nil), li.item.Images...)
 	}
+	if len(li.item.ImageRefs) > 0 {
+		out.ImageRefs = append([]ImageAttachmentDTO(nil), li.item.ImageRefs...)
+	}
 	if len(li.item.CompactRead) > 0 {
 		out.CompactRead = append([]string(nil), li.item.CompactRead...)
 	}
@@ -152,16 +165,40 @@ func (t *webTranscript) snapshot() []ViewItem {
 	return out
 }
 
-func (t *webTranscript) appendUser(entryID, text string, images []string) *ViewItem {
-	if text == "" && len(images) == 0 {
+func toImageDTOs(refs []app.ImageAttachmentRef) ([]string, []ImageAttachmentDTO) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	labels := make([]string, len(refs))
+	dtos := make([]ImageAttachmentDTO, len(refs))
+	for i, r := range refs {
+		labels[i] = r.Label
+		dto := ImageAttachmentDTO{
+			Label:    r.Label,
+			SHA256:   r.SHA256,
+			MIMEType: r.MIMEType,
+			Size:     r.Size,
+		}
+		if _, ok := app.NormalizeImageMIME(r.MIMEType); ok && session.IsValidSHA256Hex(r.SHA256) {
+			dto.URL = "/api/blobs/" + r.SHA256
+		}
+		dtos[i] = dto
+	}
+	return labels, dtos
+}
+
+func (t *webTranscript) appendUser(entryID, text string, refs []app.ImageAttachmentRef) *ViewItem {
+	if text == "" && len(refs) == 0 {
 		return nil
 	}
+	labels, dtos := toImageDTOs(refs)
 	item := ViewItem{
-		ID:      t.nextID(),
-		EntryID: entryID,
-		Kind:    "user",
-		Text:    text,
-		Images:  append([]string(nil), images...),
+		ID:        t.nextID(),
+		EntryID:   entryID,
+		Kind:      "user",
+		Text:      text,
+		Images:    labels,
+		ImageRefs: dtos,
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
@@ -528,7 +565,7 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
 				t.applyToolResponses(e.ID, responses, e.ToolDiffs)
 			}
-			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageLabelsFromEntry(e))
+			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageRefsFromEntry(e))
 		case genai.RoleModel:
 			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content), e.StopReason)
 			for _, call := range llm.ContentFunctionCalls(e.Content) {

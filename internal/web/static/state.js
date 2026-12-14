@@ -119,6 +119,7 @@ export const state = {
   find: { open: false, query: '', matches: [], index: -1 },
   focusedNode: null,
   modalOpen: false,
+  lightboxOpen: false,
 };
 
 export function applyTheme(theme) {

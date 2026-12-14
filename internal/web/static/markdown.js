@@ -1,4 +1,4 @@
-// Pure Markdown, fenced-code incremental streaming, and diff rendering helpers.
+// Pure Markdown and fenced-code incremental streaming helpers.
 // Zero top-level DOM references so this module can be unit-tested directly in Node.
 
 export function escHtml(s) {
@@ -9,6 +9,61 @@ export function escHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+// Replaces [label](https://...) markdown links while supporting balanced parentheses inside URLs
+// (e.g. Wikipedia links like Go_(programming_language)) without eating trailing prose parens.
+function replaceMarkdownLinks(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const lb = s.indexOf('[', i);
+    if (lb === -1) {
+      out += s.slice(i);
+      break;
+    }
+    const rb = s.indexOf(']', lb + 1);
+    if (rb === -1 || s[rb + 1] !== '(') {
+      out += s.slice(i, lb + 1);
+      i = lb + 1;
+      continue;
+    }
+    const urlStart = rb + 2;
+    const prefix = s.slice(urlStart, urlStart + 8);
+    if (!prefix.startsWith('https://') && !prefix.startsWith('http://')) {
+      out += s.slice(i, lb + 1);
+      i = lb + 1;
+      continue;
+    }
+    let j = urlStart;
+    let depth = 0;
+    let valid = false;
+    while (j < s.length) {
+      const ch = s[j];
+      if (ch === ' ' || ch === '\t' || ch === '\n') break;
+      if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        if (depth === 0) {
+          valid = true;
+          break;
+        }
+        depth--;
+      }
+      j++;
+    }
+    if (!valid || j === urlStart) {
+      out += s.slice(i, lb + 1);
+      i = lb + 1;
+      continue;
+    }
+    const label = s.slice(lb + 1, rb);
+    const url = s.slice(urlStart, j);
+    out += s.slice(i, lb);
+    out += `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    i = j + 1;
+  }
+  return out;
+}
+
 export function renderInlineMd(raw) {
   let s = escHtml(raw);
   const codeSpans = [];
@@ -16,7 +71,7 @@ export function renderInlineMd(raw) {
     const idx = codeSpans.push(`<code class="inline">${code}</code>`) - 1;
     return `\x00C${idx}\x00`;
   });
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s = replaceMarkdownLinks(s);
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
   s = s.replace(/\x00C(\d+)\x00/g, (_, i) => codeSpans[Number(i)]);
@@ -40,6 +95,64 @@ export function isClosingFence(line, fenceLen) {
 
 export function isPotentialFencePrefix(partial) {
   return partial.length > 0 && /^`+$/.test(partial);
+}
+
+const LIST_ITEM_RE = /^([ \t]*)([-*]|\d+\.)\s+(.*)$/;
+
+function listIndentWidth(ws) {
+  let n = 0;
+  for (let i = 0; i < ws.length; i++) {
+    n += ws[i] === '\t' ? 2 : 1;
+  }
+  return n;
+}
+
+function parseListBlock(lines, startIdx) {
+  const stack = []; // { indent, tag, liOpen }
+  let html = '';
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const m = lines[i].match(LIST_ITEM_RE);
+    if (!m) break;
+    const indent = listIndentWidth(m[1]);
+    const tag = /^\d+\.$/.test(m[2]) ? 'ol' : 'ul';
+    const content = renderInlineMd(m[3]);
+
+    if (stack.length === 0) {
+      html += `<${tag}><li>${content}`;
+      stack.push({ indent, tag, liOpen: true });
+    } else if (indent > stack[stack.length - 1].indent) {
+      html += `<${tag}><li>${content}`;
+      stack.push({ indent, tag, liOpen: true });
+    } else {
+      while (stack.length > 1 && indent < stack[stack.length - 1].indent) {
+        const top = stack.pop();
+        if (top.liOpen) html += '</li>';
+        html += `</${top.tag}>`;
+      }
+      const top = stack[stack.length - 1];
+      if (top.tag !== tag) {
+        if (top.liOpen) html += '</li>';
+        html += `</${top.tag}>`;
+        stack.pop();
+        html += `<${tag}><li>${content}`;
+        stack.push({ indent, tag, liOpen: true });
+      } else {
+        if (top.liOpen) html += '</li>';
+        html += `<li>${content}`;
+        top.liOpen = true;
+      }
+    }
+    i++;
+  }
+
+  while (stack.length > 0) {
+    const top = stack.pop();
+    if (top.liOpen) html += '</li>';
+    html += `</${top.tag}>`;
+  }
+  return { html, nextIdx: i };
 }
 
 export function renderMarkdown(text) {
@@ -88,23 +201,10 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    if (/^\s*[-*]\s+/.test(line)) {
-      const lis = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        lis.push(`<li>${renderInlineMd(lines[i].replace(/^\s*[-*]\s+/, ''))}</li>`);
-        i++;
-      }
-      out.push(`<ul>${lis.join('')}</ul>`);
-      continue;
-    }
-
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const lis = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        lis.push(`<li>${renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
-        i++;
-      }
-      out.push(`<ol>${lis.join('')}</ol>`);
+    if (LIST_ITEM_RE.test(line)) {
+      const { html, nextIdx } = parseListBlock(lines, i);
+      out.push(html);
+      i = nextIdx;
       continue;
     }
 
@@ -131,8 +231,7 @@ export function renderMarkdown(text) {
       !/^---+$/.test(lines[i].trim()) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !LIST_ITEM_RE.test(lines[i]) &&
       !(/^\s*\|.+\|\s*$/.test(lines[i]) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
     ) {
       para.push(renderInlineMd(lines[i]));
@@ -282,13 +381,4 @@ export function flushIncrementalMarkdown(item, refs) {
 
   const tail = text.slice(refs.committedOffset);
   refs.mdTail.innerHTML = tail ? renderMarkdown(tail) : '';
-}
-
-export function renderDiffHtml(diff) {
-  return String(diff).replace(/\n$/, '').split('\n').map((line) => {
-    let cls = 'diff-ctx';
-    if (line.startsWith('+')) cls = 'diff-add';
-    else if (line.startsWith('-')) cls = 'diff-del';
-    return `<div class="diff-line ${cls}">${escHtml(line)}</div>`;
-  }).join('');
 }

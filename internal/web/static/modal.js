@@ -60,6 +60,55 @@ export function openModal({ title, body, warn, input, buttons }) {
   }
 }
 
+let lightboxEl = null;
+
+export function closeLightbox() {
+  if (!lightboxEl) return;
+  state.lightboxOpen = false;
+  lightboxEl.remove();
+  lightboxEl = null;
+}
+
+export function openImageLightbox(src, caption) {
+  if (!src) return;
+  closeLightbox();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'lightbox-backdrop';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+
+  const frame = document.createElement('div');
+  frame.className = 'lightbox-frame';
+
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = caption || 'Image preview';
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'lightbox-close';
+  closeBtn.title = 'Close (Esc)';
+  closeBtn.setAttribute('aria-label', 'Close image preview');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', closeLightbox);
+
+  frame.append(closeBtn, img);
+  if (caption) {
+    const cap = document.createElement('div');
+    cap.className = 'lightbox-cap';
+    cap.textContent = caption;
+    frame.appendChild(cap);
+  }
+  backdrop.appendChild(frame);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeLightbox();
+  });
+
+  document.body.appendChild(backdrop);
+  lightboxEl = backdrop;
+  state.lightboxOpen = true;
+}
+
 export function initModal() {
   el.modalBackdrop.addEventListener('click', (e) => {
     if (e.target === el.modalBackdrop) closeModal();

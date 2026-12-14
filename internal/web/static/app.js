@@ -17,7 +17,7 @@ import {
   updateSendBtn,
 } from './state.js';
 import { escHtml, flushIncrementalMarkdown } from './markdown.js';
-import { closeModal, initModal, openModal } from './modal.js';
+import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
 import {
   addItem,
   applyCompactedStyling,
@@ -34,6 +34,7 @@ import {
   scrollToBottom,
   syncAssistantThought,
   syncAssistantTruncBadge,
+  syncReadOnlyGroups,
   updateBashCardInPlace,
   updateToolCardInPlace,
 } from './transcript.js';
@@ -230,6 +231,7 @@ function applySnapshot(snap) {
       frag.appendChild(rec.node);
     }
     el.transcript.appendChild(frag);
+    syncReadOnlyGroups();
     applyCompactedStyling();
     scrollToBottom(true);
   }
@@ -485,6 +487,10 @@ function initControls() {
     for (const rec of state.items.values()) {
       if (rec.refs) rec.refs.userToggled = false;
     }
+    el.transcript.querySelectorAll('details.ro-group').forEach((g) => {
+      delete g.dataset.userToggled;
+      g.open = state.expandTools;
+    });
     el.transcript.querySelectorAll('details.box-card, .card-compact details').forEach((d) => { d.open = state.expandTools; });
   });
 
@@ -495,6 +501,11 @@ function initControls() {
   el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
 
   document.addEventListener('keydown', (e) => {
+    if (state.lightboxOpen && e.key === 'Escape') {
+      e.preventDefault();
+      closeLightbox();
+      return;
+    }
     if (state.modalOpen && e.key === 'Escape') {
       e.preventDefault();
       closeModal();

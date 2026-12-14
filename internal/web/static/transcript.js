@@ -17,9 +17,12 @@ import {
 import {
   escHtml,
   flushIncrementalMarkdown,
-  renderDiffHtml,
 } from './markdown.js';
-import { openModal } from './modal.js';
+import {
+  countDiffStats,
+  mountDiffViewer,
+} from './diff.js';
+import { openImageLightbox, openModal } from './modal.js';
 
 // --- Scroll & rAF Frame Scheduler ---
 
@@ -322,6 +325,25 @@ function toolStatusHtml(item) {
   return item.isError ? `<span class="st-err">✗</span>` : `<span class="st-ok">✓</span>`;
 }
 
+function toolDiffStatsHtml(item) {
+  if (item.toolDiff) {
+    const { added, removed } = countDiffStats(item.toolDiff);
+    if (added > 0 || removed > 0) {
+      let out = '';
+      if (added > 0) out += `<span class="ds-add">+${added}</span>`;
+      if (removed > 0) out += `<span class="ds-del">-${removed}</span>`;
+      return out;
+    }
+  }
+  if (item.toolDone && !item.isError && item.toolName === 'write' && item.toolMeta) {
+    const m = item.toolMeta.match(/(\d+)\s+lines?/);
+    if (m && Number(m[1]) > 0) {
+      return `<span class="ds-add">+${m[1]}</span>`;
+    }
+  }
+  return '';
+}
+
 function hydrateToolBody(item, refs) {
   if (refs.bodyHydrated) return;
   refs.bodyHydrated = true;
@@ -334,7 +356,7 @@ function hydrateToolBody(item, refs) {
   if (item.toolDiff) {
     const diffWrap = document.createElement('div');
     diffWrap.className = 'diff-pre';
-    diffWrap.innerHTML = renderDiffHtml(item.toolDiff);
+    mountDiffViewer(diffWrap, item.toolDiff);
     refs.body.appendChild(diffWrap);
     refs.bodyKind = 'diff';
   } else if (item.toolOutput) {
@@ -350,6 +372,7 @@ function hydrateToolBody(item, refs) {
 function populateToolCard(wrap, item, refs) {
   const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
   const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
+  const diffStats = toolDiffStatsHtml(item);
 
   const details = document.createElement('details');
   details.className = 'box-card' + (item.isError ? ' err-card' : '') + (item.toolReadOnly ? ' ro-card' : '');
@@ -358,6 +381,7 @@ function populateToolCard(wrap, item, refs) {
     `<summary>${ICON_CHEV}<span class="st-slot">${toolStatusHtml(item)}</span>` +
     `<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>` +
     `<span class="tool-arg" title="${escHtml(item.toolCmd || item.toolArg || '')}">${escHtml(item.toolArg || '')}</span>` +
+    `<span class="diff-stats${diffStats ? '' : ' is-hidden'}">${diffStats}</span>` +
     `<span class="ro-tag${item.toolReadOnly ? '' : ' is-hidden'}" title="Read-only tool">ro</span>` +
     `<span class="meta-tag">${escHtml(toolMetaLabel(item))}</span></summary>`;
 
@@ -373,6 +397,7 @@ function populateToolCard(wrap, item, refs) {
   refs.statusSlot = summary.querySelector('.st-slot');
   refs.nameEl = summary.querySelector('.tool-name');
   refs.argEl = summary.querySelector('.tool-arg');
+  refs.diffStatsEl = summary.querySelector('.diff-stats');
   refs.roTag = summary.querySelector('.ro-tag');
   refs.metaEl = summary.querySelector('.meta-tag');
   refs.outputPre = null;
@@ -415,6 +440,9 @@ export function updateToolCardInPlace(rec) {
   refs.nameEl.textContent = item.toolName || 'tool';
   refs.argEl.textContent = item.toolArg || '';
   refs.argEl.title = item.toolCmd || item.toolArg || '';
+  const diffStats = toolDiffStatsHtml(item);
+  refs.diffStatsEl.innerHTML = diffStats;
+  refs.diffStatsEl.classList.toggle('is-hidden', !diffStats);
   refs.roTag.classList.toggle('is-hidden', !item.toolReadOnly);
   refs.metaEl.textContent = toolMetaLabel(item);
 
@@ -423,6 +451,11 @@ export function updateToolCardInPlace(rec) {
 
   if (!refs.userToggled && (item.toolDiff || item.isError)) {
     refs.details.open = true;
+  }
+
+  const parentGroup = rec.node.closest('details.ro-group');
+  if (parentGroup) {
+    updateReadOnlyGroupSummary(parentGroup);
   }
 
   if (!refs.details.open) {
@@ -628,12 +661,55 @@ export function createCard(item) {
 
   if (item.kind === 'user') {
     wrap.className = 'msg-user';
-    let html = '';
-    if (item.text) html += `<div class="user-text">${escHtml(item.text)}</div>`;
-    if (item.images?.length) {
-      html += `<div class="img-badges">${item.images.map((img) => `<span class="img-badge">${escHtml(img)}</span>`).join('')}</div>`;
+    if (item.text) {
+      const txt = document.createElement('div');
+      txt.className = 'user-text';
+      txt.textContent = item.text;
+      wrap.appendChild(txt);
     }
-    wrap.innerHTML = html;
+    if (item.imageRefs?.length) {
+      const strip = document.createElement('div');
+      strip.className = 'img-thumbs';
+      for (const ref of item.imageRefs) {
+        if (ref.url) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'img-thumb';
+          btn.dataset.lightboxSrc = ref.url;
+          btn.dataset.lightboxCap = ref.label || '';
+          btn.title = ref.label || 'Click to view image';
+
+          const img = document.createElement('img');
+          img.src = ref.url;
+          img.loading = 'lazy';
+          img.alt = ref.label || 'attached image';
+          img.addEventListener('error', () => {
+            const badge = document.createElement('span');
+            badge.className = 'img-badge';
+            badge.textContent = ref.label || 'image';
+            btn.replaceWith(badge);
+          });
+
+          const cap = document.createElement('span');
+          cap.className = 'img-thumb-cap';
+          cap.textContent = ref.label || 'image';
+
+          btn.append(img, cap);
+          strip.appendChild(btn);
+        } else {
+          const badge = document.createElement('span');
+          badge.className = 'img-badge';
+          badge.textContent = ref.label || 'image';
+          strip.appendChild(badge);
+        }
+      }
+      wrap.appendChild(strip);
+    } else if (item.images?.length) {
+      const badges = document.createElement('div');
+      badges.className = 'img-badges';
+      badges.innerHTML = item.images.map((img) => `<span class="img-badge">${escHtml(img)}</span>`).join('');
+      wrap.appendChild(badges);
+    }
   } else if (item.kind === 'assistant') {
     wrap.className = 'msg-assistant';
     wrap.innerHTML =
@@ -718,8 +794,151 @@ export function addItem(item) {
   const rec = createCard(item);
   state.items.set(item.id, rec);
   el.transcript.appendChild(rec.node);
+  if (item.kind === 'tool' && item.toolReadOnly) syncReadOnlyGroups();
   if (item.kind === 'compaction') applyCompactedStyling();
   scheduleFrameFlush(true);
+}
+
+// --- Consecutive Read-Only Tool Stacking ---
+
+function isGroupableReadOnlyCard(node) {
+  const id = node?.dataset?.id;
+  if (!id) return false;
+  const rec = state.items.get(id);
+  return Boolean(rec && rec.item.kind === 'tool' && rec.item.toolReadOnly);
+}
+
+function createReadOnlyGroup() {
+  const grp = document.createElement('details');
+  grp.className = 'ro-group';
+  grp.open = state.expandTools;
+  grp.innerHTML =
+    `<summary>${ICON_CHEV}<span class="st-slot"></span>` +
+    `<span class="ro-group-title"></span>` +
+    `<span class="meta-tag ro-group-meta"></span></summary>` +
+    `<div class="ro-group-body"></div>`;
+  const summary = grp.firstElementChild;
+  summary.addEventListener('click', () => { grp.dataset.userToggled = '1'; });
+  summary.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') grp.dataset.userToggled = '1';
+  });
+  return grp;
+}
+
+export function updateReadOnlyGroupSummary(grp) {
+  const body = grp.querySelector(':scope > .ro-group-body');
+  if (!body) return;
+  let total = 0;
+  let reads = 0;
+  let others = 0;
+  let running = 0;
+  let errors = 0;
+  let allCompacted = true;
+
+  for (const child of body.children) {
+    const rec = state.items.get(child.dataset?.id);
+    if (!rec) continue;
+    total++;
+    if (rec.item.toolName === 'read') reads++;
+    else others++;
+    if (!rec.item.toolDone) running++;
+    if (rec.item.isError) errors++;
+    if (!child.classList.contains('is-compacted')) allCompacted = false;
+  }
+
+  const parts = [];
+  if (reads > 0) parts.push(`${reads} ${reads === 1 ? 'file' : 'files'}`);
+  if (others > 0) parts.push(`${others} ${others === 1 ? 'check' : 'checks'}`);
+  const verb = running > 0 ? 'Exploring' : 'Explored';
+  const titleText = parts.length ? `${verb} ${parts.join(' · ')}` : `${verb} ${total} steps`;
+
+  const statusSlot = grp.querySelector(':scope > summary .st-slot');
+  const titleEl = grp.querySelector(':scope > summary .ro-group-title');
+  const metaEl = grp.querySelector(':scope > summary .ro-group-meta');
+
+  if (running > 0) {
+    statusSlot.innerHTML = '<span class="spin"></span>';
+    metaEl.textContent = `${total - running}/${total}`;
+  } else if (errors > 0) {
+    statusSlot.innerHTML = '<span class="st-err">✗</span>';
+    metaEl.textContent = `${errors} error${errors > 1 ? 's' : ''} · ${total} calls`;
+  } else {
+    statusSlot.innerHTML = '<span class="st-ok">✓</span>';
+    metaEl.textContent = `${total} calls`;
+  }
+  titleEl.textContent = titleText;
+  grp.classList.toggle('err-group', errors > 0);
+  grp.classList.toggle('is-compacted', total > 0 && allCompacted);
+
+  if (!grp.dataset.userToggled && errors > 0) {
+    grp.open = true;
+  }
+}
+
+export function syncReadOnlyGroups() {
+  const children = [...el.transcript.children];
+  let i = 0;
+  while (i < children.length) {
+    const child = children[i];
+    const isGrp = child.classList?.contains('ro-group');
+    if (!isGrp && !isGroupableReadOnlyCard(child)) {
+      i++;
+      continue;
+    }
+
+    // Collect maximal contiguous run of read-only tool cards and existing ro-groups.
+    let j = i;
+    const runNodes = [];
+    let existingGrp = null;
+    while (j < children.length) {
+      const cur = children[j];
+      if (cur.classList?.contains('ro-group')) {
+        if (!existingGrp) existingGrp = cur;
+        const body = cur.querySelector(':scope > .ro-group-body');
+        if (body) {
+          for (const inner of [...body.children]) {
+            if (isGroupableReadOnlyCard(inner)) runNodes.push(inner);
+          }
+        }
+        j++;
+      } else if (isGroupableReadOnlyCard(cur)) {
+        runNodes.push(cur);
+        j++;
+      } else {
+        break;
+      }
+    }
+
+    if (runNodes.length < 2) {
+      // Unwrap singleton group if any.
+      if (existingGrp) {
+        for (const n of runNodes) el.transcript.insertBefore(n, existingGrp);
+        existingGrp.remove();
+      }
+      i = j;
+      continue;
+    }
+
+    const targetGrp = existingGrp || createReadOnlyGroup();
+    const anchor = children[i];
+    if (targetGrp !== anchor) {
+      el.transcript.insertBefore(targetGrp, anchor);
+    }
+    const targetBody = targetGrp.querySelector(':scope > .ro-group-body');
+    for (const n of runNodes) {
+      if (n.parentNode !== targetBody) {
+        targetBody.appendChild(n);
+      }
+    }
+    // Remove any secondary merged groups in the run.
+    for (let k = i; k < j; k++) {
+      if (children[k] !== targetGrp && children[k].classList?.contains('ro-group')) {
+        children[k].remove();
+      }
+    }
+    updateReadOnlyGroupSummary(targetGrp);
+    i = j;
+  }
 }
 
 // --- Windowed History & Compaction Styling ---
@@ -727,6 +946,16 @@ export function addItem(item) {
 export function allTranscriptItems() {
   const out = [...state.olderItems];
   for (const child of el.transcript.children) {
+    if (child.classList?.contains('ro-group')) {
+      const body = child.querySelector(':scope > .ro-group-body');
+      if (body) {
+        for (const inner of body.children) {
+          const rec = state.items.get(inner.dataset?.id);
+          if (rec) out.push(rec.item);
+        }
+      }
+      continue;
+    }
     const id = child.dataset?.id;
     if (!id) continue;
     const rec = state.items.get(id);
@@ -748,6 +977,7 @@ export function applyCompactedStyling() {
     for (const rec of state.items.values()) {
       rec.node.classList.remove('is-compacted');
     }
+    el.transcript.querySelectorAll('details.ro-group').forEach((g) => g.classList.remove('is-compacted'));
     return;
   }
   const comp = all[lastCompactIdx];
@@ -767,6 +997,7 @@ export function applyCompactedStyling() {
   for (const [id, rec] of state.items) {
     rec.node.classList.toggle('is-compacted', compactedIds.has(id));
   }
+  el.transcript.querySelectorAll('details.ro-group').forEach((g) => updateReadOnlyGroupSummary(g));
 }
 
 export function renderOlderBanner() {
@@ -814,6 +1045,7 @@ export function loadOlderBatch() {
     el.transcript.prepend(frag);
   }
   renderOlderBanner();
+  syncReadOnlyGroups();
   applyCompactedStyling();
 
   el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
@@ -840,6 +1072,7 @@ export function revealItemById(itemId) {
     el.transcript.prepend(frag);
   }
   renderOlderBanner();
+  syncReadOnlyGroups();
   applyCompactedStyling();
   el.viewport.scrollTop = prevTop + (el.viewport.scrollHeight - prevHeight);
   return state.items.get(itemId) || null;
@@ -858,6 +1091,11 @@ export function initTranscriptEvents() {
   });
 
   el.transcript.addEventListener('click', (e) => {
+    const thumb = e.target.closest('button.img-thumb[data-lightbox-src]');
+    if (thumb) {
+      openImageLightbox(thumb.dataset.lightboxSrc, thumb.dataset.lightboxCap || '');
+      return;
+    }
     const copyBtn = e.target.closest('button[data-copy]');
     if (copyBtn) {
       const code = copyBtn.closest('.code-wrap')?.querySelector('pre code')?.textContent || '';

@@ -1,9 +1,85 @@
-// In-transcript search (Ctrl+F) and entry-ID navigation.
+// In-transcript search (Ctrl+F), CSS Custom Highlight API word highlighting, and entry-ID navigation.
 
 import { el, state } from './state.js';
 import { allTranscriptItems, revealItemById } from './transcript.js';
 
+const supportsCustomHighlight =
+  typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
+const MAX_HIGHLIGHT_RANGES = 2000;
+
+function clearTextHighlights() {
+  if (!supportsCustomHighlight) return;
+  CSS.highlights.delete('find-all');
+  CSS.highlights.delete('find-active');
+}
+
+function isSkippableTextNode(node) {
+  const parent = node.parentElement;
+  if (!parent) return true;
+  if (parent.closest('.card-actions, .copy-btn, .diff-more-btn, .trunc-badge')) return true;
+  return false;
+}
+
+function collectRangesInNode(root, lowerQuery, out, limit) {
+  if (!root || !lowerQuery || out.length >= limit) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const qLen = lowerQuery.length;
+  let textNode;
+  while ((textNode = walker.nextNode())) {
+    if (out.length >= limit) break;
+    if (isSkippableTextNode(textNode)) continue;
+    const raw = textNode.nodeValue;
+    if (!raw || raw.length < qLen) continue;
+    const lower = raw.toLowerCase();
+    let idx = lower.indexOf(lowerQuery);
+    while (idx !== -1 && out.length < limit) {
+      const r = document.createRange();
+      r.setStart(textNode, idx);
+      r.setEnd(textNode, idx + qLen);
+      out.push(r);
+      idx = lower.indexOf(lowerQuery, idx + qLen);
+    }
+  }
+}
+
+function scrollRangeIntoView(range) {
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) return false;
+  const vpRect = el.viewport.getBoundingClientRect();
+  const targetTop = el.viewport.scrollTop + (rect.top - vpRect.top) - vpRect.height / 2 + rect.height / 2;
+  el.viewport.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  return true;
+}
+
+function applyTextHighlights(activeRec) {
+  if (!supportsCustomHighlight) return;
+  clearTextHighlights();
+  const q = state.find.query;
+  if (!q) return;
+
+  const allRanges = [];
+  for (const m of state.find.matches) {
+    const rec = state.items.get(m.id);
+    if (!rec) continue;
+    collectRangesInNode(rec.node, q, allRanges, MAX_HIGHLIGHT_RANGES);
+    if (allRanges.length >= MAX_HIGHLIGHT_RANGES) break;
+  }
+  if (allRanges.length > 0) {
+    CSS.highlights.set('find-all', new Highlight(...allRanges));
+  }
+
+  if (activeRec) {
+    const activeRanges = [];
+    collectRangesInNode(activeRec.node, q, activeRanges, 200);
+    if (activeRanges.length > 0) {
+      CSS.highlights.set('find-active', new Highlight(...activeRanges));
+      scrollRangeIntoView(activeRanges[0]);
+    }
+  }
+}
+
 export function clearSearchFocus() {
+  clearTextHighlights();
   if (state.focusedNode) {
     state.focusedNode.classList.remove('search-focus');
     state.focusedNode = null;
@@ -13,6 +89,11 @@ export function clearSearchFocus() {
 export function focusRecord(rec, opts = {}) {
   if (!rec) return;
   clearSearchFocus();
+
+  const parentGroup = rec.node.closest('details.ro-group');
+  if (parentGroup) {
+    parentGroup.open = true;
+  }
   if (opts.openThought && rec.refs.thoughtWrap) {
     rec.refs.thoughtWrap.open = true;
   }
@@ -23,10 +104,20 @@ export function focusRecord(rec, opts = {}) {
     const det = rec.node.querySelector('details');
     if (det) det.open = true;
   }
+
   rec.node.classList.add('card-host', 'search-focus');
   state.focusedNode = rec.node;
   state.followTail = false;
   rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+  // Wait one frame so lazily hydrated <details> bodies mount before measuring exact text ranges.
+  if (opts.highlight && supportsCustomHighlight) {
+    requestAnimationFrame(() => {
+      if (state.find.open && state.focusedNode === rec.node) {
+        applyTextHighlights(rec);
+      }
+    });
+  }
 }
 
 export function focusEntryById(entryId) {
@@ -113,7 +204,11 @@ export function runFind(jump = true) {
   }
   state.find.index = state.find.matches.length - 1;
   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
-  if (jump) jumpToFindMatch();
+  if (jump) {
+    jumpToFindMatch();
+  } else {
+    applyTextHighlights(null);
+  }
 }
 
 function jumpToFindMatch() {
@@ -121,7 +216,7 @@ function jumpToFindMatch() {
   if (!m) return;
   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
   const rec = revealItemById(m.id);
-  focusRecord(rec, m.opts);
+  focusRecord(rec, { ...m.opts, highlight: true });
 }
 
 export function stepFind(delta) {

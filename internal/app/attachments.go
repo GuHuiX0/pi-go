@@ -1,6 +1,8 @@
 package app
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -199,27 +201,92 @@ func InlineImageLabelsFromContent(c *genai.Content) []string {
 	return out
 }
 
-// InlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
+// ImageAttachmentRef pairs a display label with its content-addressed SHA-256 digest and metadata.
+type ImageAttachmentRef struct {
+	Label    string
+	SHA256   string
+	MIMEType string
+	Size     int
+}
+
+// InlineImageRefsFromContent extracts structured image refs (including SHA-256 hashes) from c.
+// Optional labels override default "image (...)" captions in positional order.
+func InlineImageRefsFromContent(c *genai.Content, labels []string) []ImageAttachmentRef {
+	if c == nil {
+		return nil
+	}
+	var out []ImageAttachmentRef
+	imgIdx := 0
+	for _, p := range c.Parts {
+		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
+			continue
+		}
+		mime := p.InlineData.MIMEType
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		label := fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data))))
+		if imgIdx < len(labels) && labels[imgIdx] != "" {
+			label = labels[imgIdx]
+		}
+		sum := sha256.Sum256(p.InlineData.Data)
+		out = append(out, ImageAttachmentRef{
+			Label:    label,
+			SHA256:   hex.EncodeToString(sum[:]),
+			MIMEType: mime,
+			Size:     len(p.InlineData.Data),
+		})
+		imgIdx++
+	}
+	return out
+}
+
+// InlineImageRefsFromEntry extracts structured image refs from both hydrated InlineData
 // parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
-func InlineImageLabelsFromEntry(e session.Entry) []string {
+func InlineImageRefsFromEntry(e session.Entry) []ImageAttachmentRef {
 	if e.Content == nil {
 		return nil
 	}
-	var out []string
+	var out []ImageAttachmentRef
 	for i, p := range e.Content.Parts {
-		if p != nil && p.InlineData != nil {
+		if p != nil && p.InlineData != nil && len(p.InlineData.Data) > 0 {
 			mime := p.InlineData.MIMEType
 			if mime == "" {
 				mime = "application/octet-stream"
 			}
-			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))))
+			sum := sha256.Sum256(p.InlineData.Data)
+			out = append(out, ImageAttachmentRef{
+				Label:    fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(len(p.InlineData.Data)))),
+				SHA256:   hex.EncodeToString(sum[:]),
+				MIMEType: mime,
+				Size:     len(p.InlineData.Data),
+			})
 		} else if ref, ok := e.BlobRefs[i]; ok {
 			mime := ref.MIMEType
 			if mime == "" {
 				mime = "application/octet-stream"
 			}
-			out = append(out, fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(ref.Size))))
+			out = append(out, ImageAttachmentRef{
+				Label:    fmt.Sprintf("image (%s, %s)", mime, fsutil.FormatSize(int64(ref.Size))),
+				SHA256:   ref.SHA256,
+				MIMEType: mime,
+				Size:     ref.Size,
+			})
 		}
+	}
+	return out
+}
+
+// InlineImageLabelsFromEntry extracts image attachment badges from both hydrated InlineData
+// parts and lazily unhydrated session BlobRefs without forcing disk reads on /resume.
+func InlineImageLabelsFromEntry(e session.Entry) []string {
+	refs := InlineImageRefsFromEntry(e)
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, len(refs))
+	for i, r := range refs {
+		out[i] = r.Label
 	}
 	return out
 }

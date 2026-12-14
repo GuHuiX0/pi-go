@@ -1403,6 +1403,7 @@ func TestWebStaticETagAndNotModified(t *testing.T) {
 		"/static/app.js",
 		"/static/state.js",
 		"/static/markdown.js",
+		"/static/diff.js",
 		"/static/modal.js",
 		"/static/transcript.js",
 		"/static/find.js",
@@ -1647,5 +1648,138 @@ func TestWebExclusiveSessionOpSerializesConcurrentInput(t *testing.T) {
 	srv.mu.Unlock()
 	if stillSwitching {
 		t.Fatalf("expected s.switching to be released after failed op")
+	}
+}
+
+func TestWebImageBlobEndpointAndSecurity(t *testing.T) {
+	dir := t.TempDir()
+	sessDir := filepath.Join(dir, "sessions")
+
+	store, err := session.New(dir, sessDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngData := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	content := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			genai.NewPartFromText("check this image"),
+			genai.NewPartFromBytes(pngData, "image/png"),
+		},
+	}
+	if _, err := store.AppendContent(content, "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt := agent.NewRuntime(agent.Config{
+		Stream:     noopStream,
+		Tools:      tool.DefaultRegistry(dir, ""),
+		Store:      reopened,
+		CWD:        dir,
+		SessionDir: sessDir,
+		Model:      "gemini-2.5-pro",
+	})
+
+	const tok = "blob-tok"
+	srv := NewServer(rt, tok, "", nil)
+	defer srv.Stop()
+
+	// 1. Snapshot includes structured ImageRefs with authenticated /api/blobs/<sha256> URL.
+	srv.mu.Lock()
+	snap := srv.buildSnapshotLocked()
+	srv.mu.Unlock()
+	if len(snap.Items) != 1 || len(snap.Items[0].ImageRefs) != 1 {
+		t.Fatalf("expected 1 user item with 1 imageRef, got %+v", snap.Items)
+	}
+	ref := snap.Items[0].ImageRefs[0]
+	if !session.IsValidSHA256Hex(ref.SHA256) || ref.URL != "/api/blobs/"+ref.SHA256 {
+		t.Fatalf("unexpected imageRef: %+v", ref)
+	}
+
+	// 2. Unauthenticated GET /api/blobs/<hash> is rejected with 401.
+	rec401 := httptest.NewRecorder()
+	srv.ServeHTTP(rec401, httptest.NewRequest(http.MethodGet, ref.URL, nil))
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", rec401.Code)
+	}
+
+	// 3. Authenticated GET /api/blobs/<hash> serves the PNG with strict security/cache headers.
+	rec200 := httptest.NewRecorder()
+	req200 := httptest.NewRequest(http.MethodGet, ref.URL, nil)
+	req200.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec200, req200)
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("expected 200 for persisted blob, got %d", rec200.Code)
+	}
+	if ct := rec200.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("expected Content-Type image/png, got %q", ct)
+	}
+	if csp := rec200.Header().Get("Content-Security-Policy"); csp != "default-src 'none'" {
+		t.Fatalf("expected strict CSP on blob response, got %q", csp)
+	}
+	if !bytes.Equal(rec200.Body.Bytes(), pngData) {
+		t.Fatalf("blob bytes mismatch")
+	}
+
+	// 4. Invalid hash returns 400; missing valid hash returns 404.
+	rec400 := httptest.NewRecorder()
+	req400 := httptest.NewRequest(http.MethodGet, "/api/blobs/not-a-valid-hash", nil)
+	req400.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec400, req400)
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid blob hash, got %d", rec400.Code)
+	}
+
+	missingHash := strings.Repeat("a", 64)
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest(http.MethodGet, "/api/blobs/"+missingHash, nil)
+	req404.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown blob hash, got %d", rec404.Code)
+	}
+
+	// 5. Non-raster payloads (e.g. SVG/HTML placed in blobs dir) must be blocked with 415.
+	svgHash := strings.Repeat("b", 64)
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+	if err := os.WriteFile(filepath.Join(sessDir, "blobs", svgHash), svgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec415 := httptest.NewRecorder()
+	req415 := httptest.NewRequest(http.MethodGet, "/api/blobs/"+svgHash, nil)
+	req415.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec415, req415)
+	if rec415.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for SVG payload, got %d", rec415.Code)
+	}
+
+	// 6. Ephemeral (--no-session) memory store still serves uploaded images via memory fallback.
+	memStore := session.NewMemory(dir)
+	_, _ = memStore.AppendContent(content, "", "", nil)
+	memRT := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     memStore,
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+	memSrv := NewServer(memRT, tok, "", nil)
+	defer memSrv.Stop()
+	recMem := httptest.NewRecorder()
+	reqMem := httptest.NewRequest(http.MethodGet, ref.URL, nil)
+	reqMem.Header.Set("Authorization", "Bearer "+tok)
+	memSrv.ServeHTTP(recMem, reqMem)
+	if recMem.Code != http.StatusOK || !bytes.Equal(recMem.Body.Bytes(), pngData) {
+		t.Fatalf("expected 200 from ephemeral memory blob fallback, got code=%d", recMem.Code)
 	}
 }

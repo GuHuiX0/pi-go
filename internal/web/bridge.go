@@ -21,7 +21,7 @@ import (
 type preparedInput struct {
 	parsed      app.ParsedInput
 	content     *genai.Content
-	imgLabels   []string
+	imgRefs     []app.ImageAttachmentRef
 	warnings    []string
 	uploadNames []string
 }
@@ -34,7 +34,9 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
 	}
 	prep := preparedInput{parsed: parsed}
 	if parsed.Kind == app.InputPrompt {
-		prep.content, prep.imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
+		var imgLabels []string
+		prep.content, imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
+		prep.imgRefs = app.InlineImageRefsFromContent(prep.content, imgLabels)
 		for i, u := range uploads {
 			name := strings.TrimSpace(u.Name)
 			if name == "" {
@@ -152,7 +154,8 @@ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 	}
-	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgLabels); item != nil {
+	s.cacheContentBlobsLocked(prep.content)
+	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgRefs); item != nil {
 		s.broadcastLocked("item_add", map[string]any{"item": *item})
 	}
 	content := prep.content
@@ -293,10 +296,15 @@ func (s *Server) applyAgentEventLocked(ev agent.Event) {
 		s.broadcastLocked("stats", statsDTOFromRuntime(s.rt))
 
 	case agent.EventSteeringInjected:
+		var labels []string
 		if len(s.queuedSteering) > 0 {
+			for _, ref := range s.queuedSteering[0].imgRefs {
+				labels = append(labels, ref.Label)
+			}
 			s.queuedSteering = s.queuedSteering[1:]
 		}
-		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageLabelsFromContent(ev.Content)); item != nil {
+		s.cacheContentBlobsLocked(ev.Content)
+		if item := s.transcript.appendUser(ev.EntryID, llm.ContentText(ev.Content), app.InlineImageRefsFromContent(ev.Content, labels)); item != nil {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 		s.broadcastLocked("run_state", s.buildRunStateLocked())

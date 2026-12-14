@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/genai"
+
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
 	"pi-go/internal/llm"
@@ -33,6 +36,7 @@ const (
 
 	tokenCookiePrefix = "pi_token"
 	maxInputBodyBytes = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
+	maxMemBlobs       = 24       // Bounded in-memory fallback for ephemeral/just-submitted images
 )
 
 // Options configures the local WebUI server.
@@ -151,6 +155,8 @@ type Server struct {
 	queuedFollowUps []preparedInput
 
 	broker       *sseBroker
+	memBlobs     map[string][]byte
+	memBlobOrder []string
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -189,6 +195,7 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
 	mux.HandleFunc("POST /api/config", s.withAPIAuth(s.handleConfig))
 	mux.HandleFunc("GET /api/files", s.withAPIAuth(s.handleFiles))
+	mux.HandleFunc("GET /api/blobs/{sha256}", s.withAPIAuth(s.handleBlob))
 	s.mux = mux
 	return s
 }
@@ -1149,6 +1156,110 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	files := s.fileCache.Match(s.rt.CWD(), q, 24)
 	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) cacheContentBlobsLocked(c *genai.Content) {
+	if c == nil {
+		return
+	}
+	for _, p := range c.Parts {
+		if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
+			continue
+		}
+		if _, ok := app.NormalizeImageMIME(p.InlineData.MIMEType); !ok {
+			continue
+		}
+		sum := sha256.Sum256(p.InlineData.Data)
+		hash := hex.EncodeToString(sum[:])
+		if s.memBlobs == nil {
+			s.memBlobs = make(map[string][]byte)
+		}
+		if _, exists := s.memBlobs[hash]; exists {
+			continue
+		}
+		if len(s.memBlobOrder) >= maxMemBlobs {
+			evict := s.memBlobOrder[0]
+			s.memBlobOrder = s.memBlobOrder[1:]
+			delete(s.memBlobs, evict)
+		}
+		s.memBlobs[hash] = p.InlineData.Data
+		s.memBlobOrder = append(s.memBlobOrder, hash)
+	}
+}
+
+func (s *Server) lookupMemBlob(hash string) []byte {
+	s.mu.Lock()
+	if data, ok := s.memBlobs[hash]; ok {
+		s.mu.Unlock()
+		return data
+	}
+	store := s.rt.Store()
+	s.mu.Unlock()
+
+	if store == nil {
+		return nil
+	}
+	var found []byte
+	store.ForEachEntry(func(e session.Entry) bool {
+		if e.Content == nil {
+			return true
+		}
+		for _, p := range e.Content.Parts {
+			if p == nil || p.InlineData == nil || len(p.InlineData.Data) == 0 {
+				continue
+			}
+			sum := sha256.Sum256(p.InlineData.Data)
+			if hex.EncodeToString(sum[:]) == hash {
+				found = p.InlineData.Data
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func detectSafeImageMIME(data []byte) (string, bool) {
+	if len(data) == 0 {
+		return "", false
+	}
+	detected := http.DetectContentType(data)
+	return app.NormalizeImageMIME(detected)
+}
+
+func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
+	hash := strings.TrimSpace(r.PathValue("sha256"))
+	if !session.IsValidSHA256Hex(hash) {
+		http.Error(w, "invalid blob hash", http.StatusBadRequest)
+		return
+	}
+
+	var data []byte
+	if s.rt.Store().FilePath() != "" {
+		if diskData, err := session.ReadBlob(s.rt.CWD(), s.rt.SessionDir(), hash); err == nil {
+			data = diskData
+		}
+	}
+	if len(data) == 0 {
+		data = s.lookupMemBlob(hash)
+	}
+	if len(data) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+
+	mimeType, ok := detectSafeImageMIME(data)
+	if !ok {
+		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
