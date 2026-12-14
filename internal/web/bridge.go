@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -384,18 +383,7 @@ func (s *Server) finishRunLocked(err error) {
 }
 
 func (s *Server) queueAssistantDeltaLocked(id, kind, delta string) {
-	if delta == "" || len(s.subs) == 0 {
-		return
-	}
-	if s.pendingDelta.buf.Len() > 0 && (s.pendingDelta.id != id || s.pendingDelta.kind != kind) {
-		s.flushPendingDeltaLocked()
-	}
-	s.pendingDelta.id = id
-	s.pendingDelta.kind = kind
-	s.pendingDelta.buf.WriteString(delta)
-	if s.pendingDelta.timer == nil {
-		s.pendingDelta.timer = time.AfterFunc(deltaCoalesceWindow, s.flushPendingDelta)
-	}
+	s.broker.queueDeltaLocked(id, kind, delta, s.flushPendingDelta)
 }
 
 func (s *Server) flushPendingDelta() {
@@ -403,81 +391,15 @@ func (s *Server) flushPendingDelta() {
 	defer s.mu.Unlock()
 	select {
 	case <-s.shutdownCh:
-		s.stopPendingDeltaLocked()
+		s.broker.stopPendingDeltaLocked()
 		return
 	default:
 	}
-	s.flushPendingDeltaLocked()
-}
-
-func (s *Server) stopPendingDeltaLocked() {
-	if s.pendingDelta.timer != nil {
-		s.pendingDelta.timer.Stop()
-		s.pendingDelta.timer = nil
-	}
-	s.pendingDelta.id = ""
-	s.pendingDelta.kind = ""
-	s.pendingDelta.buf.Reset()
-}
-
-func (s *Server) flushPendingDeltaLocked() {
-	if s.pendingDelta.timer != nil {
-		s.pendingDelta.timer.Stop()
-		s.pendingDelta.timer = nil
-	}
-	if s.pendingDelta.buf.Len() == 0 {
-		s.pendingDelta.id = ""
-		s.pendingDelta.kind = ""
-		return
-	}
-	id := s.pendingDelta.id
-	kind := s.pendingDelta.kind
-	delta := s.pendingDelta.buf.String()
-	s.pendingDelta.id = ""
-	s.pendingDelta.kind = ""
-	s.pendingDelta.buf.Reset()
-
-	if len(s.subs) == 0 {
-		return
-	}
-	data, err := json.Marshal(map[string]any{
-		"id":    id,
-		"kind":  kind,
-		"delta": delta,
-	})
-	if err != nil {
-		return
-	}
-	s.broadcastRawLocked("assistant_delta", data)
+	s.broker.flushDeltaLocked()
 }
 
 func (s *Server) broadcastLocked(event string, payload any) {
-	s.flushPendingDeltaLocked()
-	if len(s.subs) == 0 {
-		return
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	s.broadcastRawLocked(event, data)
-}
-
-func (s *Server) broadcastRawLocked(event string, data []byte) {
-	if len(s.subs) == 0 {
-		return
-	}
-	msg := sseMessage{event: event, data: data}
-	for sub := range s.subs {
-		select {
-		case sub.ch <- msg:
-		default:
-			// Slow subscriber: drop cleanly so agent execution is never blocked;
-			// EventSource will reconnect and receive a fresh atomic snapshot.
-			close(sub.ch)
-			delete(s.subs, sub)
-		}
-	}
+	s.broker.broadcastLocked(event, payload)
 }
 
 func (s *Server) buildRunStateLocked() RunStateDTO {

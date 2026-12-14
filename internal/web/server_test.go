@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"iter"
 	"mime/multipart"
@@ -1398,7 +1399,17 @@ func TestWebStaticETagAndNotModified(t *testing.T) {
 	srv := NewServer(rt, tok, "", nil)
 	defer srv.Stop()
 
-	for _, path := range []string{"/static/app.js", "/static/app.css"} {
+	for _, path := range []string{
+		"/static/app.js",
+		"/static/state.js",
+		"/static/markdown.js",
+		"/static/modal.js",
+		"/static/transcript.js",
+		"/static/find.js",
+		"/static/sidebar.js",
+		"/static/composer.js",
+		"/static/app.css",
+	} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -1564,5 +1575,77 @@ func TestWebAssistantDeltaCoalescingAndOrder(t *testing.T) {
 	}
 	if deltaFrames >= 48 {
 		t.Fatalf("expected 48 rapid deltas to coalesce into fewer SSE frames, got %d", deltaFrames)
+	}
+}
+
+func TestWebExclusiveSessionOpSerializesConcurrentInput(t *testing.T) {
+	dir := t.TempDir()
+	rt := agent.NewRuntime(agent.Config{
+		Stream:    noopStream,
+		Tools:     tool.DefaultRegistry(dir, ""),
+		Store:     session.NewMemory(dir),
+		CWD:       dir,
+		Model:     "gemini-2.5-pro",
+		NoSession: true,
+	})
+
+	const tok = "excl-tok"
+	srv := NewServer(rt, tok, "", nil)
+	defer srv.Stop()
+
+	opEntered := make(chan struct{})
+	releaseOp := make(chan struct{})
+	opDone := make(chan error, 1)
+
+	go func() {
+		_, err := srv.runExclusiveSessionOp("busy", func() (int, []sessionOpFollowup, error) {
+			close(opEntered)
+			<-releaseOp
+			return http.StatusOK, nil, nil
+		})
+		opDone <- err
+	}()
+
+	<-opEntered
+
+	// While exclusive op is active, /api/input must report busy (cannot race ahead of snapshot).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/input", strings.NewReader(`{"text":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 JSON busy response, got %d", rec.Code)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out["status"] != "busy" {
+		t.Fatalf("expected status=busy while exclusive session op is in progress, got %+v", out)
+	}
+
+	// Releasing op must broadcast snapshot, clear s.switching, and accept subsequent input cleanly.
+	close(releaseOp)
+	if err := <-opDone; err != nil {
+		t.Fatalf("runExclusiveSessionOp failed: %v", err)
+	}
+	srv.mu.Lock()
+	stillSwitching := srv.switching
+	srv.mu.Unlock()
+	if stillSwitching {
+		t.Fatalf("expected s.switching to be false after runExclusiveSessionOp completes")
+	}
+
+	// Error path must also release s.switching via defer.
+	code, err := srv.runExclusiveSessionOp("busy", func() (int, []sessionOpFollowup, error) {
+		return http.StatusBadRequest, nil, errors.New("boom")
+	})
+	if code != http.StatusBadRequest || err == nil {
+		t.Fatalf("expected 400 boom, got code=%d err=%v", code, err)
+	}
+	srv.mu.Lock()
+	stillSwitching = srv.switching
+	srv.mu.Unlock()
+	if stillSwitching {
+		t.Fatalf("expected s.switching to be released after failed op")
 	}
 }

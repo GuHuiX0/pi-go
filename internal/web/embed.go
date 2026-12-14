@@ -24,23 +24,34 @@ var (
 
 func loadStaticAssets() map[string]staticAsset {
 	staticAssetsOnce.Do(func() {
-		specs := []struct {
-			name        string
-			contentType string
-		}{
-			{name: "app.css", contentType: "text/css; charset=utf-8"},
-			{name: "app.js", contentType: "text/javascript; charset=utf-8"},
+		entries, err := staticFS.ReadDir("static")
+		if err != nil {
+			staticAssets = map[string]staticAsset{}
+			return
 		}
-		staticAssets = make(map[string]staticAsset, len(specs))
-		for _, sp := range specs {
-			data, err := staticFS.ReadFile("static/" + sp.name)
-			if err != nil {
+		staticAssets = make(map[string]staticAsset, len(entries))
+		for _, de := range entries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			var contentType string
+			switch {
+			case strings.HasSuffix(name, ".css"):
+				contentType = "text/css; charset=utf-8"
+			case strings.HasSuffix(name, ".js"):
+				contentType = "text/javascript; charset=utf-8"
+			default:
+				continue
+			}
+			data, rerr := staticFS.ReadFile("static/" + name)
+			if rerr != nil {
 				continue
 			}
 			sum := sha256.Sum256(data)
-			staticAssets[sp.name] = staticAsset{
+			staticAssets[name] = staticAsset{
 				data:        data,
-				contentType: sp.contentType,
+				contentType: contentType,
 				etag:        `"` + hex.EncodeToString(sum[:16]) + `"`,
 			}
 		}

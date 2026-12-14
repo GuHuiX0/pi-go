@@ -31,11 +31,8 @@ const (
 	// `pi` instances in different directories never collide.
 	DefaultAddr = "127.0.0.1:0"
 
-	tokenCookiePrefix   = "pi_token"
-	maxInputBodyBytes   = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
-	sseSubscriberBuffer = 1024
-	sseKeepalivePeriod  = 20 * time.Second
-	deltaCoalesceWindow = 16 * time.Millisecond
+	tokenCookiePrefix = "pi_token"
+	maxInputBodyBytes = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
 )
 
 // Options configures the local WebUI server.
@@ -129,22 +126,6 @@ type SessionSearchResultDTO struct {
 	HitCount int                     `json:"hitCount"`
 }
 
-type sseMessage struct {
-	event string
-	data  []byte
-}
-
-type subscriber struct {
-	ch chan sseMessage
-}
-
-type pendingAssistantDelta struct {
-	id    string
-	kind  string
-	buf   strings.Builder
-	timer *time.Timer
-}
-
 // Server serves the embedded WebUI, REST actions, and live SSE event stream over a shared agent.Runtime.
 type Server struct {
 	rt           *agent.Runtime
@@ -169,8 +150,7 @@ type Server struct {
 	queuedSteering  []preparedInput
 	queuedFollowUps []preparedInput
 
-	subs         map[*subscriber]struct{}
-	pendingDelta pendingAssistantDelta
+	broker       *sseBroker
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -186,7 +166,7 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 		allowedHosts: allowedHosts,
 		cookieName:   cookieName,
 		onQuit:       onQuit,
-		subs:         make(map[*subscriber]struct{}),
+		broker:       newSSEBroker(),
 		shutdownCh:   make(chan struct{}),
 	}
 	s.transcript.loadFromStore(rt, rt.Store())
@@ -256,11 +236,7 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	cancel := s.cancelRun
 	done := s.runDone
-	s.stopPendingDeltaLocked()
-	for sub := range s.subs {
-		close(sub.ch)
-		delete(s.subs, sub)
-	}
+	s.broker.closeAllLocked()
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -546,10 +522,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	sub := &subscriber{ch: make(chan sseMessage, sseSubscriberBuffer)}
-
-	// Register subscriber and capture a detached snapshot atomically under s.mu,
-	// then marshal the snapshot outside the lock so big histories don't stall live runs.
+	// Register subscriber (flushing any pending coalesced deltas first) and capture a detached
+	// snapshot atomically under s.mu, then marshal outside the lock so big histories don't stall live runs.
 	s.mu.Lock()
 	select {
 	case <-s.shutdownCh:
@@ -557,19 +531,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
-	// Flush any pending coalesced deltas to existing subscribers BEFORE registering the new
-	// subscriber so the newcomer's atomic snapshot never duplicates an already-included delta.
-	s.flushPendingDeltaLocked()
-	s.subs[sub] = struct{}{}
+	sub := s.broker.registerLocked()
 	snap := s.buildSnapshotLocked()
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		if _, exists := s.subs[sub]; exists {
-			delete(s.subs, sub)
-			close(sub.ch)
-		}
+		s.broker.unregisterLocked(sub)
 		s.mu.Unlock()
 	}()
 
@@ -607,14 +575,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-}
-
-func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, event string, data []byte) bool {
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
-		return false
-	}
-	flusher.Flush()
-	return true
 }
 
 type inputRequest struct {
@@ -863,6 +823,64 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
 }
 
+type sessionOpFollowup struct {
+	event   string
+	payload any
+}
+
+// runExclusiveSessionOp serializes session-mutating operations against active runs and other
+// switches, keeping s.switching held until the post-mutation snapshot is marshaled and queued
+// to SSE subscribers so concurrent /api/input turns cannot race ahead of the snapshot frame.
+func (s *Server) runExclusiveSessionOp(
+	busyMsg string,
+	op func() (errStatus int, followups []sessionOpFollowup, err error),
+) (int, error) {
+	s.mu.Lock()
+	if s.running || s.switching {
+		s.mu.Unlock()
+		return http.StatusConflict, errors.New(busyMsg)
+	}
+	s.switching = true
+	s.mu.Unlock()
+
+	released := false
+	defer func() {
+		if !released {
+			s.mu.Lock()
+			s.switching = false
+			s.mu.Unlock()
+		}
+	}()
+
+	errStatus, followups, err := op()
+	if err != nil {
+		if errStatus == 0 {
+			errStatus = http.StatusInternalServerError
+		}
+		return errStatus, err
+	}
+
+	s.mu.Lock()
+	s.transcript.loadFromStore(s.rt, s.rt.Store())
+	snap := s.buildSnapshotLocked()
+	s.mu.Unlock()
+
+	snapBytes, marshalErr := json.Marshal(snap)
+
+	s.mu.Lock()
+	if marshalErr == nil {
+		s.broker.flushDeltaLocked()
+		s.broker.broadcastRawLocked("snapshot", snapBytes)
+		for _, f := range followups {
+			s.broker.broadcastLocked(f.event, f.payload)
+		}
+	}
+	s.switching = false
+	released = true
+	s.mu.Unlock()
+	return http.StatusOK, nil
+}
+
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
@@ -872,50 +890,41 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	deletingCurrent := id == s.rt.Store().ID()
-	if deletingCurrent && (s.running || s.switching) {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "cannot delete the active session while a run is in progress")
-		return
-	}
-	if deletingCurrent {
-		s.switching = true
-	}
 	cwd := s.rt.CWD()
 	sessDir := s.rt.SessionDir()
 	s.mu.Unlock()
 
-	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
-	if delErr != nil {
-		if deletingCurrent {
-			s.mu.Lock()
-			s.switching = false
-			s.mu.Unlock()
+	if deletingCurrent {
+		var deletedID string
+		var switched bool
+		code, err := s.runExclusiveSessionOp("cannot delete the active session while a run is in progress", func() (int, []sessionOpFollowup, error) {
+			var delErr error
+			deletedID, delErr = session.DeleteSession(cwd, sessDir, id)
+			if delErr != nil {
+				return http.StatusNotFound, nil, delErr
+			}
+			if s.rt.Store().ID() == deletedID {
+				if newErr := s.rt.NewSession(); newErr != nil {
+					return http.StatusInternalServerError, nil, newErr
+				}
+				switched = true
+			}
+			return http.StatusOK, []sessionOpFollowup{
+				{event: "sessions_changed", payload: map[string]any{"deletedId": deletedID}},
+				{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)}},
+			}, nil
+		})
+		if err != nil {
+			writeJSONError(w, code, err.Error())
+			return
 		}
-		writeJSONError(w, http.StatusNotFound, delErr.Error())
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": switched})
 		return
 	}
 
-	if deletingCurrent {
-		newErr := s.rt.NewSession()
-		s.mu.Lock()
-		s.switching = false
-		if newErr != nil {
-			s.mu.Unlock()
-			writeJSONError(w, http.StatusInternalServerError, newErr.Error())
-			return
-		}
-		s.transcript.loadFromStore(s.rt, s.rt.Store())
-		snap := s.buildSnapshotLocked()
-		s.mu.Unlock()
-
-		if snapBytes, err := json.Marshal(snap); err == nil {
-			s.mu.Lock()
-			s.broadcastRawLocked("snapshot", snapBytes)
-			s.broadcastLocked("sessions_changed", map[string]any{"deletedId": deletedID})
-			s.broadcastLocked("toast", map[string]any{"message": fmt.Sprintf("Deleted session %s.", deletedID)})
-			s.mu.Unlock()
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID, "switched": true})
+	deletedID, delErr := session.DeleteSession(cwd, sessDir, id)
+	if delErr != nil {
+		writeJSONError(w, http.StatusNotFound, delErr.Error())
 		return
 	}
 
@@ -979,40 +988,28 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	if s.running || s.switching {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "cannot rewind while a run or switch is active")
-		return
-	}
-	s.switching = true
-	s.mu.Unlock()
-
-	res, rewindErr := s.rt.RewindTo(req.EntryID, mode)
-
-	s.mu.Lock()
-	s.switching = false
-	if rewindErr != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, rewindErr.Error())
-		return
-	}
-	s.transcript.loadFromStore(s.rt, s.rt.Store())
-	snap := s.buildSnapshotLocked()
-	s.mu.Unlock()
-
-	msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
-	if res.HadSideEffects {
-		msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
-	}
-	if snapBytes, err := json.Marshal(snap); err == nil {
-		s.mu.Lock()
-		s.broadcastRawLocked("snapshot", snapBytes)
-		s.broadcastLocked("sessions_changed", map[string]any{"id": s.rt.Store().ID()})
-		if res.RemovedEntries > 0 {
-			s.broadcastLocked("toast", map[string]any{"message": msg})
+	var res session.RewindResult
+	code, opErr := s.runExclusiveSessionOp("cannot rewind while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+		var rewindErr error
+		res, rewindErr = s.rt.RewindTo(req.EntryID, mode)
+		if rewindErr != nil {
+			return http.StatusBadRequest, nil, rewindErr
 		}
-		s.mu.Unlock()
+		followups := []sessionOpFollowup{
+			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
+		}
+		if res.RemovedEntries > 0 {
+			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
+			if res.HadSideEffects {
+				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
+			}
+			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
+		}
+		return http.StatusOK, followups, nil
+	})
+	if opErr != nil {
+		writeJSONError(w, code, opErr.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1036,36 +1033,21 @@ func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	if s.running || s.switching {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "cannot branch while a run or switch is active")
+	var oldID, newID, restoredText string
+	code, opErr := s.runExclusiveSessionOp("cannot branch while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+		var forkErr error
+		oldID, newID, restoredText, forkErr = s.rt.ForkAt(req.EntryID, mode)
+		if forkErr != nil {
+			return http.StatusBadRequest, nil, forkErr
+		}
+		return http.StatusOK, []sessionOpFollowup{
+			{event: "sessions_changed", payload: map[string]any{"id": newID}},
+			{event: "toast", payload: map[string]any{"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID)}},
+		}, nil
+	})
+	if opErr != nil {
+		writeJSONError(w, code, opErr.Error())
 		return
-	}
-	s.switching = true
-	s.mu.Unlock()
-
-	oldID, newID, restoredText, forkErr := s.rt.ForkAt(req.EntryID, mode)
-
-	s.mu.Lock()
-	s.switching = false
-	if forkErr != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, forkErr.Error())
-		return
-	}
-	s.transcript.loadFromStore(s.rt, s.rt.Store())
-	snap := s.buildSnapshotLocked()
-	s.mu.Unlock()
-
-	if snapBytes, err := json.Marshal(snap); err == nil {
-		s.mu.Lock()
-		s.broadcastRawLocked("snapshot", snapBytes)
-		s.broadcastLocked("sessions_changed", map[string]any{"id": newID})
-		s.broadcastLocked("toast", map[string]any{
-			"message": fmt.Sprintf("Branched session %s -> %s", oldID, newID),
-		})
-		s.mu.Unlock()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1093,46 +1075,25 @@ func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	if s.running || s.switching {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusConflict, "cannot switch sessions while a run or switch is active")
-		return
-	}
-	s.switching = true
 	cwd := s.rt.CWD()
 	sessDir := s.rt.SessionDir()
-	s.mu.Unlock()
-
-	// Perform directory lookup & JSONL replay outside s.mu so SSE and /api/ping stay responsive.
-	path, resolveErr := app.ResolveResumeTarget(cwd, sessDir, ref)
-	var switchErr error
-	if resolveErr == nil {
-		switchErr = s.rt.SwitchSession(path)
-	}
-
-	s.mu.Lock()
-	s.switching = false
-	if resolveErr != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusNotFound, resolveErr.Error())
+	code, opErr := s.runExclusiveSessionOp("cannot switch sessions while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+		// Perform directory lookup & JSONL replay outside s.mu so SSE and /api/ping stay responsive.
+		path, resolveErr := app.ResolveResumeTarget(cwd, sessDir, ref)
+		if resolveErr != nil {
+			return http.StatusNotFound, nil, resolveErr
+		}
+		if switchErr := s.rt.SwitchSession(path); switchErr != nil {
+			return http.StatusInternalServerError, nil, switchErr
+		}
+		toastMsg := fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel())
+		return http.StatusOK, []sessionOpFollowup{
+			{event: "toast", payload: map[string]any{"message": toastMsg}},
+		}, nil
+	})
+	if opErr != nil {
+		writeJSONError(w, code, opErr.Error())
 		return
-	}
-	if switchErr != nil {
-		s.mu.Unlock()
-		writeJSONError(w, http.StatusInternalServerError, switchErr.Error())
-		return
-	}
-	s.transcript.loadFromStore(s.rt, s.rt.Store())
-	snap := s.buildSnapshotLocked()
-	toastMsg := fmt.Sprintf("Resumed session %s (%s · %s)", s.rt.Store().ID(), s.rt.Model(), s.rt.ThinkingLevel())
-	s.mu.Unlock()
-
-	if snapBytes, err := json.Marshal(snap); err == nil {
-		s.mu.Lock()
-		s.broadcastRawLocked("snapshot", snapBytes)
-		s.broadcastLocked("toast", map[string]any{"message": toastMsg})
-		s.mu.Unlock()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
