@@ -1,0 +1,612 @@
+From c33cdf269e64c2c18d685187b4f725e3dd78163a Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Tue, 15 Dec 2026 02:03:41 -0500
+Subject: [PATCH] Harden agent runtime execution, stream bounds, and shared
+ admission limits
+
+---
+ internal/agent/agent.go        | 158 ++++++++++++++++++++++++++-------
+ internal/agent/agent_test.go   |  71 +++++++++++++++
+ internal/app/attachments.go    |  14 +++
+ internal/limits/limits.go      |  46 ++++++++++
+ internal/limits/limits_test.go |  27 ++++++
+ internal/llm/gemini.go         |  28 +++++-
+ internal/llm/gemini_test.go    |  13 +++
+ internal/session/search.go     |   8 ++
+ 8 files changed, 329 insertions(+), 36 deletions(-)
+ create mode 100644 internal/limits/limits.go
+ create mode 100644 internal/limits/limits_test.go
+
+diff --git a/internal/agent/agent.go b/internal/agent/agent.go
+index e7e8807..8eebc11 100644
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -10,6 +10,7 @@ import (
+ 
+ 	"google.golang.org/genai"
+ 
++	"pi-go/internal/limits"
+ 	"pi-go/internal/llm"
+ 	"pi-go/internal/session"
+ 	"pi-go/internal/tool"
+@@ -274,30 +275,74 @@ func (r *Runtime) ThinkingLevel() llm.ThinkingLevel {
+ 
+ // SetModel switches the active Gemini model and records it in the session.
+ func (r *Runtime) SetModel(modelID string) error {
+-	modelID = strings.TrimSpace(modelID)
+-	if modelID == "" {
++	if strings.TrimSpace(modelID) == "" {
+ 		return errors.New("model id cannot be empty")
+ 	}
+-	r.mu.Lock()
+-	r.model = modelID
+-	store := r.store
+-	thinking := r.thinking
+-	r.mu.Unlock()
+-
+-	_, err := store.AppendConfig(modelID, thinking)
+-	return err
++	return r.Configure(modelID, "")
+ }
+ 
+ // SetThinking switches the active thinking level and records it in the session.
+ func (r *Runtime) SetThinking(level llm.ThinkingLevel) error {
++	return r.Configure("", level)
++}
++
++// Configure atomically persists a coherent (model, thinking) pair before updating runtime state.
++func (r *Runtime) Configure(model string, level llm.ThinkingLevel) error {
+ 	r.mu.Lock()
+-	r.thinking = level
+-	store := r.store
+-	model := r.model
+-	r.mu.Unlock()
++	defer r.mu.Unlock()
++	if model = strings.TrimSpace(model); model == "" {
++		model = r.model
++	}
++	if level == "" {
++		level = r.thinking
++	}
++	if _, err := r.store.AppendConfig(model, level); err != nil {
++		return err
++	}
++	r.model, r.thinking = model, level
++	return nil
++}
+ 
+-	_, err := store.AppendConfig(model, level)
+-	return err
++// Sibling returns a new Runtime sharing provider, policy, tools, and probed shell state
++// while giving the session its own conversation store, steering queue, and config.
++func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
++	r.mu.RLock()
++	cfg := Config{
++		Stream:             r.stream,
++		Store:              store,
++		CWD:                store.CWD(),
++		SessionDir:         sessionDir,
++		ShellPath:          r.resolvedShell.Path,
++		Model:              r.model,
++		ThinkingLevel:      r.thinking,
++		CustomPrompt:       r.customPrompt,
++		AppendSystemPrompt: r.appendSystemPrompt,
++		Compaction:         r.compaction,
++		MaxTurns:           r.maxTurns,
++		Hooks:              r.hooks,
++		NoSession:          store.FilePath() == "",
++	}
++	if cfg.CWD == r.cwd {
++		cfg.Tools = r.tools
++	}
++	r.mu.RUnlock()
++
++	select {
++	case <-r.shellEnvDone:
++		env := r.shellEnv
++		cfg.ShellEnv = &env
++	default:
++	}
++
++	if model, level := store.LastConfig(); model != "" || level != "" {
++		if model != "" {
++			cfg.Model = model
++		}
++		if level != "" {
++			cfg.ThinkingLevel = level
++		}
++	}
++	return NewRuntime(cfg)
+ }
+ 
+ // NewSession resets to a fresh empty session store.
+@@ -528,12 +573,26 @@ func (r *Runtime) ClearSteering() []*genai.Content {
+ 	return out
+ }
+ 
+-func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, error) {
++type steeringKey struct{}
++
++// WithSteering supplies an externally owned steering queue. The caller removes
++// each item only upon receiving the corresponding EventSteeringInjected.
++func WithSteering(ctx context.Context, get func() []*genai.Content) context.Context {
++	return context.WithValue(ctx, steeringKey{}, get)
++}
++
++func (r *Runtime) injectSteering(ctx context.Context, store *session.Store, send func(Event)) (bool, error) {
+ 	queued := r.ClearSteering()
++	if read, ok := ctx.Value(steeringKey{}).(func() []*genai.Content); ok && read != nil {
++		queued = append(queued, read()...)
++	}
+ 	if len(queued) == 0 {
+ 		return false, nil
+ 	}
+ 	for _, sc := range queued {
++		if ctx.Err() != nil {
++			return false, ctx.Err()
++		}
+ 		entryID, perr := store.AppendContent(sc, "", "", nil)
+ 		if perr != nil {
+ 			perr = fmt.Errorf("persist steering message: %w", perr)
+@@ -621,7 +680,10 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 				}
+ 			}
+ 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
+-				entryID, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
++				entryID, saveErr := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
++				if saveErr != nil {
++					return errors.Join(err, fmt.Errorf("persist partial reply: %w", saveErr))
++				}
+ 				send(Event{Kind: EventAssistantEnd, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
+ 			}
+ 			if !errors.Is(err, context.Canceled) {
+@@ -642,7 +704,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 
+ 		calls := llm.ContentFunctionCalls(turnRes.Content)
+ 		if len(calls) == 0 {
+-			injected, serr := r.injectSteering(store, send)
++			injected, serr := r.injectSteering(ctx, store, send)
+ 			if serr != nil {
+ 				return serr
+ 			}
+@@ -665,7 +727,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
+ 		if cancelErr != nil {
+ 			return cancelErr
+ 		}
+-		if _, serr := r.injectSteering(store, send); serr != nil {
++		if _, serr := r.injectSteering(ctx, store, send); serr != nil {
+ 			return serr
+ 		}
+ 	}
+@@ -711,19 +773,17 @@ func (r *Runtime) executeToolCalls(
+ 				keys[off] = nextCallKey(calls[i+off], callSeq)
+ 				send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[i+off]})
+ 			}
+-			sem := make(chan struct{}, min(batchLen, maxParallelTools))
++			workers := min(batchLen, maxParallelTools)
+ 			var wg sync.WaitGroup
+-			for off := 0; off < batchLen; off++ {
+-				idx := i + off
+-				call := calls[idx]
+-				key := keys[off]
++			for worker := 0; worker < workers; worker++ {
+ 				wg.Add(1)
+-				go func() {
++				go func(start int) {
+ 					defer wg.Done()
+-					sem <- struct{}{}
+-					defer func() { <-sem }()
+-					respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, call, key, send)
+-				}()
++					for off := start; off < batchLen; off += workers {
++						idx := i + off
++						respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, calls[idx], keys[off], send)
++					}
++				}(worker)
+ 			}
+ 			wg.Wait()
+ 		}
+@@ -770,16 +830,26 @@ func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCal
+ 	return r.runToolCallBody(ctx, call, callKey, send)
+ }
+ 
+-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
++func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (part *genai.Part, diff, meta string) {
++	defer func() {
++		if v := recover(); v != nil {
++			err := fmt.Errorf("tool %s interrupted by panic: %v", call.Name, v)
++			part = llm.NewFunctionResponsePart(call, "", err)
++			send(Event{Kind: EventToolEnd, CallKey: callKey, FunctionCall: call, Err: err})
++		}
++	}()
++
+ 	var (
+ 		res     tool.Result
+ 		toolErr error
+ 	)
+-	if r.hooks.BeforeToolCall != nil {
++	if ctx.Err() != nil {
++		toolErr = ctx.Err()
++	} else if r.hooks.BeforeToolCall != nil {
+ 		toolErr = r.hooks.BeforeToolCall(ctx, call)
+ 	}
+ 	if toolErr == nil {
+-		res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
++		res, toolErr = r.executeBounded(ctx, call, func(chunk string) {
+ 			send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
+ 		})
+ 	}
+@@ -808,6 +878,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
+ 		send(Event{Kind: EventBashEnd, Command: command, Err: r.resolvedShellErr})
+ 		return session.BashRecord{}, r.resolvedShellErr
+ 	}
++	if err := toolSlots.Acquire(ctx); err != nil {
++		send(Event{Kind: EventBashEnd, Command: command, Err: err})
++		return session.BashRecord{}, err
++	}
++	defer toolSlots.Release()
++
+ 	out, err := tool.RunBashResolved(ctx, r.cwd, r.resolvedShell, command, 0, func(chunk string) {
+ 		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
+ 	})
+@@ -832,6 +908,9 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
+ 		return rec, perr
+ 	}
+ 	send(Event{Kind: EventBashEnd, EntryID: bashEntryID, Bash: &rec})
++	if rec.Cancelled || ctx.Err() != nil {
++		return rec, context.Canceled
++	}
+ 	return rec, nil
+ }
+ 
+@@ -871,7 +950,7 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string,
+ 			return op.Read, op.Modified
+ 		}
+ 	}
+-	rec, err := session.Compact(ctx, r.stream, model, store.Entries(), compCfg, custom)
++	rec, err := session.Compact(ctx, r.stream, model, store.CompactionEntries(), compCfg, custom)
+ 	if err != nil {
+ 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
+ 		return session.CompactionRecord{}, err
+@@ -885,3 +964,14 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string,
+ 	send(Event{Kind: EventCompactionEnd, EntryID: compEntryID, Reason: reason, Compaction: &rec})
+ 	return rec, nil
+ }
++
++// toolSlots bounds aggregate tool and shell execution across concurrent sessions.
++var toolSlots = make(limits.Pool, limits.Setting("PI_TOOL_SLOTS", maxParallelTools, 64))
++
++func (r *Runtime) executeBounded(ctx context.Context, call *genai.FunctionCall, update func(string)) (res tool.Result, err error) {
++	if err := toolSlots.Acquire(ctx); err != nil {
++		return res, err
++	}
++	defer toolSlots.Release()
++	return r.tools.ExecuteMap(ctx, call.Name, call.Args, update)
++}
+diff --git a/internal/agent/agent_test.go b/internal/agent/agent_test.go
+index e98ab81..81d2f91 100644
+--- a/internal/agent/agent_test.go
++++ b/internal/agent/agent_test.go
+@@ -910,3 +910,74 @@ func TestCustomToolFileOpsAndArgSummarizer(t *testing.T) {
+ 		t.Fatalf("ModifiedFiles = %v, want [app.go]", rec.ModifiedFiles)
+ 	}
+ }
++
++type panicTool struct{}
++
++func (panicTool) Name() string               { return "boom" }
++func (panicTool) Description() string        { return "panics during execution" }
++func (panicTool) PromptSnippet() string      { return "" }
++func (panicTool) PromptGuidelines() []string { return nil }
++func (panicTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
++func (panicTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) (tool.Result, error) {
++	panic("kaboom")
++}
++
++func TestConfigureRollbackAndToolPanicRecovery(t *testing.T) {
++	dir := t.TempDir()
++	blocker := filepath.Join(dir, "sessions")
++	st, err := session.New(dir, blocker)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(blocker, []byte("regular file"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	reg := tool.NewRegistry()
++	reg.Register(panicTool{})
++
++	rt := NewRuntime(Config{
++		Stream: func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
++			return func(yield func(*genai.GenerateContentResponse, error) bool) {
++				if len(contents) == 1 {
++					yield(&genai.GenerateContentResponse{
++						Candidates: []*genai.Candidate{{
++							FinishReason: genai.FinishReasonStop,
++							Content: &genai.Content{
++								Role:  genai.RoleModel,
++								Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "p1", Name: "boom"}}},
++							},
++						}},
++					}, nil)
++					return
++				}
++				yield(&genai.GenerateContentResponse{
++					Candidates: []*genai.Candidate{{
++						FinishReason: genai.FinishReasonStop,
++						Content:      genai.NewContentFromText("recovered", genai.RoleModel),
++					}},
++				}, nil)
++			}
++		},
++		Tools:         reg,
++		Store:         st,
++		CWD:           dir,
++		Model:         "before-model",
++		ThinkingLevel: llm.ThinkingLow,
++	})
++
++	if err := rt.Configure("after-model", llm.ThinkingHigh); err == nil {
++		t.Fatal("expected persistence error when session dir is a regular file")
++	}
++	if rt.Model() != "before-model" || rt.ThinkingLevel() != llm.ThinkingLow {
++		t.Fatalf("expected model/thinking rollback on failure, got model=%q thinking=%q", rt.Model(), rt.ThinkingLevel())
++	}
++
++	sib := rt.Sibling(session.NewMemory(dir), "")
++	if sib.Store().ID() == rt.Store().ID() {
++		t.Fatal("expected Sibling to use independent store")
++	}
++	if err := sib.Prompt(context.Background(), "trigger panic tool", nil); err != nil {
++		t.Fatalf("expected panicked tool to convert to error response and continue, got %v", err)
++	}
++}
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index 9328a6a..184417d 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -19,6 +19,8 @@ import (
+ // MaxInlineImageBytes caps per-image inline attachment size sent to Gemini.
+ const MaxInlineImageBytes = 15 * 1024 * 1024
+ 
++const maxTotalAttachmentBytes = 32 * 1024 * 1024
++
+ var supportedImageExtMIME = map[string]string{
+ 	".png":  "image/png",
+ 	".jpg":  "image/jpeg",
+@@ -52,6 +54,14 @@ func NormalizeImageMIME(mimeType string) (string, bool) {
+ // BuildUserContentWithImages inspects userText for @path references to local image files
+ // (.png, .jpg, .jpeg, .webp, .gif) and attaches them plus any direct uploads as genai.Part.InlineData.
+ func BuildUserContentWithImages(cwd, userText string, uploads ...ImageUpload) (content *genai.Content, labels []string, warnings []string) {
++	remaining := int64(maxTotalAttachmentBytes)
++	for _, u := range uploads {
++		remaining -= int64(len(u.Data))
++	}
++	if remaining < 0 {
++		return nil, nil, []string{"attachment budget exceeded"}
++	}
++
+ 	var parts []*genai.Part
+ 	if userText != "" || len(uploads) == 0 {
+ 		parts = append(parts, genai.NewPartFromText(userText))
+@@ -85,6 +95,10 @@ func BuildUserContentWithImages(cwd, userText string, uploads ...ImageUpload) (c
+ 			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, fsutil.FormatSize(info.Size())))
+ 			continue
+ 		}
++		remaining -= info.Size()
++		if remaining < 0 {
++			return nil, nil, []string{"attachment budget exceeded"}
++		}
+ 		data, err := os.ReadFile(absPath)
+ 		if err != nil {
+ 			warnings = append(warnings, fmt.Sprintf("Failed to read image %s: %v", rawRef, err))
+diff --git a/internal/limits/limits.go b/internal/limits/limits.go
+new file mode 100644
+index 0000000..f8326b4
+--- /dev/null
++++ b/internal/limits/limits.go
+@@ -0,0 +1,46 @@
++// Package limits provides process-wide, cancellation-aware concurrency pools.
++package limits
++
++import (
++	"context"
++	"log"
++	"os"
++	"strconv"
++)
++
++// Setting reads a positive integer env var at startup, falling back to fallback on invalid or out-of-range values.
++func Setting(name string, fallback, maximum int) int {
++	raw := os.Getenv(name)
++	if raw == "" {
++		return fallback
++	}
++	n, err := strconv.Atoi(raw)
++	if err != nil || n < 1 || n > maximum {
++		log.Printf("%s must be between 1 and %d, using %d", name, maximum, fallback)
++		return fallback
++	}
++	return n
++}
++
++// Pool bounds concurrent operations across an entire process.
++type Pool chan struct{}
++
++// Acquire claims a slot unless ctx is cancelled first.
++func (p Pool) Acquire(ctx context.Context) error {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	select {
++	case p <- struct{}{}:
++		if err := ctx.Err(); err != nil {
++			p.Release()
++			return err
++		}
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++}
++
++// Release frees one claimed slot.
++func (p Pool) Release() { <-p }
+diff --git a/internal/limits/limits_test.go b/internal/limits/limits_test.go
+new file mode 100644
+index 0000000..50f215b
+--- /dev/null
++++ b/internal/limits/limits_test.go
+@@ -0,0 +1,27 @@
++package limits
++
++import (
++	"context"
++	"testing"
++)
++
++func TestPool(t *testing.T) {
++	t.Setenv("PI_TEST_LIMIT", "1")
++	p := make(Pool, Setting("PI_TEST_LIMIT", 8, 16))
++	if err := p.Acquire(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	if err := p.Acquire(ctx); err != context.Canceled {
++		t.Fatalf("expected context.Canceled, got %v", err)
++	}
++	p.Release()
++	if err := p.Acquire(ctx); err != context.Canceled || len(p) != 0 {
++		t.Fatal("cancelled work claimed a slot")
++	}
++	t.Setenv("PI_TEST_LIMIT", "0")
++	if Setting("PI_TEST_LIMIT", 8, 16) != 8 {
++		t.Fatal("expected out-of-range setting to fall back")
++	}
++}
+diff --git a/internal/llm/gemini.go b/internal/llm/gemini.go
+index fca3fe7..82a7e45 100644
+--- a/internal/llm/gemini.go
++++ b/internal/llm/gemini.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"fmt"
+ 	"iter"
+ 	"math/rand/v2"
+ 	"net/http"
+@@ -11,6 +12,8 @@ import (
+ 	"time"
+ 
+ 	"google.golang.org/genai"
++
++	"pi-go/internal/limits"
+ )
+ 
+ // StreamFunc matches (*genai.Models).GenerateContentStream directly.
+@@ -120,6 +123,10 @@ func Collect(
+ 	}
+ }
+ 
++var providerSlots = make(limits.Pool, limits.Setting("PI_PROVIDER_SLOTS", 8, 16))
++
++const streamIdleTimeout = 3 * time.Minute
++
+ func collectOnce(
+ 	ctx context.Context,
+ 	stream StreamFunc,
+@@ -170,11 +177,25 @@ func collectOnce(
+ 		}
+ 	}
+ 
++	if stream == nil {
++		return res, false, errors.New("missing provider")
++	}
++	if err := providerSlots.Acquire(ctx); err != nil {
++		return res, false, err
++	}
++	defer providerSlots.Release()
++
++	ctx, cancel := context.WithCancelCause(ctx)
++	defer cancel(nil)
++	timer := time.AfterFunc(streamIdleTimeout, func() { cancel(errors.New("model stream idle for 3 minutes")) })
++	defer timer.Stop()
++
+ 	for chunk, err := range stream(ctx, model, contents, cfg) {
++		timer.Reset(streamIdleTimeout)
+ 		if err != nil {
+ 			if ctx.Err() != nil {
+ 				res.StopReason = "aborted"
+-				return res, emitted, ctx.Err()
++				return res, emitted, context.Cause(ctx)
+ 			}
+ 			return res, emitted, err
+ 		}
+@@ -239,7 +260,10 @@ func collectOnce(
+ 
+ 	if ctx.Err() != nil {
+ 		res.StopReason = "aborted"
+-		return res, emitted, ctx.Err()
++		return res, emitted, context.Cause(ctx)
++	}
++	if !emitted {
++		return res, false, fmt.Errorf("model returned no output (finish reason %q)", res.StopReason)
+ 	}
+ 	return res, emitted, nil
+ }
+diff --git a/internal/llm/gemini_test.go b/internal/llm/gemini_test.go
+index 535369a..418e759 100644
+--- a/internal/llm/gemini_test.go
++++ b/internal/llm/gemini_test.go
+@@ -386,3 +386,16 @@ func TestCollectPreDeltaTransientRetryAndBuilderFlushOnError(t *testing.T) {
+ 		t.Fatalf("expected no retry on 400, got %d attempts", attempts3)
+ 	}
+ }
++
++func TestCollectRejectsNilAndEmptyStreams(t *testing.T) {
++	if _, err := Collect(context.Background(), nil, "gemini-2.5-pro", nil, nil, StreamCallbacks{}); err == nil {
++		t.Fatal("expected nil StreamFunc to fail")
++	}
++
++	emptyStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
++		return func(yield func(*genai.GenerateContentResponse, error) bool) {}
++	}
++	if _, err := Collect(context.Background(), emptyStream, "gemini-2.5-pro", nil, nil, StreamCallbacks{}); err == nil {
++		t.Fatal("expected empty stream with no output to fail")
++	}
++}
+diff --git a/internal/session/search.go b/internal/session/search.go
+index 843f8ec..08ba912 100644
+--- a/internal/session/search.go
++++ b/internal/session/search.go
+@@ -12,8 +12,12 @@ import (
+ 	"sync/atomic"
+ 	"unicode"
+ 	"unicode/utf8"
++
++	"pi-go/internal/limits"
+ )
+ 
++var scanSlots = make(limits.Pool, limits.Setting("PI_SEARCH_SLOTS", 8, 32))
++
+ const (
+ 	maxSnippetsPerSession = 3
+ 	snippetContextRunes   = 44
+@@ -101,7 +105,11 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
+ 		}
+ 
+ 		// Stream-scan full session JSONL text for deeper hits and EntryID navigation.
++		if err := scanSlots.Acquire(ctx); err != nil {
++			return err
++		}
+ 		fileMatches, fileHits, serr := scanSessionFile(ctx, sum.Path, q, prefilter, maxSnippetsPerSession-len(matches))
++		scanSlots.Release()
+ 		if serr != nil && ctx != nil && ctx.Err() != nil {
+ 			return ctx.Err()
+ 		}
+-- 
+2.53.0.windows.1
+

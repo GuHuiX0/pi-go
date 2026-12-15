@@ -1,0 +1,2182 @@
+From 04b685abd83b2132f872e38d1c5cc5823c17c07e Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Tue, 15 Dec 2026 02:11:32 -0500
+Subject: [PATCH] Add minimal in-process multi-session hub and WebUI switching
+
+---
+ internal/web/bridge.go            |  15 ++
+ internal/web/handlers.go          |  45 ++++-
+ internal/web/hub.go               | 304 ++++++++++++++++++++++++++++++
+ internal/web/hub_test.go          | 169 +++++++++++++++++
+ internal/web/server.go            |  79 +++++++-
+ internal/web/static/app.css       |  35 ++++
+ internal/web/static/app.js        | 152 ++++++++-------
+ internal/web/static/cards.js      |  47 ++++-
+ internal/web/static/composer.js   |  63 +++++--
+ internal/web/static/find.js       |  74 +++++---
+ internal/web/static/sidebar.js    | 127 ++++++++++---
+ internal/web/static/state.js      |  30 ++-
+ internal/web/static/transcript.js | 258 +++++++++++++++----------
+ 13 files changed, 1148 insertions(+), 250 deletions(-)
+ create mode 100644 internal/web/hub.go
+ create mode 100644 internal/web/hub_test.go
+
+diff --git a/internal/web/bridge.go b/internal/web/bridge.go
+index 42341b6..ccc3a32 100644
+--- a/internal/web/bridge.go
++++ b/internal/web/bridge.go
+@@ -299,6 +299,7 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
+ 	done := make(chan struct{})
+ 
+ 	s.running = true
++	s.hub.signal()
+ 	s.runningPrompt = isPrompt
+ 	s.runLabel = label
+ 	s.runStartedAt = time.Now()
+@@ -472,6 +473,9 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
+ 		s.putMemBlobsLocked(prep.blobs)
+ 		if item := s.transcript.appendUser(ev.EntryID, prep.parsed.Raw, prep.imgRefs); item != nil {
+ 			s.broadcastLocked("item_add", itemEventPayload{Item: *item})
++			if len(s.transcript.items) == 1 && s.hub != nil {
++				s.hub.signal()
++			}
+ 		}
+ 
+ 	case agent.EventThoughtDelta:
+@@ -572,6 +576,17 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
+ 
+ func (s *Server) finishRunLocked(err error) {
+ 	s.running = false
++	s.outcome = "Done"
++	if err != nil {
++		s.outcome = "Failed"
++		if errors.Is(err, agent.ErrMaxTurnsReached) {
++			s.outcome = "Needs input"
++		}
++	}
++	if errors.Is(err, context.Canceled) {
++		s.outcome = "Stopped"
++	}
++	s.hub.signal()
+ 	s.runningPrompt = false
+ 	s.runLabel = ""
+ 	s.cancelRun = nil
+diff --git a/internal/web/handlers.go b/internal/web/handlers.go
+index 080b935..9d9ff74 100644
+--- a/internal/web/handlers.go
++++ b/internal/web/handlers.go
+@@ -70,6 +70,21 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusRequestEntityTooLarge, "attachment budget exceeded (32 MiB total)")
+ 		return
+ 	}
++	if r.URL.Query().Get("sid") != "" && prep.parsed.Kind == app.InputSlash {
++		switch prep.parsed.Command {
++		case "clear", "new":
++			s.activate(w, r, activationRequest{Action: "new"})
++			return
++		case "resume":
++			if prep.parsed.Args != "" {
++				s.activate(w, r, activationRequest{Action: "open", Ref: prep.parsed.Args})
++				return
++			}
++		case "fork":
++			s.activate(w, r, activationRequest{Action: "fork"})
++			return
++		}
++	}
+ 	quit, status := s.submitPrepared(prep)
+ 	if status == "full" {
+ 		writeJSONError(w, http.StatusTooManyRequests, "queue full, keep this draft and retry later")
+@@ -265,7 +280,8 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusBadRequest, "nothing to update")
+ 		return
+ 	}
+-	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
++	if (s.rt.Store().FilePath() == "" && id == s.rt.Store().ID()) ||
++		func() bool { t := s.hub.find(id); return t != nil && t.rt.Store().FilePath() == "" }() {
+ 		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
+ 		return
+ 	}
+@@ -276,14 +292,19 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	s.mu.Lock()
+-	if id == s.rt.Store().ID() {
+-		s.activeMetaID = id
+-		s.activeMeta = meta
+-		s.broadcastLocked("stats", s.statsDTOLocked())
++	if target := s.hub.find(id); target != nil {
++		target.mu.Lock()
++		if id == target.rt.Store().ID() {
++			target.activeMetaID = id
++			target.activeMeta = meta
++			target.broadcastLocked("stats", target.statsDTOLocked())
++		}
++		target.mu.Unlock()
+ 	}
++	s.mu.Lock()
+ 	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
+ 	s.mu.Unlock()
++	s.hub.signal()
+ 
+ 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
+ }
+@@ -367,6 +388,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusBadRequest, "missing session id")
+ 		return
+ 	}
++	if r.URL.Query().Get("sid") != "" {
++		s.deleteWorker(w, r, id)
++		return
++	}
+ 
+ 	s.mu.Lock()
+ 	deletingCurrent := id == s.rt.Store().ID()
+@@ -512,6 +537,10 @@ func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusBadRequest, err.Error())
+ 		return
+ 	}
++	if r.URL.Query().Get("sid") != "" {
++		s.activate(w, r, activationRequest{Action: "fork", EntryID: req.EntryID, Mode: req.Mode})
++		return
++	}
+ 
+ 	var oldID, newID, restoredText string
+ 	code, opErr := s.runExclusiveSessionOp("cannot branch while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+@@ -554,6 +583,10 @@ func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusBadRequest, "missing session ref")
+ 		return
+ 	}
++	if r.URL.Query().Get("sid") != "" {
++		s.activate(w, r, activationRequest{Action: "open", Ref: ref})
++		return
++	}
+ 
+ 	cwd := s.rt.CWD()
+ 	sessDir := s.effectiveSessionDir()
+diff --git a/internal/web/hub.go b/internal/web/hub.go
+new file mode 100644
+index 0000000..ffc882a
+--- /dev/null
++++ b/internal/web/hub.go
+@@ -0,0 +1,304 @@
++package web
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"sync"
++
++	"pi-go/internal/app"
++	"pi-go/internal/session"
++)
++
++const maxResidentSessions = 16
++
++// sessionHub manages up to maxResidentSessions in-process worker Servers so users can
++// switch or start new sessions while other sessions keep running in the background.
++// Never hold hub.mu during disk/network I/O or while locking individual workers.
++type sessionHub struct {
++	root        *Server
++	allowedHost string
++	admission   sync.Mutex
++	mu          sync.RWMutex
++	workers     map[*Server]bool
++	closed      bool
++	signalMu    sync.Mutex
++	changed     chan struct{}
++}
++
++func newSessionHub(allowedHost string) *sessionHub {
++	return &sessionHub{
++		allowedHost: allowedHost,
++		workers:     make(map[*Server]bool),
++		changed:     make(chan struct{}),
++	}
++}
++
++func (h *sessionHub) signal() {
++	h.signalMu.Lock()
++	close(h.changed)
++	h.changed = make(chan struct{})
++	h.signalMu.Unlock()
++}
++
++func (h *sessionHub) watch() <-chan struct{} {
++	h.signalMu.Lock()
++	defer h.signalMu.Unlock()
++	return h.changed
++}
++
++func (h *sessionHub) list() []*Server {
++	h.mu.RLock()
++	defer h.mu.RUnlock()
++	out := make([]*Server, 0, len(h.workers))
++	for w := range h.workers {
++		out = append(out, w)
++	}
++	return out
++}
++
++func (h *sessionHub) find(id string) *Server {
++	if id == "" {
++		return nil
++	}
++	for _, w := range h.list() {
++		if w.rt.Store().ID() == id {
++			return w
++		}
++	}
++	return nil
++}
++
++func (h *sessionHub) remove(w *Server) {
++	h.mu.Lock()
++	delete(h.workers, w)
++	h.mu.Unlock()
++	w.stopWorker()
++	h.signal()
++}
++
++type jobDTO struct {
++	ID          string `json:"id"`
++	Status      string `json:"status"`
++	Title       string `json:"title,omitempty"`
++	StartedAtMs int64  `json:"startedAtMs,omitempty"`
++	RunLabel    string `json:"runLabel,omitempty"`
++	Ephemeral   bool   `json:"ephemeral,omitempty"`
++}
++
++func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
++	workers := s.hub.list()
++	out := make([]jobDTO, 0, len(workers))
++	for _, v := range workers {
++		v.mu.Lock()
++		st := v.rt.Store()
++		status := v.outcome
++		var started int64
++		if v.running {
++			status = "Running"
++			if !v.runStartedAt.IsZero() {
++				started = v.runStartedAt.UnixMilli()
++			}
++		}
++		out = append(out, jobDTO{
++			ID:          st.ID(),
++			Status:      status,
++			Title:       v.activeMeta.Title,
++			StartedAtMs: started,
++			RunLabel:    v.runLabel,
++			Ephemeral:   st.FilePath() == "",
++		})
++		v.mu.Unlock()
++	}
++	writeJSON(w, http.StatusOK, out)
++}
++
++type activationRequest struct {
++	Action  string `json:"action"`
++	Ref     string `json:"ref"`
++	EntryID string `json:"entryId"`
++	Mode    string `json:"mode"`
++}
++
++func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
++	var req activationRequest
++	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req) != nil {
++		writeJSONError(w, http.StatusBadRequest, "invalid activation payload")
++		return
++	}
++	s.activate(w, r, req)
++}
++
++func (s *Server) activate(w http.ResponseWriter, _ *http.Request, a activationRequest) {
++	h := s.hub
++	h.admission.Lock()
++	defer h.admission.Unlock()
++
++	target, draft, err := s.selectWorker(a)
++	if err != nil {
++		writeJSONError(w, http.StatusConflict, err.Error())
++		return
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":           true,
++		"sessionId":    target.rt.Store().ID(),
++		"restoredText": draft,
++	})
++}
++
++func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
++	h := s.hub
++	dir := s.effectiveSessionDir()
++	cwd := s.rt.CWD()
++
++	if a.Action == "open" {
++		if existing := h.find(a.Ref); existing != nil {
++			return existing, "", nil
++		}
++	}
++
++	if len(h.list()) >= maxResidentSessions {
++		var victim *Server
++		for _, v := range h.list() {
++			if v == s || v == h.root {
++				continue
++			}
++			v.mu.Lock()
++			idle := !v.running && !v.switching && v.inflight == 0 && len(v.broker.subs) == 0
++			persisted := v.rt.Store().FilePath() != "" && v.rt.Stats().EntryCount > 0
++			if idle && persisted {
++				v.retired = true
++				victim = v
++			}
++			v.mu.Unlock()
++			if victim != nil {
++				break
++			}
++		}
++		if victim == nil {
++			return nil, "", errors.New("all 16 session slots are in use; close an idle session first")
++		}
++		h.remove(victim)
++	}
++
++	var (
++		store *session.Store
++		draft string
++		err   error
++	)
++	switch a.Action {
++	case "open":
++		path, rerr := app.ResolveResumeTarget(cwd, dir, a.Ref)
++		if rerr != nil {
++			return nil, "", rerr
++		}
++		store, err = session.Open(path)
++	case "new":
++		if s.rt.Store().FilePath() == "" {
++			store = session.NewMemory(cwd)
++		} else {
++			store, err = session.New(cwd, dir)
++		}
++	case "fork":
++		s.mu.Lock()
++		busy := s.running || s.switching
++		s.mu.Unlock()
++		if busy {
++			return nil, "", errors.New("cannot fork while a run or switch is active")
++		}
++		mode := session.CutAfter
++		if a.EntryID != "" {
++			mode, err = parseCutMode(a.Mode)
++			if err != nil {
++				return nil, "", err
++			}
++		}
++		store, draft, err = s.rt.Store().ForkAt(a.EntryID, mode, dir)
++	default:
++		return nil, "", errors.New("unknown activation action")
++	}
++	if err != nil {
++		return nil, "", err
++	}
++
++	if existing := h.find(store.ID()); existing != nil {
++		return existing, draft, nil
++	}
++
++	child := newWorker(s.rt.Sibling(store, dir), s.token, h.allowedHost, s.onQuit, h)
++	h.mu.Lock()
++	if h.closed {
++		h.mu.Unlock()
++		child.stopWorker()
++		return nil, "", errors.New("server shutting down")
++	}
++	h.workers[child] = true
++	h.mu.Unlock()
++	h.signal()
++	return child, draft, nil
++}
++
++func (s *Server) deleteWorker(w http.ResponseWriter, _ *http.Request, id string) {
++	h := s.hub
++	h.admission.Lock()
++	defer h.admission.Unlock()
++
++	target := h.find(id)
++	if target != nil {
++		target.mu.Lock()
++		if target.running || target.switching {
++			target.mu.Unlock()
++			writeJSONError(w, http.StatusConflict, "session is busy")
++			return
++		}
++		target.switching = true
++		target.mu.Unlock()
++		defer func() {
++			target.mu.Lock()
++			target.switching = false
++			target.mu.Unlock()
++		}()
++	}
++
++	needDiskDelete := target == nil
++	if target != nil && target.rt.Store().FilePath() != "" {
++		if _, err := os.Stat(target.rt.Store().FilePath()); err == nil {
++			needDiskDelete = true
++		}
++	}
++	if needDiskDelete {
++		if _, err := session.DeleteSession(s.rt.CWD(), s.effectiveSessionDir(), id); err != nil {
++			writeJSONError(w, http.StatusConflict, err.Error())
++			return
++		}
++	}
++
++	if target == h.root {
++		if err := target.rt.NewSession(); err != nil {
++			writeJSONError(w, http.StatusInternalServerError, err.Error())
++			return
++		}
++		target.mu.Lock()
++		target.historyGen++
++		target.transcript.reset()
++		target.outcome = ""
++		target.activeMetaID = target.rt.Store().ID()
++		target.activeMeta = session.SessionMeta{}
++		target.broker.closeAllLocked()
++		target.mu.Unlock()
++	} else if target != nil {
++		h.remove(target)
++	}
++
++	h.root.mu.Lock()
++	h.root.broadcastLocked("sessions_changed", map[string]any{"deletedId": id})
++	h.root.mu.Unlock()
++	h.signal()
++
++	writeJSON(w, http.StatusOK, map[string]any{
++		"ok":             true,
++		"deletedId":      id,
++		"defaultSession": h.root.rt.Store().ID(),
++	})
++}
+diff --git a/internal/web/hub_test.go b/internal/web/hub_test.go
+new file mode 100644
+index 0000000..1fce02f
+--- /dev/null
++++ b/internal/web/hub_test.go
+@@ -0,0 +1,169 @@
++package web
++
++import (
++	"context"
++	"encoding/json"
++	"iter"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"google.golang.org/genai"
++
++	"pi-go/internal/agent"
++	"pi-go/internal/session"
++)
++
++func TestSessionHubConcurrentRunsSwitchForkAndDelete(t *testing.T) {
++	dir := t.TempDir()
++	sessDir := t.TempDir()
++	started := make(chan string, 4)
++
++	stream := func(ctx context.Context, _ string, c []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
++		return func(yield func(*genai.GenerateContentResponse, error) bool) {
++			started <- c[0].Parts[0].Text
++			<-ctx.Done()
++			yield(nil, ctx.Err())
++		}
++	}
++
++	rootStore, err := session.New(dir, sessDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := NewServer(agent.NewRuntime(agent.Config{
++		Stream:     stream,
++		CWD:        dir,
++		SessionDir: sessDir,
++		Store:      rootStore,
++	}), "test", "", nil)
++	defer s.Stop()
++
++	doJSON := func(method, sid, path, body string) (int, map[string]any) {
++		t.Helper()
++		sep := "?"
++		if strings.Contains(path, "?") {
++			sep = "&"
++		}
++		target := "/api/" + path
++		if sid != "" {
++			target += sep + "sid=" + sid
++		}
++		req := httptest.NewRequest(method, target, strings.NewReader(body))
++		req.Header.Set("Authorization", "Bearer test")
++		if method == http.MethodPost || method == http.MethodPatch {
++			req.Header.Set("Content-Type", "application/json")
++		}
++		rec := httptest.NewRecorder()
++		s.ServeHTTP(rec, req)
++		var out map[string]any
++		_ = json.Unmarshal(rec.Body.Bytes(), &out)
++		return rec.Code, out
++	}
++
++	// 1. Start a prompt on root session A, then open a new session B while A is still running.
++	rootID := rootStore.ID()
++	if code, _ := doJSON(http.MethodPost, rootID, "input", `{"text":"one"}`); code != http.StatusOK {
++		t.Fatalf("expected 200 starting root session, got %d", code)
++	}
++	if got := <-started; got != "one" {
++		t.Fatalf("expected prompt 'one', got %q", got)
++	}
++
++	code, act := doJSON(http.MethodPost, rootID, "activate", `{"action":"new"}`)
++	if code != http.StatusOK {
++		t.Fatalf("expected 200 creating new session while running, got %d (%+v)", code, act)
++	}
++	childID, _ := act["sessionId"].(string)
++	if childID == "" || childID == rootID {
++		t.Fatalf("expected distinct child sessionId, got %q", childID)
++	}
++
++	// 2. Start a concurrent prompt on session B.
++	if code, _ := doJSON(http.MethodPost, childID, "input", `{"text":"two"}`); code != http.StatusOK {
++		t.Fatalf("expected 200 starting child session, got %d", code)
++	}
++	if got := <-started; got != "two" {
++		t.Fatalf("expected prompt 'two', got %q", got)
++	}
++
++	// 2b. GET /api/jobs reports both active workers as Running.
++	reqJobs := httptest.NewRequest(http.MethodGet, "/api/jobs?sid="+rootID, nil)
++	reqJobs.Header.Set("Authorization", "Bearer test")
++	recJobs := httptest.NewRecorder()
++	s.ServeHTTP(recJobs, reqJobs)
++	if recJobs.Code != http.StatusOK {
++		t.Fatalf("expected 200 on /api/jobs, got %d", recJobs.Code)
++	}
++	var jobs []jobDTO
++	if err := json.Unmarshal(recJobs.Body.Bytes(), &jobs); err != nil || len(jobs) != 2 {
++		t.Fatalf("expected 2 jobs, got err=%v jobs=%+v", err, jobs)
++	}
++	for _, j := range jobs {
++		if j.Status != "Running" {
++			t.Fatalf("expected job %s Running, got %+v", j.ID, j)
++		}
++	}
++
++	// 2c. Unknown sid returns 404.
++	if code, _ := doJSON(http.MethodGet, "unknown-sid", "ping", ""); code != http.StatusNotFound {
++		t.Fatalf("expected 404 for unknown sid, got %d", code)
++	}
++
++	// 3. Forking or deleting a busy session must return 409 Conflict.
++	if code, _ := doJSON(http.MethodPost, rootID, "activate", `{"action":"fork"}`); code != http.StatusConflict {
++		t.Fatalf("expected 409 forking running session, got %d", code)
++	}
++	if code, _ := doJSON(http.MethodDelete, childID, "sessions/"+rootID, ""); code != http.StatusConflict {
++		t.Fatalf("expected 409 deleting running session, got %d", code)
++	}
++
++	// 4. Cancelling session A stops A cleanly while leaving session B running.
++	if code, _ := doJSON(http.MethodPost, rootID, "cancel", `{}`); code != http.StatusOK {
++		t.Fatalf("expected 200 cancelling root session, got %d", code)
++	}
++	s.mu.Lock()
++	rootDone := s.runDone
++	s.mu.Unlock()
++	if rootDone != nil {
++		select {
++		case <-rootDone:
++		case <-time.After(2 * time.Second):
++			t.Fatal("root session did not stop after cancel")
++		}
++	}
++
++	child := s.hub.find(childID)
++	if child == nil {
++		t.Fatal("missing child worker")
++	}
++	child.mu.Lock()
++	childRunning := child.running
++	child.mu.Unlock()
++	if !childRunning {
++		t.Fatal("cancelling session A stopped independent session B")
++	}
++
++	// 5. Deleting idle root session succeeds and leaves B intact; cancelling B lets it delete cleanly.
++	if code, del := doJSON(http.MethodDelete, childID, "sessions/"+rootID, ""); code != http.StatusOK || del["deletedId"] != rootID {
++		t.Fatalf("expected 200 deleting idle root session, got code=%d body=%+v", code, del)
++	}
++	if code, _ := doJSON(http.MethodPost, childID, "cancel", `{}`); code != http.StatusOK {
++		t.Fatalf("expected 200 cancelling child session, got %d", code)
++	}
++	child.mu.Lock()
++	childDone := child.runDone
++	child.mu.Unlock()
++	if childDone != nil {
++		select {
++		case <-childDone:
++		case <-time.After(2 * time.Second):
++			t.Fatal("child session did not stop after cancel")
++		}
++	}
++	if code, _ := doJSON(http.MethodDelete, s.rt.Store().ID(), "sessions/"+childID, ""); code != http.StatusOK {
++		t.Fatalf("expected 200 deleting idle child session, got %d", code)
++	}
++}
+diff --git a/internal/web/server.go b/internal/web/server.go
+index 2e32734..21249b8 100644
+--- a/internal/web/server.go
++++ b/internal/web/server.go
+@@ -144,15 +144,19 @@ type Server struct {
+ 	resolvedSessionDir string
+ 	onQuit             func()
+ 
+-	fileCache app.FileIndexCache
++	fileCache *app.FileIndexCache
+ 	mux       *http.ServeMux
+ 
++	hub             *sessionHub
+ 	mu              sync.Mutex
+ 	historyGen      uint64
+ 	transcript      webTranscript
+ 	activeMetaID    string
+ 	activeMeta      session.SessionMeta
+ 	switching       bool
++	retired         bool
++	inflight        int
++	outcome         string
+ 	running         bool
+ 	runningPrompt   bool
+ 	runLabel        string
+@@ -177,9 +181,18 @@ type Server struct {
+ // allowedHost enforces Host/Origin validation against DNS rebinding and CSRF; when empty
+ // (e.g. in unit tests), Host/Origin checks still block cross-site requests and require auth.
+ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Server {
++	hub := newSessionHub(allowedHost)
++	root := newWorker(rt, token, allowedHost, onQuit, hub)
++	hub.root = root
++	hub.workers[root] = true
++	return root
++}
++
++func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub *sessionHub) *Server {
+ 	allowedHosts, cookieName := buildHostPolicy(allowedHost)
+ 	resolvedSessDir, _ := session.ResolveSessionDir(rt.CWD(), rt.SessionDir())
+ 	s := &Server{
++		hub:                hub,
+ 		rt:                 rt,
+ 		token:              token,
+ 		allowedHosts:       allowedHosts,
+@@ -194,6 +207,15 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
+ 	if note := rt.Store().RecoveryNotice(); note != "" {
+ 		s.transcript.appendNotice(note, true)
+ 	}
++	for _, w := range hub.list() {
++		if w.rt.CWD() == rt.CWD() {
++			s.fileCache = w.fileCache
++			break
++		}
++	}
++	if s.fileCache == nil {
++		s.fileCache = new(app.FileIndexCache)
++	}
+ 	s.fileCache.Warmup(rt.CWD())
+ 
+ 	mux := http.NewServeMux()
+@@ -202,6 +224,8 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
+ 	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
+ 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
+ 	mux.HandleFunc("GET /api/history", s.withAPIAuth(s.handleHistory))
++	mux.HandleFunc("GET /api/jobs", s.withAPIAuth(s.handleJobs))
++	mux.HandleFunc("POST /api/activate", s.withAPIAuth(s.handleActivate))
+ 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
+ 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
+ 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
+@@ -231,11 +255,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 			writeJSONError(w, http.StatusInternalServerError, "internal server error")
+ 		}
+ 	}()
++	if id := r.URL.Query().Get("sid"); id != "" && strings.HasPrefix(r.URL.Path, "/api/") {
++		if !s.validateHost(r) || !s.validateSameOrigin(r) {
++			writeJSONError(w, http.StatusForbidden, "invalid request")
++			return
++		}
++		if !s.isAuthenticated(r) {
++			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
++			return
++		}
++		worker := s.hub.find(id)
++		if worker == nil {
++			writeJSONError(w, http.StatusNotFound, "session no longer loaded")
++			return
++		}
++		worker.mu.Lock()
++		if worker.retired || worker.stoppedLocked() || worker.rt.Store().ID() != id {
++			worker.mu.Unlock()
++			writeJSONError(w, http.StatusConflict, "session changed")
++			return
++		}
++		worker.inflight++
++		worker.mu.Unlock()
++		defer func() {
++			worker.mu.Lock()
++			worker.inflight--
++			worker.mu.Unlock()
++		}()
++		s = worker
++	}
+ 	s.mux.ServeHTTP(w, r)
+ }
+ 
+-// Stop cancels any active agent run, waits briefly for cleanup, and closes all SSE streams.
++// Stop cancels all active worker runs, waits briefly for cleanup, and closes all SSE streams.
+ func (s *Server) Stop() {
++	s.hub.mu.Lock()
++	s.hub.closed = true
++	s.hub.mu.Unlock()
++
++	var wg sync.WaitGroup
++	for _, worker := range s.hub.list() {
++		wg.Add(1)
++		go func(w *Server) {
++			defer wg.Done()
++			w.stopWorker()
++		}(worker)
++	}
++	wg.Wait()
++}
++
++func (s *Server) stopWorker() {
+ 	s.shutdownOnce.Do(func() {
+ 		close(s.shutdownCh)
+ 	})
+@@ -432,6 +501,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	default:
+ 	}
++	changes := s.hub.watch()
+ 	sub := s.broker.registerLocked()
+ 	snap := s.buildSnapshotLocked()
+ 	s.mu.Unlock()
+@@ -458,6 +528,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+ 
+ 	for {
+ 		select {
++		case <-changes:
++			changes = s.hub.watch()
++			if !writeSSEFrame(w, flusher, "jobs", []byte("{}")) {
++				return
++			}
+ 		case <-r.Context().Done():
+ 			return
+ 		case <-s.shutdownCh:
+diff --git a/internal/web/static/app.css b/internal/web/static/app.css
+index 6664419..7e6b21f 100644
+--- a/internal/web/static/app.css
++++ b/internal/web/static/app.css
+@@ -1756,3 +1756,38 @@ details.ro-group[open] > summary .chev { transform: rotate(90deg); }
+   .tb-sess { display: none; }
+   .msg-user { max-width: 96%; }
+ }
++
++.job-status {
++  font-size: 11px;
++  margin-top: 4px;
++  color: var(--text-secondary);
++  overflow: hidden;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++  font-variant-numeric: tabular-nums;
++}
++.job-status[data-status="Running"] { color: var(--green); }
++.job-status[data-status="Failed"] { color: var(--red); }
++.job-status[data-status="Stopped"] { color: var(--amber); }
++
++button.sess-title,
++button.search-group-head {
++  text-align: left;
++  border: 0;
++  padding: 0;
++  background: transparent;
++  cursor: pointer;
++}
++button.search-group-head { width: 100%; }
++.sess-row:has(.sess-title:focus-visible) {
++  outline: 2px solid var(--focus);
++  outline-offset: -2px;
++}
++
++@media (prefers-reduced-motion: reduce) {
++  *, *::before, *::after {
++    scroll-behavior: auto !important;
++    transition: none !important;
++    animation: none !important;
++  }
++}
+diff --git a/internal/web/static/app.js b/internal/web/static/app.js
+index 4bacdd7..4e026af 100644
+--- a/internal/web/static/app.js
++++ b/internal/web/static/app.js
+@@ -3,9 +3,8 @@
+ import {
+   el,
+   state,
+-  SNAPSHOT_WINDOW_THRESHOLD,
+-  SNAPSHOT_INITIAL_TAIL,
+   apiPost,
++  scoped,
+   autoSizeComposer,
+   fmtTokens,
+   initTheme,
+@@ -19,28 +18,29 @@ import { escHtml, flushIncrementalMarkdown } from './markdown.js';
+ import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
+ import {
+   addItem,
+-  applyCompactedStyling,
+   attachCardActions,
+-  clearHero,
+-  createCard,
+   initTranscriptEvents,
+-  renderHero,
+-  renderOlderBanner,
++  mountSnapshot,
++  rememberPosition,
+   scheduleAssistantFlush,
+   scheduleBashFlush,
+   scheduleFrameFlush,
+   scheduleToolFlush,
+-  scrollToBottom,
+   setExpandAllTools,
+   syncAssistantThought,
+   syncAssistantTruncBadge,
+-  syncReadOnlyGroups,
+   updateBashCardInPlace,
+   updateToolCardInPlace,
+ } from './transcript.js';
+ import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
+ import { initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
+-import { initComposerEvents, initComposerResizeObserver, submitInput } from './composer.js';
++import {
++  initComposerEvents,
++  initComposerResizeObserver,
++  loadDraft,
++  saveDraft,
++  submitInput,
++} from './composer.js';
+ 
+ // --- Stats, RunState & Snapshot ---
+ 
+@@ -164,7 +164,7 @@ function applyRunState(rs) {
+   el.btnUndo.disabled = busy;
+   el.btnFork.disabled = busy;
+   el.btnCompact.disabled = busy;
+-  el.btnNew.disabled = busy;
++  el.btnNew.disabled = false;
+   el.composer.placeholder = busy
+     ? (state.runState.runningPrompt
+       ? 'Steer while running (Enter to steer, Esc to stop)...'
+@@ -186,7 +186,17 @@ function applyRunState(rs) {
+   }
+ }
+ 
++let nextDraft = '';
++
+ function applySnapshot(snap) {
++  rememberPosition();
++  state.sid = snap.stats?.sessionId || '';
++  state.switching = false;
++  el.composer.disabled = false;
++  try {
++    sessionStorage.setItem('selected', state.sid);
++  } catch (_) {}
++
+   state.models = snap.models || [];
+   state.thinkingLevels = snap.thinkingLevels || [];
+   state.commands = snap.commands || [];
+@@ -204,46 +214,23 @@ function applySnapshot(snap) {
+     .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
+     .join('');
+ 
+-  const sessionChanged = (snap.stats?.sessionId || '') !== state.lastSessionId;
+-  state.lastSessionId = snap.stats?.sessionId || '';
++  const sessionChanged = state.sid !== state.lastSessionId;
++  state.lastSessionId = state.sid;
+   applyStats(snap.stats);
+-
+-  const visibleItems = snap.items || [];
+-  state.items.clear();
+-  state.dirtyAssistants.clear();
+-  state.dirtyTools.clear();
+-  state.dirtyBashes.clear();
+-  state.pendingScroll = false;
+-  state.programmaticScroll = false;
+-  state.lastScrollTop = 0;
+-  state.olderItems = [];
+-  state.olderBanner = null;
+-  el.transcript.innerHTML = '';
+-  if (visibleItems.length === 0) {
+-    renderHero();
+-  } else {
+-    clearHero();
+-    let mountItems = visibleItems;
+-    if (visibleItems.length > SNAPSHOT_WINDOW_THRESHOLD) {
+-      const cut = visibleItems.length - SNAPSHOT_INITIAL_TAIL;
+-      state.olderItems = visibleItems.slice(0, cut);
+-      mountItems = visibleItems.slice(cut);
+-    }
+-    const frag = document.createDocumentFragment();
+-    if (state.olderItems.length > 0) {
+-      frag.appendChild(renderOlderBanner());
+-    }
+-    for (const item of mountItems) {
+-      const rec = createCard(item);
+-      state.items.set(item.id, rec);
+-      frag.appendChild(rec.node);
+-    }
+-    el.transcript.appendChild(frag);
+-    syncReadOnlyGroups();
+-    applyCompactedStyling();
+-    scrollToBottom(true);
++  if (sessionChanged) {
++    loadDraft(state.sid, nextDraft);
++    nextDraft = '';
++    state.followTail = true;
++    state.sessionsLoaded = false;
++    state.sbSearchSeq++;
++    clearTimeout(state.sbSearchTimer);
++    state.sbSearchAbort?.abort();
++    state.sbSearchResults = null;
++    state.sbQuery = el.sbSearch.value = '';
++    if (state.find.open) closeFindBar();
+   }
+ 
++  mountSnapshot(snap);
+   applyRunState(snap.runState);
+   if (state.pendingFocusEntryId) {
+     const target = state.pendingFocusEntryId;
+@@ -271,8 +258,16 @@ function setConnBanner(show, msg, isErr, showBtn) {
+ async function diagnoseDisconnect() {
+   if (state.connProbePending || state.serverStopped) return;
+   state.connProbePending = true;
++  const active = state.sid;
+   try {
+     const res = await fetch('/api/ping', { credentials: 'same-origin' });
++    if (active && active === state.sid && res.ok) {
++      const scopedRes = await fetch(scoped('/api/ping'), { credentials: 'same-origin' });
++      if (scopedRes.status === 404 && active === state.sid) {
++        state.selectSession('');
++        return;
++      }
++    }
+     if (res.status === 401 || res.status === 403) {
+       if (es) es.close();
+       setConnBanner(true, 'Session token changed or unauthorized — open the latest URL printed by pi.', true, false);
+@@ -290,7 +285,11 @@ function connectSSE() {
+   if (es) es.close();
+   state.serverStopped = false;
+   el.connDot.className = 'conn-dot';
+-  es = new EventSource('/api/events');
++  es = new EventSource(scoped('/api/events'));
++  es.addEventListener('jobs', () => {
++    state.sessionsDirty = true;
++    maybeLoadSessions();
++  });
+ 
+   es.onopen = () => {
+     el.connDot.className = 'conn-dot live';
+@@ -314,13 +313,6 @@ function connectSSE() {
+     const { item } = JSON.parse(e.data);
+     if (item) addItem(item);
+   });
+-  es.addEventListener('item_entry_id', (e) => {
+-    const { id, entryId } = JSON.parse(e.data);
+-    const rec = state.items.get(id);
+-    if (!rec || !entryId) return;
+-    rec.item.entryId = entryId;
+-    attachCardActions(rec.node, rec.item);
+-  });
+   es.addEventListener('sessions_changed', () => {
+     state.sessionsDirty = true;
+     maybeLoadSessions();
+@@ -366,7 +358,7 @@ function connectSSE() {
+   es.addEventListener('tool_end', (e) => {
+     const { item } = JSON.parse(e.data);
+     const rec = state.items.get(item.id);
+-    if (!rec) { addItem(item); return; }
++    if (!rec) return;
+     state.dirtyTools.delete(item.id);
+     rec.item = item;
+     updateToolCardInPlace(rec);
+@@ -382,7 +374,7 @@ function connectSSE() {
+   es.addEventListener('bash_end', (e) => {
+     const { item } = JSON.parse(e.data);
+     const rec = state.items.get(item.id);
+-    if (!rec) { addItem(item); return; }
++    if (!rec) return;
+     state.dirtyBashes.delete(item.id);
+     rec.item = item;
+     updateBashCardInPlace(rec);
+@@ -441,9 +433,9 @@ function initControls() {
+ 
+   el.tbParent.addEventListener('click', async () => {
+     const pid = state.stats?.parentId;
+-    if (!pid || state.runState.running) return;
++    if (!pid) return;
+     try {
+-      await apiPost('/api/sessions/switch', { ref: pid });
++      await apiPost('/api/activate', { action: 'open', ref: pid });
+     } catch (err) {
+       showToast(err.message);
+     }
+@@ -498,10 +490,13 @@ function initControls() {
+   el.btnUndo.addEventListener('click', () => submitInput('/undo'));
+   el.btnFork.addEventListener('click', () => submitInput('/fork'));
+   el.btnCompact.addEventListener('click', () => submitInput('/compact'));
+-  el.btnNew.addEventListener('click', () => submitInput('/new'));
++  el.btnNew.addEventListener('click', () => {
++    apiPost('/api/activate', { action: 'new' }).catch((err) => showToast(err.message));
++  });
+   el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
+ 
+   document.addEventListener('keydown', (e) => {
++    if (e.defaultPrevented) return;
+     if (state.lightboxOpen && e.key === 'Escape') {
+       e.preventDefault();
+       closeLightbox();
+@@ -543,5 +538,36 @@ initFind();
+ initComposerEvents();
+ initComposerResizeObserver();
+ initControls();
+-connectSSE();
+-el.composer.focus();
++
++state.reconnect = connectSSE;
++state.selectSession = (id, extra = '') => {
++  rememberPosition();
++  saveDraft();
++  state.switching = true;
++  el.composer.disabled = true;
++  state.sid = id;
++  nextDraft = extra;
++  connectSSE();
++};
++
++async function start() {
++  let id = '';
++  try {
++    id = sessionStorage.getItem('selected') || '';
++  } catch (_) {}
++  if (id) {
++    try {
++      const res = await fetch('/api/activate', {
++        method: 'POST',
++        credentials: 'same-origin',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ action: 'open', ref: id }),
++      });
++      if (res.ok) state.sid = id;
++    } catch (_) {}
++  }
++  connectSSE();
++  el.composer.focus();
++}
++
++start();
+diff --git a/internal/web/static/cards.js b/internal/web/static/cards.js
+index d1ea7c3..3aa5c6d 100644
+--- a/internal/web/static/cards.js
++++ b/internal/web/static/cards.js
+@@ -8,6 +8,7 @@ import {
+   ICON_REWIND,
+   ICON_BRANCH,
+   apiPost,
++  scoped,
+   fmtTokens,
+   repoName,
+   showToast,
+@@ -107,8 +108,8 @@ export function pinBoxBodyToBottom(refs) {
+ 
+ async function executeBranch(entryId, mode) {
+   try {
+-    const res = await apiPost('/api/turns/branch', { entryId, mode });
+-    if (res.restoredText) setComposerDraft(res.restoredText);
++    const res = await apiPost('/api/activate', { action: 'fork', entryId, mode });
++    if (!res.sessionId && res.restoredText) setComposerDraft(res.restoredText);
+   } catch (err) {
+     showToast(err.message);
+   }
+@@ -319,7 +320,32 @@ function toolDiffStatsHtml(item) {
+   return '';
+ }
+ 
++export function loadBody(item, refs) {
++  if (refs.loading) return refs.loading;
++  refs.body.textContent = 'Loading output…';
++  refs.loading = fetch(scoped('/api/history?item=' + encodeURIComponent(item.id)), {
++    credentials: 'same-origin',
++  })
++    .then(async (res) => {
++      if (!res.ok) throw new Error();
++      const full = await res.json();
++      if (refs.item !== item) return;
++      Object.assign(item, full, { deferred: false });
++      refs.bodyHydrated = false;
++      if (item.kind === 'bash') hydrateBashBody(item, refs);
++      else hydrateToolBody(item, refs);
++    })
++    .catch(() => {
++      refs.body.textContent = 'Could not load output. Reopen to retry.';
++    })
++    .finally(() => {
++      refs.loading = null;
++    });
++  return refs.loading;
++}
++
+ export function hydrateToolBody(item, refs) {
++  if (item.deferred) return loadBody(item, refs);
+   if (refs.bodyHydrated) return;
+   refs.bodyHydrated = true;
+   refs.body.innerHTML = '';
+@@ -353,7 +379,7 @@ export function hydrateToolBody(item, refs) {
+ }
+ 
+ function populateToolCard(wrap, item, refs) {
+-  const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
++  const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
+   const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
+   const diffStats = toolDiffStatsHtml(item);
+ 
+@@ -400,7 +426,7 @@ function populateToolCard(wrap, item, refs) {
+   }
+   details.addEventListener('toggle', () => {
+     const cur = refs.item;
+-    if (details.open && (cur.toolCmd || cur.toolDiff || cur.toolOutput)) {
++    if (details.open && (cur.deferred || cur.toolCmd || cur.toolDiff || cur.toolOutput)) {
+       body.classList.remove('is-hidden');
+       hydrateToolBody(cur, refs);
+     }
+@@ -431,7 +457,7 @@ export function updateToolCardInPlace(rec) {
+   refs.roTag.classList.toggle('is-hidden', !item.toolReadOnly);
+   refs.metaEl.textContent = toolMetaLabel(item);
+ 
+-  const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
++  const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
+   refs.body.classList.toggle('is-hidden', !hasBody);
+ 
+   if (!refs.userToggled && (item.toolDiff || item.isError)) {
+@@ -501,6 +527,7 @@ function hasBashLongCmd(item) {
+ }
+ 
+ export function hydrateBashBody(item, refs) {
++  if (item.deferred) return loadBody(item, refs);
+   if (refs.bodyHydrated) return;
+   refs.bodyHydrated = true;
+   refs.body.innerHTML = '';
+@@ -535,7 +562,7 @@ export function hydrateBashBody(item, refs) {
+ function populateBashCard(wrap, item, refs) {
+   const prefix = item.bashExcluded ? '!!' : '$';
+   const scope = item.bashExcluded ? 'local' : 'context';
+-  const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
++  const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+ 
+   const details = document.createElement('details');
+   details.className = 'box-card' + (isBashError(item) ? ' err-card' : '');
+@@ -574,7 +601,7 @@ function populateBashCard(wrap, item, refs) {
+   }
+   details.addEventListener('toggle', () => {
+     const cur = refs.item;
+-    if (details.open && (hasBashLongCmd(cur) || cur.bashOutput || (cur.bashTruncated && cur.bashSpill))) {
++    if (details.open && (cur.deferred || hasBashLongCmd(cur) || cur.bashOutput || (cur.bashTruncated && cur.bashSpill))) {
+       body.classList.remove('is-hidden');
+       hydrateBashBody(cur, refs);
+     }
+@@ -599,7 +626,7 @@ export function updateBashCardInPlace(rec) {
+   refs.argEl.textContent = item.bashCmd || '';
+   refs.argEl.title = item.bashCmd || '';
+ 
+-  const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
++  const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+   refs.body.classList.toggle('is-hidden', !hasBody);
+ 
+   if (!refs.userToggled && err) {
+@@ -689,12 +716,12 @@ export function createCard(item) {
+           const btn = document.createElement('button');
+           btn.type = 'button';
+           btn.className = 'img-thumb';
+-          btn.dataset.lightboxSrc = ref.url;
++          btn.dataset.lightboxSrc = scoped(ref.url);
+           btn.dataset.lightboxCap = ref.label || '';
+           btn.title = ref.label || 'Click to view image';
+ 
+           const img = document.createElement('img');
+-          img.src = ref.url;
++          img.src = scoped(ref.url);
+           img.loading = 'lazy';
+           img.alt = ref.label || 'attached image';
+           img.addEventListener('error', () => {
+diff --git a/internal/web/static/composer.js b/internal/web/static/composer.js
+index ee83408..7344420 100644
+--- a/internal/web/static/composer.js
++++ b/internal/web/static/composer.js
+@@ -5,6 +5,7 @@ import {
+   el,
+   state,
+   apiPost,
++  scoped,
+   autoSizeComposer,
+   fmtTokens,
+   showToast,
+@@ -22,7 +23,7 @@ export async function submitInput(rawText, pendingImgs) {
+       for (const img of pendingImgs) {
+         fd.append('images', img.file, img.name);
+       }
+-      const res = await fetch('/api/input', {
++      const res = await fetch(scoped('/api/input'), {
+         method: 'POST',
+         credentials: 'same-origin',
+         body: fd,
+@@ -48,6 +49,11 @@ export function addImageFiles(fileList) {
+       showToast(`Skipped ${file.name}: exceeds 15MB limit`);
+       continue;
+     }
++    const total = state.pendingImages.reduce((sum, img) => sum + img.file.size, file.size);
++    if (total > 32 * 1024 * 1024) {
++      showToast('Attachments exceed 32 MiB. Remove an image before adding another.');
++      continue;
++    }
+     state.pendingImages.push({
+       file,
+       name: file.name || `image-${Date.now()}.png`,
+@@ -193,7 +199,7 @@ function updateAC() {
+       const ctrl = new AbortController();
+       state.acAbort = ctrl;
+       try {
+-        const res = await fetch('/api/files?q=' + encodeURIComponent(query), {
++        const res = await fetch(scoped('/api/files?q=' + encodeURIComponent(query)), {
+           credentials: 'same-origin',
+           signal: ctrl.signal,
+         });
+@@ -216,10 +222,34 @@ function updateAC() {
+   closeAC();
+ }
+ 
+-// --- Send & Composer Events ---
++// --- Per-Session Drafts & Composer Events ---
++
++const drafts = new Map();
++
++export function saveDraft() {
++  if (!state.sid || state.switching) return;
++  drafts.set(state.sid, {
++    text: el.composer.value,
++    images: state.pendingImages,
++    history: state.history,
++  });
++}
++
++export function loadDraft(id, extra = '') {
++  closeAC();
++  const saved = drafts.get(id);
++  el.composer.value = [extra, saved?.text || ''].filter(Boolean).join('\n');
++  state.pendingImages = saved?.images || [];
++  state.history = saved?.history || [];
++  state.historyIdx = -1;
++  state.draft = '';
++  renderPendingImages();
++  autoSizeComposer();
++  updateSendBtn();
++}
+ 
+ export async function doSend() {
+-  if (state.submitting) return;
++  if (state.submitting || state.switching) return;
+   const rawValue = el.composer.value;
+   const text = rawValue.trim();
+   const savedImgs = [...state.pendingImages];
+@@ -234,20 +264,30 @@ export async function doSend() {
+   closeAC();
+   autoSizeComposer();
+   updateSendBtn();
++  if (state.detached) el.jumpBtn.click();
+   state.followTail = true;
+ 
++  const sid = state.sid;
+   const res = await submitInput(text, savedImgs);
+   state.submitting = false;
+-  if (!res.ok || res.status === 'busy') {
+-    el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
+-    state.pendingImages = [...savedImgs, ...state.pendingImages];
+-    renderPendingImages();
+-    autoSizeComposer();
+-    updateSendBtn();
+-    el.composer.focus();
++  if (!res.ok || res.status === 'busy' || res.status === 'full') {
++    if (sid === state.sid && !state.switching) {
++      el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
++      state.pendingImages = [...savedImgs, ...state.pendingImages];
++      renderPendingImages();
++      autoSizeComposer();
++      updateSendBtn();
++      el.composer.focus();
++    } else if (sid) {
++      const d = drafts.get(sid) || { text: '', images: [], history: [] };
++      d.text = [rawValue, d.text].filter(Boolean).join('\n');
++      d.images = [...savedImgs, ...d.images];
++      drafts.set(sid, d);
++    }
+     return;
+   }
+   revokeImages(savedImgs);
++  if (sid !== state.sid) return;
+   if (text && (state.history.length === 0 || state.history[state.history.length - 1] !== text)) {
+     state.history.push(text);
+     if (state.history.length > 100) state.history.shift();
+@@ -255,6 +295,7 @@ export async function doSend() {
+ }
+ 
+ export function initComposerEvents() {
++  window.addEventListener('pagehide', saveDraft);
+   el.attachBtn.addEventListener('click', () => el.filePicker.click());
+   el.filePicker.addEventListener('change', () => {
+     if (el.filePicker.files?.length) addImageFiles(el.filePicker.files);
+diff --git a/internal/web/static/find.js b/internal/web/static/find.js
+index cc0cf2c..222f8d4 100644
+--- a/internal/web/static/find.js
++++ b/internal/web/static/find.js
+@@ -1,7 +1,8 @@
+ // In-transcript search (Ctrl+F), CSS Custom Highlight API word highlighting, and entry-ID navigation.
+ 
+-import { el, state } from './state.js';
+-import { allTranscriptItems, revealItemById } from './transcript.js';
++import { el, state, scoped } from './state.js';
++import { loadBody } from './cards.js';
++import { allTranscriptItems, loadRange, revealItemById } from './transcript.js';
+ 
+ const supportsCustomHighlight =
+   typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
+@@ -46,12 +47,16 @@ function collectRangesInNode(root, lowerQuery, out, limit) {
+   }
+ }
+ 
++function motionBehavior() {
++  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
++}
++
+ function scrollRangeIntoView(range) {
+   const rect = range.getBoundingClientRect();
+   if (!rect || (rect.width === 0 && rect.height === 0)) return false;
+   const vpRect = el.viewport.getBoundingClientRect();
+   const targetTop = el.viewport.scrollTop + (rect.top - vpRect.top) - vpRect.height / 2 + rect.height / 2;
+-  el.viewport.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
++  el.viewport.scrollTo({ top: Math.max(0, targetTop), behavior: motionBehavior() });
+   return true;
+ }
+ 
+@@ -138,27 +143,28 @@ export function focusRecord(rec, opts = {}) {
+       }
+       applyTextHighlights(rec, activeRanges);
+       if (activeRanges.length === 0 || !scrollRangeIntoView(activeRanges[0])) {
+-        rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
++        rec.node.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
+       }
+     });
+     return;
+   }
+ 
+-  rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
++  rec.node.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
+ }
+ 
+-export function focusEntryById(entryId) {
++export async function focusEntryById(entryId) {
+   if (!entryId) return;
+-  for (const rec of state.items.values()) {
+-    if (rec.item.entryId === entryId || rec.item.responseEntryId === entryId) {
+-      focusRecord(rec, { openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction' });
+-      return;
+-    }
++  const findMounted = () =>
++    [...state.items.values()].find(({ item }) => item.entryId === entryId || item.responseEntryId === entryId);
++  let rec = findMounted();
++  if (!rec) {
++    await loadRange({ entry: entryId });
++    rec = findMounted();
+   }
+-  const older = state.olderItems.find((it) => it.entryId === entryId || it.responseEntryId === entryId);
+-  if (older) {
+-    const rec = revealItemById(older.id);
+-    focusRecord(rec, { openBox: older.kind === 'tool' || older.kind === 'bash' || older.kind === 'compaction' });
++  if (rec) {
++    focusRecord(rec, {
++      openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction',
++    });
+   }
+ }
+ 
+@@ -212,7 +218,9 @@ export function closeFindBar() {
+   el.composer.focus();
+ }
+ 
+-export function runFind(jump = true, opts = {}) {
++let findRequest = 0;
++
++export async function runFind(jump = true, opts = {}) {
+   const q = el.findInput.value.trim().toLowerCase();
+   const force = Boolean(opts.force);
+   state.find.query = q;
+@@ -223,9 +231,25 @@ export function runFind(jump = true, opts = {}) {
+     clearSearchFocus();
+     return;
+   }
+-  for (const item of allTranscriptItems()) {
+-    const hit = matchItemFields(item, q);
+-    if (hit) state.find.matches.push({ id: item.id, opts: hit });
++  const seq = ++findRequest;
++  if (state.start > 0 || state.detached || [...state.items.values()].some((r) => r.item.deferred)) {
++    try {
++      const sid = state.sid;
++      const res = await fetch(scoped('/api/history?find=' + encodeURIComponent(q)), {
++        credentials: 'same-origin',
++      });
++      if (!res.ok) return;
++      const matches = await res.json();
++      if (seq !== findRequest || state.sid !== sid || q !== state.find.query || !state.find.open) return;
++      state.find.matches = matches.map((hit) => ({ ...hit, opts: hit }));
++    } catch (_) {
++      return;
++    }
++  } else {
++    for (const [index, item] of allTranscriptItems().entries()) {
++      const hit = matchItemFields(item, q);
++      if (hit) state.find.matches.push({ id: item.id, index, opts: hit });
++    }
+   }
+   if (state.find.matches.length === 0) {
+     el.findCount.textContent = '0 / 0';
+@@ -240,17 +264,23 @@ export function runFind(jump = true, opts = {}) {
+   state.find.index = state.find.matches.length - 1;
+   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+   if (jump) {
+-    jumpToFindMatch();
++    await jumpToFindMatch();
+   } else {
+     applyTextHighlights(null);
+   }
+ }
+ 
+-function jumpToFindMatch() {
++async function jumpToFindMatch() {
+   const m = state.find.matches[state.find.index];
+   if (!m) return;
+   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
+-  const rec = revealItemById(m.id);
++  const rec = await revealItemById(m.id, m.index);
++  if (!state.find.open || state.find.matches[state.find.index] !== m || !rec) return;
++  if (rec.item.deferred && rec.refs?.details) {
++    rec.refs.details.open = true;
++    await loadBody(rec.item, rec.refs);
++    if (!state.find.open || state.find.matches[state.find.index] !== m) return;
++  }
+   focusRecord(rec, { ...m.opts, highlight: true });
+ }
+ 
+diff --git a/internal/web/static/sidebar.js b/internal/web/static/sidebar.js
+index c8a8e67..e32e0e5 100644
+--- a/internal/web/static/sidebar.js
++++ b/internal/web/static/sidebar.js
+@@ -8,6 +8,7 @@ import {
+   ICON_TRASH,
+   apiMethod,
+   apiPost,
++  scoped,
+   isSidebarCollapsed,
+   shortModel,
+   showToast,
+@@ -38,6 +39,23 @@ export function initSidebar() {
+   el.btnCollapseSb.addEventListener('click', () => setSidebarCollapsed(true));
+   el.btnOpenSb.addEventListener('click', () => setSidebarCollapsed(false));
+ 
++  document.addEventListener('keydown', async (e) => {
++    if (!e.altKey || !['ArrowDown', 'ArrowUp'].includes(e.key) || state.modalOpen) return;
++    e.preventDefault();
++    if (isSidebarCollapsed()) {
++      setSidebarCollapsed(false);
++      await maybeLoadSessions();
++    }
++    const list = e.shiftKey
++      ? state.sessions.filter((s) => s.id === state.sid || ['Needs input', 'Failed'].includes(s.status))
++      : state.sessions;
++    if (list.length < 2) return;
++    const index = list.findIndex((s) => s.id === state.sid);
++    const base = index >= 0 ? index : 0;
++    const next = list[(base + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length];
++    apiPost('/api/activate', { action: 'open', ref: next.id }).catch((err) => showToast(err.message));
++  });
++
+   el.sbSearch.addEventListener('input', triggerSidebarSearch);
+   el.sbSearchClear.addEventListener('click', () => {
+     el.sbSearch.value = '';
+@@ -63,9 +81,13 @@ function startInlineRename(row, sessionItem) {
+     if (finished) return;
+     finished = true;
+     if (save) {
++      const nextTitle = input.value.trim();
+       try {
+-        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: input.value.trim() });
+-        showToast(input.value.trim() ? 'Session renamed.' : 'Custom title cleared.');
++        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: nextTitle });
++        sessionItem.title = nextTitle;
++        showToast(nextTitle ? 'Session renamed.' : 'Custom title cleared.');
++        renderSidebarList();
++        await maybeLoadSessions();
+         return;
+       } catch (err) {
+         showToast(err.message);
+@@ -107,7 +129,7 @@ function confirmDeleteSession(s) {
+ function renderSessionRow(s) {
+   const row = document.createElement('div');
+   row.className = 'sess-row' + (s.current ? ' current' : '');
+-  row.tabIndex = 0;
++  row.dataset.session = s.id;
+ 
+   const head = document.createElement('div');
+   head.className = 'sess-head';
+@@ -126,9 +148,12 @@ function renderSessionRow(s) {
+     head.appendChild(g);
+   }
+ 
+-  const title = document.createElement('div');
++  const title = document.createElement('button');
++  title.type = 'button';
+   title.className = 'sess-title';
+   title.textContent = s.title || s.preview || 'New session';
++  title.setAttribute('aria-current', s.current ? 'true' : 'false');
++  title.setAttribute('aria-label', [s.title || s.preview || s.id, s.status].filter(Boolean).join(', '));
+   head.appendChild(title);
+ 
+   const acts = document.createElement('div');
+@@ -166,16 +191,19 @@ function renderSessionRow(s) {
+     confirmDeleteSession(s);
+   });
+ 
+-  acts.append(btnPin, btnRen, btnDel);
++  if (!s.ephemeral && s.path) acts.append(btnPin, btnRen);
++  acts.append(btnDel);
+   head.appendChild(acts);
+ 
+   const sub = document.createElement('div');
+   sub.className = 'sess-sub';
+-  const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
++  const count = !s.fileSize ? '' : (s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`);
+   const dateShort = (s.updatedAt || '').slice(5);
+   const modelTag = shortModel(s.model);
+   const leftText = modelTag ? `${s.id} · ${modelTag}` : s.id;
+-  sub.innerHTML = `<span class="sess-sub-left">${escHtml(leftText)}</span><span class="sess-sub-right">${escHtml(dateShort)} · ${count}</span>`;
++  sub.innerHTML =
++    `<span class="sess-sub-left">${escHtml(leftText)}</span>` +
++    `<span class="sess-sub-right">${[escHtml(dateShort), count].filter(Boolean).join(' · ')}</span>`;
+ 
+   const tipLines = [s.title || s.preview || s.id];
+   if (s.model) tipLines.push(`Model: ${s.model}`);
+@@ -185,10 +213,19 @@ function renderSessionRow(s) {
+   row.title = tipLines.join('\n');
+ 
+   row.append(head, sub);
++  if (s.status) {
++    const job = document.createElement('div');
++    job.className = 'job-status';
++    job.dataset.status = s.status;
++    job.dataset.since = String(s.startedAtMs || 0);
++    if (s.runLabel) job.dataset.label = s.runLabel;
++    updateStatus(job);
++    row.append(job);
++  }
+   row.addEventListener('click', async () => {
+     if (s.current) return;
+     try {
+-      await apiPost('/api/sessions/switch', { ref: s.id });
++      await apiPost('/api/activate', { action: 'open', ref: s.id });
+       if (window.innerWidth < 760) setSidebarCollapsed(true);
+     } catch (err) {
+       showToast(err.message);
+@@ -198,11 +235,6 @@ function renderSessionRow(s) {
+ }
+ 
+ export function renderSidebarList() {
+-  if (state.stats?.ephemeral) {
+-    el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
+-    return;
+-  }
+-
+   const q = state.sbQuery.trim().toLowerCase();
+   if (q && state.sbSearchResults !== null) {
+     if (!state.sbSearchResults.length) {
+@@ -214,14 +246,15 @@ export function renderSidebarList() {
+       const s = hit.session;
+       const grp = document.createElement('div');
+       grp.className = 'search-group';
+-      const head = document.createElement('div');
++      const head = document.createElement('button');
++      head.type = 'button';
+       head.className = 'search-group-head';
+       head.innerHTML =
+         `<span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>` +
+         `<span class="sess-glyph">${hit.hitCount}</span>`;
+       head.addEventListener('click', async () => {
+         if (!s.current) {
+-          try { await apiPost('/api/sessions/switch', { ref: s.id }); }
++          try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
+           catch (err) { showToast(err.message); }
+         }
+         if (window.innerWidth < 760) setSidebarCollapsed(true);
+@@ -238,7 +271,7 @@ export function renderSidebarList() {
+             if (m.entryId) focusEntryById(m.entryId);
+           } else {
+             state.pendingFocusEntryId = m.entryId || '';
+-            try { await apiPost('/api/sessions/switch', { ref: s.id }); }
++            try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
+             catch (err) { state.pendingFocusEntryId = ''; showToast(err.message); }
+           }
+           if (window.innerWidth < 760) setSidebarCollapsed(true);
+@@ -262,7 +295,8 @@ export function renderSidebarList() {
+     );
+   }
+   if (!list.length) {
+-    el.sessionsList.innerHTML = `<div class="sb-empty">${q ? 'Searching...' : 'No saved sessions'}</div>`;
++    const emptyMsg = q ? 'Searching...' : (state.stats?.ephemeral ? 'Ephemeral (--no-session)' : 'No saved sessions');
++    el.sessionsList.innerHTML = `<div class="sb-empty">${emptyMsg}</div>`;
+     return;
+   }
+   const frag = document.createDocumentFragment();
+@@ -274,6 +308,7 @@ export function renderSidebarList() {
+ }
+ 
+ export function triggerSidebarSearch() {
++  state.sbSearchSeq++;
+   clearTimeout(state.sbSearchTimer);
+   if (state.sbSearchAbort) {
+     state.sbSearchAbort.abort();
+@@ -288,12 +323,12 @@ export function triggerSidebarSearch() {
+   const trimmed = q.trim();
+   if (trimmed.length < 2 || state.stats?.ephemeral) return;
+ 
+-  const seq = ++state.sbSearchSeq;
++  const seq = state.sbSearchSeq;
+   state.sbSearchTimer = setTimeout(async () => {
+     const ctrl = new AbortController();
+     state.sbSearchAbort = ctrl;
+     try {
+-      const res = await fetch('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30', {
++      const res = await fetch(scoped('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30'), {
+         credentials: 'same-origin',
+         signal: ctrl.signal,
+       });
+@@ -306,25 +341,55 @@ export function triggerSidebarSearch() {
+   }, 220);
+ }
+ 
+-export async function maybeLoadSessions() {
+-  if (state.stats?.ephemeral) {
+-    state.sessions = [];
+-    state.sessionsLoaded = true;
+-    state.sessionsDirty = false;
+-    renderSidebarList();
+-    return;
++function updateStatus(node) {
++  const { status, since, label } = node.dataset;
++  if (status === 'Running') {
++    const secs = Number(since) > 0 ? Math.max(0, Math.floor((Date.now() - Number(since)) / 1000)) : 0;
++    node.textContent = label ? `${label} · ${secs}s` : `Running · ${secs}s`;
++  } else {
++    node.textContent = status;
+   }
++}
++
++setInterval(() => {
++  el.sessionsList.querySelectorAll('.job-status[data-status="Running"]').forEach(updateStatus);
++}, 1000);
++
++let listSeq = 0;
++
++export async function maybeLoadSessions() {
+   if (isSidebarCollapsed()) {
+     state.sessionsDirty = true;
+     return;
+   }
++  const seq = ++listSeq;
++  const sid = state.sid;
+   try {
+-    const res = await fetch('/api/sessions', { credentials: 'same-origin' });
+-    if (!res.ok) return;
+-    const data = await res.json();
+-    state.sessions = data.sessions || [];
++    const [sessionsRes, jobsRes] = await Promise.all([
++      state.stats?.ephemeral
++        ? Promise.resolve({})
++        : fetch(scoped('/api/sessions'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : {})),
++      fetch(scoped('/api/jobs'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)),
++    ]);
++    if (seq !== listSeq || sid !== state.sid || !Array.isArray(jobsRes)) return;
++
++    const rows = new Map((sessionsRes.sessions || []).map((s) => [s.id, { ...s, current: s.id === sid }]));
++    for (const j of jobsRes) {
++      const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
++      rows.set(j.id, {
++        ...old,
++        ...j,
++        title: old.title || j.title,
++        current: j.id === sid,
++      });
++    }
++    state.sessions = [...rows.values()].sort(
++      (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
++    );
+     state.sessionsLoaded = true;
+     state.sessionsDirty = false;
+-    renderSidebarList();
++    if (!el.sessionsList.querySelector('.sess-rename-input')) {
++      renderSidebarList();
++    }
+   } catch (_) {}
+ }
+diff --git a/internal/web/static/state.js b/internal/web/static/state.js
+index 099e6ca..3cb0133 100644
+--- a/internal/web/static/state.js
++++ b/internal/web/static/state.js
+@@ -70,14 +70,16 @@ export const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="
+ export const ICON_TRASH = '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+ 
+ export const supportsFieldSizing = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
+-export const SNAPSHOT_WINDOW_THRESHOLD = 200;
+-export const SNAPSHOT_INITIAL_TAIL = 120;
+-export const SNAPSHOT_OLDER_BATCH = 80;
+ 
+ export const state = {
++  sid: '',
++  switching: false,
+   items: new Map(), // id -> { item, node, refs }
+-  olderItems: [],   // Leading historical items deferred until user clicks "Load earlier"
+-  olderBanner: null,
++  start: 0,
++  total: 0,
++  detached: false,
++  selectSession: null,
++  reconnect: null,
+   stats: null,
+   runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },
+   models: [],
+@@ -190,15 +192,29 @@ export function syncSelectValue(sel, val) {
+   sel.value = val;
+ }
+ 
++export function scoped(path) {
++  if (!state.sid) return path;
++  const url = new URL(path, location.origin);
++  url.searchParams.set('sid', state.sid);
++  return url.pathname + url.search;
++}
++
+ export async function apiMethod(method, path, body) {
+   const opts = { method, credentials: 'same-origin' };
+   if (body !== undefined) {
+     opts.headers = { 'Content-Type': 'application/json' };
+     opts.body = JSON.stringify(body);
+   }
+-  const res = await fetch(path, opts);
++  const origin = state.sid;
++  const res = await fetch(scoped(path), opts);
+   const data = await res.json().catch(() => ({}));
+   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
++  if (origin === state.sid && state.selectSession) {
++    const target = data.sessionId || (data.deletedId === origin && data.defaultSession);
++    if (target && target !== origin) {
++      state.selectSession(target, data.restoredText || '');
++    }
++  }
+   return data;
+ }
+ 
+@@ -222,7 +238,7 @@ export function updateSendBtn() {
+ 
+ export function setComposerDraft(text) {
+   if (!text) return;
+-  el.composer.value = text;
++  el.composer.value = [text, el.composer.value].filter(Boolean).join('\n');
+   autoSizeComposer();
+   updateSendBtn();
+   el.composer.focus();
+diff --git a/internal/web/static/transcript.js b/internal/web/static/transcript.js
+index ea84802..ff18a9e 100644
+--- a/internal/web/static/transcript.js
++++ b/internal/web/static/transcript.js
+@@ -4,7 +4,8 @@
+ import {
+   el,
+   state,
+-  SNAPSHOT_OLDER_BATCH,
++  scoped,
++  showToast,
+   setComposerDraft,
+ } from './state.js';
+ import { flushIncrementalMarkdown } from './markdown.js';
+@@ -57,43 +58,27 @@ export function scrollToBottom(force) {
+   el.jumpBtn.classList.remove('show');
+ }
+ 
+-function flushToolOutput(rec) {
++function flushBoxOutput(rec) {
+   const item = rec.item;
+   const refs = rec.refs;
+-  const output = item.toolOutput || '';
+-  if (output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
++  const isBash = item.kind === 'bash';
++  const output = (isBash ? item.bashOutput : item.toolOutput) || '';
++  if (!isBash && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
+     refs.autoOpened = true;
+     refs.details.open = true;
+   }
+   if (refs.details?.open) {
+     refs.body.classList.remove('is-hidden');
+-    if (!refs.bodyHydrated) hydrateToolBody(item, refs);
+-    if (!refs.outputPre && output) {
+-      const pre = document.createElement('pre');
+-      pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+-      refs.body.appendChild(pre);
+-      refs.outputPre = pre;
+-      refs.bodyKind = 'text';
+-    }
+-    if (refs.outputPre) {
+-      refs.outputPre.textContent = output;
+-      pinBoxBodyToBottom(refs);
++    if (!refs.bodyHydrated) {
++      if (isBash) hydrateBashBody(item, refs);
++      else hydrateToolBody(item, refs);
+     }
+-  }
+-}
+-
+-function flushBashOutput(rec) {
+-  const item = rec.item;
+-  const refs = rec.refs;
+-  const output = item.bashOutput || '';
+-  if (refs.details?.open) {
+-    refs.body.classList.remove('is-hidden');
+-    if (!refs.bodyHydrated) hydrateBashBody(item, refs);
+     if (!refs.outputPre && output) {
+       const pre = document.createElement('pre');
+-      pre.className = 'box-pre';
++      pre.className = 'box-pre' + (!isBash && item.isError ? ' err-text' : '');
+       refs.body.appendChild(pre);
+       refs.outputPre = pre;
++      if (!isBash) refs.bodyKind = 'text';
+     }
+     if (refs.outputPre) {
+       refs.outputPre.textContent = output;
+@@ -124,13 +109,13 @@ export function scheduleFrameFlush(wantScroll = true) {
+ 
+     for (const toolId of state.dirtyTools) {
+       const rec = state.items.get(toolId);
+-      if (rec) flushToolOutput(rec);
++      if (rec) flushBoxOutput(rec);
+     }
+     state.dirtyTools.clear();
+ 
+     for (const bashId of state.dirtyBashes) {
+       const rec = state.items.get(bashId);
+-      if (rec) flushBashOutput(rec);
++      if (rec) flushBoxOutput(rec);
+     }
+     state.dirtyBashes.clear();
+ 
+@@ -157,6 +142,20 @@ export function scheduleBashFlush(id) {
+ }
+ 
+ export function addItem(item) {
++  if (state.items.has(item.id)) return;
++  state.total++;
++  if (state.detached || (!state.followTail && state.items.size >= 240)) {
++    state.detached = true;
++    el.jumpBtn.classList.add('show');
++    return;
++  }
++  if (state.items.size >= 240) {
++    const tail = allTranscriptItems().slice(-119);
++    tail.push(item);
++    mountRange(tail, state.total - tail.length, state.total);
++    scheduleFrameFlush(true);
++    return;
++  }
+   clearHero();
+   const rec = createCard(item);
+   state.items.set(item.id, rec);
+@@ -233,7 +232,7 @@ export function setExpandAllTools(expand) {
+ // --- Windowed History & Compaction Styling ---
+ 
+ export function allTranscriptItems() {
+-  const out = [...state.olderItems];
++  const out = [];
+   for (const child of el.transcript.children) {
+     if (child.classList?.contains('ro-group')) {
+       const body = child._refs?.body || child.querySelector(':scope > .ro-group-body');
+@@ -289,93 +288,149 @@ export function applyCompactedStyling() {
+   el.transcript.querySelectorAll('details.ro-group').forEach((g) => updateReadOnlyGroupSummary(g));
+ }
+ 
+-export function renderOlderBanner() {
+-  if (state.olderItems.length === 0) {
+-    if (state.olderBanner) {
+-      state.olderBanner.remove();
+-      state.olderBanner = null;
+-    }
+-    return null;
++let pageRequest = 0;
++const positions = new Map();
++
++export function rememberPosition() {
++  if (!state.sid || state.switching) return;
++  if (state.followTail && !state.detached) {
++    positions.delete(state.sid);
++    return;
+   }
+-  if (!state.olderBanner) {
+-    const wrap = document.createElement('div');
+-    wrap.className = 'load-older-wrap';
+-    const btn = document.createElement('button');
+-    btn.type = 'button';
+-    btn.className = 'load-older-btn';
+-    btn.addEventListener('click', loadOlderBatch);
+-    wrap.appendChild(btn);
+-    state.olderBanner = wrap;
++  const top = el.viewport.getBoundingClientRect().top;
++  for (const [id, { node, item }] of state.items) {
++    const rect = node.getBoundingClientRect();
++    if (rect.height && rect.bottom > top) {
++      positions.set(state.sid, {
++        scroll: el.viewport.scrollTop,
++        id,
++        entry: item.entryId,
++        delta: rect.top - top,
++        start: state.start,
++      });
++      break;
++    }
+   }
+-  const nextBatch = Math.min(SNAPSHOT_OLDER_BATCH, state.olderItems.length);
+-  state.olderBanner.firstChild.textContent =
+-    `↑ Load ${nextBatch} earlier items (${state.olderItems.length} hidden)`;
+-  return state.olderBanner;
+ }
+ 
+-export function loadOlderBatch() {
+-  if (state.olderItems.length === 0) return;
+-  const prevHeight = el.viewport.scrollHeight;
+-  const prevTop = el.viewport.scrollTop;
++function restoreAnchor(pos) {
++  const rec =
++    state.items.get(pos.id) ||
++    [...state.items.values()].find((r) => pos.entry && r.item.entryId === pos.entry);
++  if (!rec) return false;
++  state.followTail = false;
++  state.programmaticScroll = true;
++  const align = () => {
++    if (!rec.node.isConnected || state.followTail) return;
++    state.programmaticScroll = true;
++    el.viewport.scrollTop =
++      pos.scroll < 2 && pos.start === state.start
++        ? 0
++        : el.viewport.scrollTop +
++          rec.node.getBoundingClientRect().top -
++          el.viewport.getBoundingClientRect().top -
++          pos.delta;
++  };
++  align();
++  requestAnimationFrame(align);
++  state.lastScrollTop = el.viewport.scrollTop;
++  el.jumpBtn.classList.add('show');
++  return true;
++}
++
++function pageButton(text, start) {
++  const wrap = document.createElement('div');
++  wrap.className = 'load-older-wrap';
++  const btn = document.createElement('button');
++  btn.type = 'button';
++  btn.className = 'load-older-btn';
++  btn.textContent = text;
++  btn.addEventListener('click', () => loadRange({ start }));
++  wrap.appendChild(btn);
++  return wrap;
++}
++
++export function mountRange(items, start, total) {
++  pageRequest++;
++  stopLazyExpand();
++  state.start = start;
++  state.total = total;
++  state.detached = start + items.length < total;
++  state.items.clear();
++  state.dirtyAssistants.clear();
++  state.dirtyTools.clear();
++  state.dirtyBashes.clear();
++  state.pendingScroll = false;
+ 
+-  const start = Math.max(0, state.olderItems.length - SNAPSHOT_OLDER_BATCH);
+-  const batch = state.olderItems.splice(start);
+   const frag = document.createDocumentFragment();
+-  for (const item of batch) {
++  if (start > 0) {
++    frag.appendChild(pageButton('↑ Earlier · ' + start, Math.max(0, start - 100)));
++  }
++  for (const item of items) {
+     const rec = createCard(item);
+     state.items.set(item.id, rec);
+     frag.appendChild(rec.node);
+   }
+-
+-  const banner = state.olderBanner;
+-  if (banner && banner.parentNode === el.transcript) {
+-    banner.after(frag);
++  if (state.detached) {
++    frag.appendChild(pageButton('↓ Newer · ' + (total - start - items.length), start + items.length - 10));
++  }
++  el.transcript.replaceChildren(frag);
++  el.viewport.classList.toggle('empty-mode', items.length === 0);
++  if (!items.length) {
++    renderHero();
+   } else {
+-    el.transcript.prepend(frag);
++    syncReadOnlyGroups();
++    applyCompactedStyling();
+   }
+-  renderOlderBanner();
+-  syncReadOnlyGroups();
+-  applyCompactedStyling();
++}
+ 
+-  const delta = el.viewport.scrollHeight - prevHeight;
+-  if (delta !== 0) {
+-    state.programmaticScroll = true;
+-    el.viewport.scrollTop = prevTop + delta;
++export function mountSnapshot(snap) {
++  const items = snap.items || [];
++  const total = snap.total ?? items.length;
++  const pos = positions.get(state.sid);
++  mountRange(items, total - items.length, total);
++  if (pos && !state.pendingFocusEntryId) {
++    if (restoreAnchor(pos)) return;
++    if (pos.start < state.start) {
++      loadRange({ start: pos.start }, pos);
++      return;
++    }
+   }
+-  state.lastScrollTop = el.viewport.scrollTop;
++  state.followTail = true;
++  scrollToBottom(true);
+ }
+ 
+-export function revealItemById(itemId) {
+-  if (state.items.has(itemId)) return state.items.get(itemId);
+-  const idx = state.olderItems.findIndex((it) => it.id === itemId);
+-  if (idx < 0) return null;
+-
+-  const prevHeight = el.viewport.scrollHeight;
+-  const prevTop = el.viewport.scrollTop;
+-  const batch = state.olderItems.splice(idx);
+-  const frag = document.createDocumentFragment();
+-  for (const item of batch) {
+-    const rec = createCard(item);
+-    state.items.set(item.id, rec);
+-    frag.appendChild(rec.node);
+-  }
+-  const banner = state.olderBanner;
+-  if (banner && banner.parentNode === el.transcript) {
+-    banner.after(frag);
+-  } else {
+-    el.transcript.prepend(frag);
++export async function loadRange(params, pos = null) {
++  const seq = ++pageRequest;
++  const sid = state.sid;
++  try {
++    const res = await fetch(scoped('/api/history?' + new URLSearchParams(params)), {
++      credentials: 'same-origin',
++    });
++    if (!res.ok) throw new Error('History moved. Try again.');
++    const page = await res.json();
++    if (seq !== pageRequest || sid !== state.sid) return;
++    // Live appends won the race; retain total and any actively streamed cards.
++    if (page.total < state.total) page.total = state.total;
++    page.items = page.items.map((item) => state.items.get(item.id)?.item || item);
++    state.followTail = false;
++    mountRange(page.items, page.start, page.total);
++    if (!pos || !restoreAnchor(pos)) {
++      state.programmaticScroll = true;
++      el.viewport.scrollTop = 0;
++      state.lastScrollTop = 0;
++    }
++    el.jumpBtn.classList.add('show');
++  } catch (err) {
++    if (seq === pageRequest) showToast(err.message);
+   }
+-  renderOlderBanner();
+-  syncReadOnlyGroups();
+-  applyCompactedStyling();
++}
+ 
+-  const delta = el.viewport.scrollHeight - prevHeight;
+-  if (delta !== 0) {
+-    state.programmaticScroll = true;
+-    el.viewport.scrollTop = prevTop + delta;
++export async function revealItemById(id, index) {
++  if (!state.items.has(id)) {
++    await loadRange({ around: index });
+   }
+-  state.lastScrollTop = el.viewport.scrollTop;
+-  return state.items.get(itemId) || null;
++  return state.items.get(id) || null;
+ }
+ 
+ export function initTranscriptEvents() {
+@@ -389,7 +444,7 @@ export function initTranscriptEvents() {
+       el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);
+       return;
+     }
+-    if (near) {
++    if (near && !state.detached) {
+       state.followTail = true;
+     } else if (curTop < state.lastScrollTop - 2) {
+       state.followTail = false;
+@@ -399,6 +454,13 @@ export function initTranscriptEvents() {
+   }, { passive: true });
+ 
+   el.jumpBtn.addEventListener('click', () => {
++    if (state.detached) {
++      positions.delete(state.sid);
++      state.detached = false;
++      state.followTail = true;
++      state.reconnect?.();
++      return;
++    }
+     state.followTail = true;
+     scrollToBottom(true);
+   });
+-- 
+2.53.0.windows.1
+

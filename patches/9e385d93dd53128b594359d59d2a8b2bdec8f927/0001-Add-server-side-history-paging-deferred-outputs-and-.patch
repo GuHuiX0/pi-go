@@ -1,0 +1,1098 @@
+From 9e385d93dd53128b594359d59d2a8b2bdec8f927 Mon Sep 17 00:00:00 2001
+From: zhe liu <z5513649@ad.unsw.edu.au>
+Date: Tue, 15 Dec 2026 02:07:12 -0500
+Subject: [PATCH] Add server-side history paging, deferred outputs, and bounded
+ SSE/queue caches
+
+---
+ internal/web/bridge.go           | 209 ++++++++++++++++++++++++-------
+ internal/web/broker.go           |  32 +++--
+ internal/web/handlers.go         |  39 ++++--
+ internal/web/history.go          | 137 ++++++++++++++++++++
+ internal/web/history_test.go     |  75 +++++++++++
+ internal/web/reliability_test.go | 148 ++++++++++++++++++++++
+ internal/web/server.go           |  23 +++-
+ internal/web/transcript.go       |  20 +--
+ 8 files changed, 605 insertions(+), 78 deletions(-)
+ create mode 100644 internal/web/history.go
+ create mode 100644 internal/web/history_test.go
+ create mode 100644 internal/web/reliability_test.go
+
+diff --git a/internal/web/bridge.go b/internal/web/bridge.go
+index c2bb4e7..42341b6 100644
+--- a/internal/web/bridge.go
++++ b/internal/web/bridge.go
+@@ -5,18 +5,34 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"log"
++	"os"
+ 	"path/filepath"
++	"runtime/debug"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	"google.golang.org/genai"
+ 
+ 	"pi-go/internal/agent"
+ 	"pi-go/internal/app"
++	"pi-go/internal/limits"
+ 	"pi-go/internal/llm"
+ 	"pi-go/internal/session"
+ )
+ 
++const (
++	maxQueuedPrompts = 16
++	maxPendingBytes  = 48 << 20
++)
++
++var (
++	globalPendingCap = int64(limits.Setting("PI_QUEUE_MIB", 192, 4096)) << 20
++	globalPending    atomic.Int64
++)
++
+ // preparedInput holds a parsed user submission whose @image files and uploads have
+ // already been resolved into a *genai.Content outside s.mu.
+ type preparedInput struct {
+@@ -38,6 +54,9 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
+ 	if parsed.Kind == app.InputPrompt {
+ 		var imgLabels []string
+ 		prep.content, imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
++		if prep.content == nil {
++			return prep
++		}
+ 		prep.imgRefs = app.InlineImageRefsFromContent(prep.content, imgLabels)
+ 		prep.blobs = extractBlobsWithRefs(prep.content, prep.imgRefs)
+ 		for i, u := range uploads {
+@@ -51,6 +70,44 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
+ 	return prep
+ }
+ 
++func (p preparedInput) size() int64 {
++	n := int64(len(p.parsed.Raw))
++	for _, blob := range p.blobs {
++		n += int64(len(blob.data))
++	}
++	return n
++}
++
++func (s *Server) reserveLocked(p preparedInput) bool {
++	n := p.size()
++	if len(s.queuedSteering)+len(s.queuedFollowUps) >= maxQueuedPrompts || s.pending+n > maxPendingBytes {
++		return false
++	}
++	if globalPending.Add(n) > globalPendingCap {
++		globalPending.Add(-n)
++		return false
++	}
++	s.pending += n
++	return true
++}
++
++func (s *Server) releaseLocked(p preparedInput) {
++	n := p.size()
++	globalPending.Add(-n)
++	s.pending -= n
++}
++
++func shortPreview(v string) string {
++	if len(v) <= 160 {
++		return v
++	}
++	v = v[:160]
++	for len(v) > 0 && !utf8.ValidString(v) {
++		v = v[:len(v)-1]
++	}
++	return v
++}
++
+ // SubmitInitial queues an initial CLI prompt through the exact same input pipeline as the WebUI.
+ func (s *Server) SubmitInitial(raw string) {
+ 	raw = strings.TrimSpace(raw)
+@@ -58,6 +115,12 @@ func (s *Server) SubmitInitial(raw string) {
+ 		return
+ 	}
+ 	prep := prepareInput(s.rt.CWD(), raw, nil)
++	if prep.parsed.Kind == app.InputPrompt && prep.content == nil {
++		s.mu.Lock()
++		s.transcript.appendNotice("attachment budget exceeded", true)
++		s.mu.Unlock()
++		return
++	}
+ 	_, _ = s.submitPrepared(prep)
+ }
+ 
+@@ -69,7 +132,7 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
+-	if s.switching {
++	if s.switching || s.stoppedLocked() {
+ 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
+ 		return false, "busy"
+ 	}
+@@ -81,13 +144,16 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
+ 			})
+ 			return false, "busy"
+ 		}
++		if !s.reserveLocked(prep) {
++			s.broadcastLocked("toast", map[string]any{"message": "Queue full — keep this draft and retry in a moment."})
++			return false, "full"
++		}
+ 		if s.runningPrompt {
+ 			for _, w := range prep.warnings {
+ 				if item := s.transcript.appendNotice(w, true); item != nil {
+ 					s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 				}
+ 			}
+-			s.rt.EnqueueSteering(prep.content)
+ 			s.queuedSteering = append(s.queuedSteering, prep)
+ 			s.broadcastLocked("run_state", s.buildRunStateLocked())
+ 			return false, "steered"
+@@ -98,18 +164,10 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
+ 	}
+ 
+ 	switch prep.parsed.Kind {
+-	case app.InputBashContext:
+-		cmd := prep.parsed.Command
+-		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
+-			_, err := s.rt.ExecBash(ctx, cmd, false, emit)
+-			return err
+-		})
+-		return false, "bash"
+-
+-	case app.InputBashExcluded:
+-		cmd := prep.parsed.Command
++	case app.InputBashContext, app.InputBashExcluded:
++		cmd, excluded := prep.parsed.Command, prep.parsed.Kind == app.InputBashExcluded
+ 		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
+-			_, err := s.rt.ExecBash(ctx, cmd, true, emit)
++			_, err := s.rt.ExecBash(ctx, cmd, excluded, emit)
+ 			return err
+ 		})
+ 		return false, "bash"
+@@ -122,7 +180,7 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
+ 
+ func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status string) {
+ 	s.mu.Lock()
+-	if s.switching {
++	if s.switching || s.stoppedLocked() {
+ 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
+ 		s.mu.Unlock()
+ 		return false, "busy"
+@@ -135,20 +193,6 @@ func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status strin
+ 		return false, "busy"
+ 	}
+ 
+-	switch prep.parsed.Command {
+-	case "quit", "exit", "q":
+-		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
+-		s.mu.Unlock()
+-		return true, "quit"
+-	case "compact":
+-		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
+-			_, err := s.rt.Compact(ctx, prep.parsed.Args, emit)
+-			return err
+-		})
+-		s.mu.Unlock()
+-		return false, "compacting"
+-	}
+-
+ 	s.switching = true
+ 	baseSeq := s.transcript.seq
+ 	s.mu.Unlock()
+@@ -232,13 +276,21 @@ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
+ 			s.broadcastLocked("item_add", map[string]any{"item": *item})
+ 		}
+ 	}
+-	s.putMemBlobsLocked(prep.blobs)
+-	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgRefs); item != nil {
+-		s.broadcastLocked("item_add", map[string]any{"item": *item})
+-	}
++	s.submitting = prep
+ 	content := prep.content
+ 	s.startAsyncRunLocked("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
+-		return s.rt.PromptContent(ctx, content, emit)
++		return s.rt.PromptContent(agent.WithSteering(ctx, func() []*genai.Content {
++			s.mu.Lock()
++			defer s.mu.Unlock()
++			if ctx.Err() != nil {
++				return nil
++			}
++			queued := make([]*genai.Content, len(s.queuedSteering))
++			for i, q := range s.queuedSteering {
++				queued[i] = q.content
++			}
++			return queued
++		}), content, emit)
+ 	})
+ }
+ 
+@@ -257,8 +309,50 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
+ 
+ 	go func() {
+ 		defer close(done)
+-		err := fn(ctx, s.handleAgentEvent)
++		defer cancel()
++
++		interrupted := false
++		err := func() (err error) {
++			defer func() {
++				if v := recover(); v != nil {
++					interrupted = true
++					log.Printf("run interrupted: %v\n%s", v, debug.Stack())
++					err = errors.New("run interrupted by an internal error")
++				}
++			}()
++			release, rerr := s.rt.Store().BeginRun()
++			if rerr != nil {
++				return rerr
++			}
++			defer release()
++			return fn(ctx, s.handleAgentEvent)
++		}()
++
++		if interrupted || errors.Is(err, session.ErrConflict) {
++			st := s.rt.Store()
++			if path := st.FilePath(); path != "" {
++				if _, statErr := os.Stat(path); statErr == nil {
++					if reloadErr := s.rt.SwitchSession(path); reloadErr != nil {
++						err = errors.Join(err, reloadErr)
++					} else {
++						err = fmt.Errorf("%w. Saved history refreshed", err)
++					}
++				}
++			}
++			s.mu.Lock()
++			seq := s.transcript.seq
++			s.mu.Unlock()
++			var released bool
++			s.commitReloadedTranscript(&released, seq, nil)
++		}
++
+ 		s.mu.Lock()
++		if ctx.Err() != nil && err == nil {
++			err = ctx.Err()
++		}
++		if s.stoppedLocked() {
++			err = context.Canceled
++		}
+ 		s.finishRunLocked(err)
+ 		s.mu.Unlock()
+ 	}()
+@@ -373,8 +467,11 @@ func (s *Server) handleAgentEvent(ev agent.Event) {
+ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttachmentRef, preBlobs []memBlob) {
+ 	switch ev.Kind {
+ 	case agent.EventTurnStart:
+-		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
+-			s.broadcastLocked("item_entry_id", map[string]any{"id": id, "entryId": ev.EntryID})
++		prep := s.submitting
++		s.submitting = preparedInput{}
++		s.putMemBlobsLocked(prep.blobs)
++		if item := s.transcript.appendUser(ev.EntryID, prep.parsed.Raw, prep.imgRefs); item != nil {
++			s.broadcastLocked("item_add", itemEventPayload{Item: *item})
+ 		}
+ 
+ 	case agent.EventThoughtDelta:
+@@ -447,6 +544,8 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
+ 		blobs := preBlobs
+ 		if len(s.queuedSteering) > 0 {
+ 			queued := s.queuedSteering[0]
++			s.releaseLocked(queued)
++			s.queuedSteering[0] = preparedInput{}
+ 			s.queuedSteering = s.queuedSteering[1:]
+ 			if len(queued.imgRefs) > 0 {
+ 				imgRefs = queued.imgRefs
+@@ -502,17 +601,27 @@ func (s *Server) finishRunLocked(err error) {
+ 			}
+ 		}
+ 
+-		// Return any unconsumed steering/follow-ups to the composer (and explicitly report
+-		// any uploaded images that weren't sent so nothing vanishes silently).
++		// Return any unconsumed steering/follow-ups (plus an unpersisted initial prompt)
++		// to the composer, reporting any dropped image filenames explicitly.
+ 		var leftoverText []string
+ 		var droppedImages []string
++		if s.submitting.parsed.Kind == app.InputPrompt {
++			if strings.TrimSpace(s.submitting.parsed.Raw) != "" {
++				leftoverText = append(leftoverText, s.submitting.parsed.Raw)
++			}
++			droppedImages = append(droppedImages, s.submitting.uploadNames...)
++		}
++		s.submitting = preparedInput{}
++
+ 		for _, q := range s.queuedSteering {
++			s.releaseLocked(q)
+ 			if strings.TrimSpace(q.parsed.Raw) != "" {
+ 				leftoverText = append(leftoverText, q.parsed.Raw)
+ 			}
+ 			droppedImages = append(droppedImages, q.uploadNames...)
+ 		}
+ 		for _, q := range s.queuedFollowUps {
++			s.releaseLocked(q)
+ 			if strings.TrimSpace(q.parsed.Raw) != "" {
+ 				leftoverText = append(leftoverText, q.parsed.Raw)
+ 			}
+@@ -526,10 +635,13 @@ func (s *Server) finishRunLocked(err error) {
+ 				"droppedImages": droppedImages,
+ 			})
+ 		}
+-	} else if len(s.queuedSteering) > 0 {
+-		// Steering submitted after the agent's last check before finish: promote to follow-ups.
+-		s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
+-		s.queuedSteering = nil
++	} else {
++		s.submitting = preparedInput{}
++		if len(s.queuedSteering) > 0 {
++			// Steering submitted after the agent's last check before finish: promote to follow-ups.
++			s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
++			s.queuedSteering = nil
++		}
+ 	}
+ 
+ 	s.broadcastLocked("stats", s.statsDTOLocked())
+@@ -537,6 +649,8 @@ func (s *Server) finishRunLocked(err error) {
+ 
+ 	if err == nil && len(s.queuedFollowUps) > 0 {
+ 		next := s.queuedFollowUps[0]
++		s.releaseLocked(next)
++		s.queuedFollowUps[0] = preparedInput{}
+ 		s.queuedFollowUps = s.queuedFollowUps[1:]
+ 		s.startPreparedPromptLocked(next)
+ 	}
+@@ -577,9 +691,19 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
+ 	} else if len(s.queuedFollowUps) > 0 {
+ 		rs.QueuedPreview = s.queuedFollowUps[0].parsed.Raw
+ 	}
++	rs.QueuedPreview = shortPreview(rs.QueuedPreview)
+ 	return rs
+ }
+ 
++func (s *Server) stoppedLocked() bool {
++	select {
++	case <-s.shutdownCh:
++		return true
++	default:
++		return false
++	}
++}
++
+ func thinkingStyleString(style llm.ThinkingStyle) string {
+ 	switch style {
+ 	case llm.ThinkingStyleLevel:
+@@ -607,6 +731,7 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
+ 		levels[i] = string(l)
+ 	}
+ 	return SnapshotDTO{
++		Total:          len(s.transcript.items),
+ 		Items:          s.transcript.snapshot(),
+ 		Stats:          s.statsDTOLocked(),
+ 		RunState:       s.buildRunStateLocked(),
+diff --git a/internal/web/broker.go b/internal/web/broker.go
+index 213a7ee..b544c73 100644
+--- a/internal/web/broker.go
++++ b/internal/web/broker.go
+@@ -5,13 +5,16 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
+ )
+ 
+ const (
+-	sseSubscriberBuffer = 1024
+-	sseKeepalivePeriod  = 20 * time.Second
+-	deltaCoalesceWindow = 16 * time.Millisecond
++	sseSubscriberBuffer   = 1024
++	sseSubscriberMaxBytes = 8 << 20
++	sseKeepalivePeriod    = 20 * time.Second
++	sseWriteDeadline      = 30 * time.Second
++	deltaCoalesceWindow   = 16 * time.Millisecond
+ )
+ 
+ type sseMessage struct {
+@@ -20,7 +23,9 @@ type sseMessage struct {
+ }
+ 
+ type subscriber struct {
+-	ch chan sseMessage
++	bytes   atomic.Int64
++	dropped chan struct{}
++	ch      chan sseMessage
+ }
+ 
+ type pendingAssistantDelta struct {
+@@ -48,7 +53,10 @@ func newSSEBroker() *sseBroker {
+ // the newcomer so the newcomer's atomic snapshot never duplicates an already-included delta.
+ func (b *sseBroker) registerLocked() *subscriber {
+ 	b.flushDeltaLocked()
+-	sub := &subscriber{ch: make(chan sseMessage, sseSubscriberBuffer)}
++	sub := &subscriber{
++		dropped: make(chan struct{}),
++		ch:      make(chan sseMessage, sseSubscriberBuffer),
++	}
+ 	b.subs[sub] = struct{}{}
+ 	return sub
+ }
+@@ -156,21 +164,31 @@ func (b *sseBroker) broadcastRawLocked(event string, data []byte) {
+ 	}
+ 	msg := sseMessage{event: event, data: data}
+ 	for sub := range b.subs {
++		if sub.bytes.Add(int64(len(data))) > sseSubscriberMaxBytes {
++			close(sub.dropped)
++			delete(b.subs, sub)
++			continue
++		}
+ 		select {
+ 		case sub.ch <- msg:
+ 		default:
+-			// Slow subscriber: drop cleanly so agent execution is never blocked;
++			// Slow subscriber: signal drop cleanly so agent execution is never blocked;
+ 			// EventSource will reconnect and receive a fresh atomic snapshot.
+-			close(sub.ch)
++			close(sub.dropped)
+ 			delete(b.subs, sub)
+ 		}
+ 	}
+ }
+ 
+ func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, event string, data []byte) bool {
++	setFrameDeadline(w)
+ 	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+ 		return false
+ 	}
+ 	flusher.Flush()
+ 	return true
+ }
++
++func setFrameDeadline(w http.ResponseWriter) {
++	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteDeadline))
++}
+diff --git a/internal/web/handlers.go b/internal/web/handlers.go
+index efe5039..080b935 100644
+--- a/internal/web/handlers.go
++++ b/internal/web/handlers.go
+@@ -16,6 +16,10 @@ import (
+ 	"pi-go/internal/session"
+ )
+ 
++const maxTextBytes = 4 << 20
++
++var preparing = make(chan struct{}, 4)
++
+ type inputRequest struct {
+ 	Text   string `json:"text"`
+ 	Images []struct {
+@@ -26,6 +30,13 @@ type inputRequest struct {
+ }
+ 
+ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
++	select {
++	case preparing <- struct{}{}:
++		defer func() { <-preparing }()
++	default:
++		writeJSONError(w, http.StatusTooManyRequests, "busy preparing prompts, please retry")
++		return
++	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxInputBodyBytes)
+ 
+ 	var (
+@@ -43,6 +54,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+ 		writeJSONError(w, http.StatusBadRequest, err.Error())
+ 		return
+ 	}
++	if len(text) > maxTextBytes {
++		writeJSONError(w, http.StatusRequestEntityTooLarge, "prompt exceeds 4 MiB")
++		return
++	}
+ 	if strings.TrimSpace(text) == "" && len(uploads) == 0 {
+ 		writeJSONError(w, http.StatusBadRequest, "empty input")
+ 		return
+@@ -51,7 +66,15 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+ 	// Resolve @image files, SHA-256 digests, and blob metadata OUTSIDE s.mu so slow/large file
+ 	// reads and hashing never block SSE or /api/cancel.
+ 	prep := prepareInput(s.rt.CWD(), text, uploads)
++	if prep.parsed.Kind == app.InputPrompt && prep.content == nil {
++		writeJSONError(w, http.StatusRequestEntityTooLarge, "attachment budget exceeded (32 MiB total)")
++		return
++	}
+ 	quit, status := s.submitPrepared(prep)
++	if status == "full" {
++		writeJSONError(w, http.StatusTooManyRequests, "queue full, keep this draft and retry later")
++		return
++	}
+ 
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"ok":     true,
+@@ -106,11 +129,14 @@ func parseMultipartInput(r *http.Request) (string, []app.ImageUpload, error) {
+ 		}
+ 		switch part.FormName() {
+ 		case "text":
+-			b, rerr := io.ReadAll(io.LimitReader(part, 4<<20))
++			b, rerr := io.ReadAll(io.LimitReader(part, maxTextBytes+1))
+ 			_ = part.Close()
+ 			if rerr != nil {
+ 				return "", nil, fmt.Errorf("read text field: %w", rerr)
+ 			}
++			if len(b) > maxTextBytes {
++				return "", nil, errors.New("prompt exceeds 4 MiB")
++			}
+ 			text = string(b)
+ 		case "images":
+ 			data, rerr := io.ReadAll(io.LimitReader(part, app.MaxInlineImageBytes+1))
+@@ -313,6 +339,7 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
+ 	metaID, meta := s.loadActiveMeta()
+ 
+ 	s.mu.Lock()
++	s.historyGen++
+ 	s.transcript = next
+ 	s.activeMetaID = metaID
+ 	s.activeMeta = meta
+@@ -598,14 +625,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}()
+ 
+-	if modelID != "" {
+-		if err := s.rt.SetModel(modelID); err != nil {
+-			writeJSONError(w, http.StatusBadRequest, err.Error())
+-			return
+-		}
+-	}
+-	if wantThinking {
+-		if err := s.rt.SetThinking(thinkingLvl); err != nil {
++	if wantThinking || modelID != "" {
++		if err := s.rt.Configure(modelID, thinkingLvl); err != nil {
+ 			writeJSONError(w, http.StatusBadRequest, err.Error())
+ 			return
+ 		}
+diff --git a/internal/web/history.go b/internal/web/history.go
+new file mode 100644
+index 0000000..a7db1d4
+--- /dev/null
++++ b/internal/web/history.go
+@@ -0,0 +1,137 @@
++package web
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++)
++
++const (
++	historyWindow     = 120
++	deferredBodyBytes = 4096
++)
++
++func (t *webTranscript) page(start, limit int) []ViewItem {
++	if start >= len(t.items) || limit <= 0 {
++		return []ViewItem{}
++	}
++	n := min(len(t.items)-start, limit)
++	out := make([]ViewItem, n)
++	for i := range out {
++		v := t.items[start+i].materialize()
++		if (v.ToolDone && len(v.ToolOutput)+len(v.ToolDiff) > deferredBodyBytes) ||
++			(v.BashDone && len(v.BashOutput) > deferredBodyBytes) {
++			v.Deferred = true
++			v.ToolOutput = ""
++			v.ToolDiff = ""
++			v.BashOutput = ""
++		}
++		out[i] = v
++	}
++	return out
++}
++
++type historyMatch struct {
++	ID          string `json:"id"`
++	Index       int    `json:"index"`
++	OpenThought bool   `json:"openThought,omitempty"`
++	OpenBox     bool   `json:"openBox,omitempty"`
++}
++
++// findHistory searches the transcript text outside Server.mu in small batches,
++// aborting with 409 if a concurrent reload alters the transcript generation.
++func (s *Server) findHistory(w http.ResponseWriter, r *http.Request, q string) {
++	hits := make([]historyMatch, 0)
++	has := func(v string) bool { return strings.Contains(strings.ToLower(v), q) }
++
++	s.mu.Lock()
++	total, gen := len(s.transcript.items), s.historyGen
++	s.mu.Unlock()
++
++	var batch [64]ViewItem
++	for off := 0; off < total; off += len(batch) {
++		if r.Context().Err() != nil {
++			return
++		}
++		end := min(total-off, len(batch))
++		s.mu.Lock()
++		if gen != s.historyGen || len(s.transcript.items) < total {
++			s.mu.Unlock()
++			writeJSONError(w, http.StatusConflict, "history changed")
++			return
++		}
++		for i := 0; i < end; i++ {
++			batch[i] = s.transcript.items[off+i].materialize()
++		}
++		s.mu.Unlock()
++
++		for i, v := range batch[:end] {
++			text := has(v.Text) || has(v.ToolName) || has(v.ToolArg) || has(v.BashCmd)
++			thought := has(v.Thought)
++			box := has(v.ToolOutput) || has(v.ToolDiff) || has(v.ToolCmd) || has(v.BashOutput) || has(v.CompactSummary)
++			if text || thought || box {
++				hits = append(hits, historyMatch{
++					ID:          v.ID,
++					Index:       off + i,
++					OpenThought: thought && !text,
++					OpenBox:     box,
++				})
++			}
++		}
++	}
++	writeJSON(w, http.StatusOK, hits)
++}
++
++func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	if needle := strings.ToLower(strings.TrimSpace(q.Get("find"))); needle != "" {
++		s.findHistory(w, r, needle)
++		return
++	}
++
++	start, _ := strconv.Atoi(q.Get("start"))
++	id, entry := q.Get("item"), q.Get("entry")
++
++	s.mu.Lock()
++	t := &s.transcript
++	n := len(t.items)
++	if id != "" || entry != "" {
++		found := false
++		for i := range t.items {
++			v := &t.items[i].item
++			if id != "" && v.ID == id {
++				item := t.items[i].materialize()
++				s.mu.Unlock()
++				writeJSON(w, http.StatusOK, item)
++				return
++			}
++			if entry != "" && (v.EntryID == entry || v.ResponseEntryID == entry) {
++				start = i - historyWindow/2
++				found = true
++				break
++			}
++		}
++		if !found {
++			s.mu.Unlock()
++			writeJSONError(w, http.StatusNotFound, "item no longer present")
++			return
++		}
++	}
++
++	limit := historyWindow
++	if q.Has("around") {
++		i, err := strconv.Atoi(q.Get("around"))
++		if err != nil || i < 0 || i >= n {
++			s.mu.Unlock()
++			writeJSONError(w, http.StatusBadRequest, "invalid position")
++			return
++		}
++		limit = 48
++		start = i - limit/2
++	}
++
++	start = max(0, min(start, max(n-limit, 0)))
++	page := t.page(start, limit)
++	s.mu.Unlock()
++	writeJSON(w, http.StatusOK, map[string]any{"items": page, "start": start, "total": n})
++}
+diff --git a/internal/web/history_test.go b/internal/web/history_test.go
+new file mode 100644
+index 0000000..efd507f
+--- /dev/null
++++ b/internal/web/history_test.go
+@@ -0,0 +1,75 @@
++package web
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestHistoryWindowFindAndLazyBody(t *testing.T) {
++	s := &Server{}
++	for i := 0; i < 5000; i++ {
++		s.transcript.appendUser(fmt.Sprint(i), fmt.Sprintf("row %d.", i), nil)
++	}
++	v := ViewItem{
++		ID:         "tool-1",
++		Kind:       "tool",
++		ToolDone:   true,
++		ToolOutput: strings.Repeat("x", 8192),
++	}
++	s.transcript.items = append(s.transcript.items, liveItem{item: v})
++
++	page := s.transcript.snapshot()
++	if len(page) != historyWindow || !page[historyWindow-1].Deferred || page[historyWindow-1].ToolOutput != "" {
++		t.Fatalf("expected %d-item snapshot with deferred tool output, got len=%d last=%+v", historyWindow, len(page), page[len(page)-1])
++	}
++
++	get := func(query string, dst any) {
++		t.Helper()
++		w := httptest.NewRecorder()
++		s.handleHistory(w, httptest.NewRequest(http.MethodGet, "/api/history?"+query, nil))
++		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), dst) != nil {
++			t.Fatalf("GET /api/history?%s failed: code=%d body=%s", query, w.Code, w.Body.String())
++		}
++	}
++
++	var hits []historyMatch
++	get("find=ROW%200.", &hits)
++	if len(hits) != 1 || hits[0].Index != 0 {
++		t.Fatalf("expected 1 hit at index 0, got %+v", hits)
++	}
++
++	var p struct {
++		Items []ViewItem `json:"items"`
++	}
++	get("around=0", &p)
++	if len(p.Items) != 48 || p.Items[0].ID != hits[0].ID {
++		t.Fatalf("expected 48-card page starting at hit, got len=%d first=%+v", len(p.Items), p.Items[0])
++	}
++
++	var full ViewItem
++	get("item=tool-1", &full)
++	if full.ToolOutput != v.ToolOutput || full.Deferred {
++		t.Fatalf("expected full un-deferred tool output, got len=%d deferred=%v", len(full.ToolOutput), full.Deferred)
++	}
++}
++
++func TestSlowSubscriberEviction(t *testing.T) {
++	b := newSSEBroker()
++	slow := b.registerLocked()
++	b.broadcastRawLocked("tool", make([]byte, 5<<20))
++	fast := b.registerLocked()
++	b.broadcastRawLocked("tool", make([]byte, 4<<20))
++
++	select {
++	case <-slow.dropped:
++	default:
++		t.Fatal("expected slow subscriber to be dropped after exceeding 8 MiB backlog")
++	}
++	if len(b.subs) != 1 || len(fast.ch) != 1 {
++		t.Fatalf("unexpected broker state: subs=%d fast_ch=%d", len(b.subs), len(fast.ch))
++	}
++}
+diff --git a/internal/web/reliability_test.go b/internal/web/reliability_test.go
+new file mode 100644
+index 0000000..30fedba
+--- /dev/null
++++ b/internal/web/reliability_test.go
+@@ -0,0 +1,148 @@
++package web
++
++import (
++	"bytes"
++	"context"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"pi-go/internal/agent"
++	"pi-go/internal/llm"
++	"pi-go/internal/session"
++)
++
++func TestMultipartRejectsOver4MiB(t *testing.T) {
++	var b bytes.Buffer
++	w := multipart.NewWriter(&b)
++	v := strings.Repeat("a", 4<<20) + "END"
++	if err := w.WriteField("text", v); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	r := httptest.NewRequest(http.MethodPost, "/api/input", &b)
++	r.Header.Set("Content-Type", w.FormDataContentType())
++	got, _, err := parseMultipartInput(r)
++	if err == nil && got != v {
++		t.Fatalf("silent truncation from %d to %d bytes", len(v), len(got))
++	}
++}
++
++func TestConfigPersistenceFailurePreservesRuntime(t *testing.T) {
++	d := t.TempDir()
++	path := filepath.Join(d, "sessions")
++	s, err := session.New(d, path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte("a regular file"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	rt := agent.NewRuntime(agent.Config{CWD: d, Store: s, Model: "before"})
++	if rt.SetModel("after") == nil {
++		t.Fatal("expected persistence failure")
++	}
++	if rt.Model() != "before" {
++		t.Fatalf("model changed to %q despite persistence failure", rt.Model())
++	}
++}
++
++func TestEmptyStreamReturnsError(t *testing.T) {
++	d := t.TempDir()
++	s, err := session.New(d, d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rt := agent.NewRuntime(agent.Config{CWD: s.CWD(), Store: s, Stream: noopStream})
++	if err := rt.Prompt(context.Background(), "hello", nil); err == nil && len(s.Entries()) == 1 {
++		t.Fatal("empty stream treated as success with only user prompt persisted")
++	}
++}
++
++func TestCancelShellDoesNotRunQueuedPrompt(t *testing.T) {
++	d := t.TempDir()
++	s, err := session.New(d, d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rt := agent.NewRuntime(agent.Config{CWD: s.CWD(), Store: s, Stream: noopStream})
++	srv := NewServer(rt, "local-test", "", nil)
++	defer srv.Stop()
++
++	_, status := srv.submitPrepared(prepareInput(s.CWD(), "!!sleep 10", nil))
++	if status != "bash" {
++		t.Fatalf("expected bash status, got %q", status)
++	}
++	time.Sleep(100 * time.Millisecond)
++
++	_, status = srv.submitPrepared(prepareInput(s.CWD(), "queued prompt", nil))
++	if status != "queued" {
++		t.Fatalf("expected queued status, got %q", status)
++	}
++
++	srv.handleCancel(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/cancel", nil))
++	deadline := time.Now().Add(8 * time.Second)
++	for {
++		srv.mu.Lock()
++		busy := srv.running
++		srv.mu.Unlock()
++		if !busy {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("cancelled shell run still running after 8s")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	entries := s.Entries()
++	if len(entries) < 1 || entries[0].Bash == nil || !entries[0].Bash.Cancelled {
++		t.Fatalf("expected a cancelled shell record, got %+v", entries)
++	}
++	for _, e := range entries {
++		if e.Content != nil && llm.ContentText(e.Content) == "queued prompt" {
++			t.Fatal("cancelled shell run unexpectedly executed queued prompt")
++		}
++	}
++}
++
++func TestReloadAfterInterruptedRun(t *testing.T) {
++	d := t.TempDir()
++	st, err := session.New(d, d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := st.AppendContent(llm.UserContent("saved"), "", "", nil); err != nil {
++		t.Fatal(err)
++	}
++
++	s := NewServer(agent.NewRuntime(agent.Config{CWD: d, Store: st, Stream: noopStream}), "test", "", nil)
++	defer s.Stop()
++
++	s.mu.Lock()
++	s.startAsyncRunLocked("test", true, func(context.Context, func(agent.Event)) error {
++		panic("fixture")
++	})
++	done := s.runDone
++	s.mu.Unlock()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("run cleanup blocked")
++	}
++
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	items := s.transcript.snapshot()
++	if s.running || s.rt.Store() == st || len(items) < 2 || items[0].Text != "saved" || !items[len(items)-1].IsError {
++		t.Fatalf("unexpected recovery state: running=%v sameStore=%v items=%+v", s.running, s.rt.Store() == st, items)
++	}
++}
+diff --git a/internal/web/server.go b/internal/web/server.go
+index b573678..2e32734 100644
+--- a/internal/web/server.go
++++ b/internal/web/server.go
+@@ -31,7 +31,8 @@ const (
+ 
+ 	tokenCookiePrefix = "pi_token"
+ 	maxInputBodyBytes = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
+-	maxMemBlobs       = 24       // Bounded in-memory fallback for ephemeral/just-submitted images
++	maxMemBlobBytes   = 32 << 20
++	maxMemBlobs       = 24 // Bounded in-memory fallback for ephemeral/just-submitted images
+ )
+ 
+ // Options configures the local WebUI server.
+@@ -95,6 +96,7 @@ type RunStateDTO struct {
+ 
+ // SnapshotDTO is sent as the initial SSE frame so every tab and reload is atomically in sync.
+ type SnapshotDTO struct {
++	Total          int                    `json:"total"`
+ 	Items          []ViewItem             `json:"items"`
+ 	Stats          StatsDTO               `json:"stats"`
+ 	RunState       RunStateDTO            `json:"runState"`
+@@ -146,6 +148,7 @@ type Server struct {
+ 	mux       *http.ServeMux
+ 
+ 	mu              sync.Mutex
++	historyGen      uint64
+ 	transcript      webTranscript
+ 	activeMetaID    string
+ 	activeMeta      session.SessionMeta
+@@ -157,12 +160,15 @@ type Server struct {
+ 	runErrorShown   bool
+ 	cancelRun       context.CancelFunc
+ 	runDone         chan struct{}
++	submitting      preparedInput
++	pending         int64
+ 	queuedSteering  []preparedInput
+ 	queuedFollowUps []preparedInput
+ 
+ 	broker       *sseBroker
+ 	memBlobs     map[string][]byte
+ 	memBlobOrder []string
++	memBlobBytes int
+ 	shutdownCh   chan struct{}
+ 	shutdownOnce sync.Once
+ }
+@@ -185,6 +191,9 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
+ 	}
+ 	s.transcript.loadFromStore(rt, rt.Store())
+ 	s.activeMetaID, s.activeMeta = s.loadActiveMeta()
++	if note := rt.Store().RecoveryNotice(); note != "" {
++		s.transcript.appendNotice(note, true)
++	}
+ 	s.fileCache.Warmup(rt.CWD())
+ 
+ 	mux := http.NewServeMux()
+@@ -192,6 +201,7 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
+ 	mux.HandleFunc("GET /static/{file}", s.handleStatic)
+ 	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
+ 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
++	mux.HandleFunc("GET /api/history", s.withAPIAuth(s.handleHistory))
+ 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
+ 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
+ 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
+@@ -452,14 +462,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		case <-s.shutdownCh:
+ 			return
++		case <-sub.dropped:
++			return
+ 		case msg, ok := <-sub.ch:
+ 			if !ok {
+ 				return
+ 			}
++			sub.bytes.Add(-int64(len(msg.data)))
+ 			if !writeSSEFrame(w, flusher, msg.event, msg.data) {
+ 				return
+ 			}
+ 		case <-ticker.C:
++			setFrameDeadline(w)
+ 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+ 				return
+ 			}
+@@ -511,11 +525,16 @@ func (s *Server) putMemBlobsLocked(blobs []memBlob) {
+ 		if _, exists := s.memBlobs[b.hash]; exists {
+ 			continue
+ 		}
+-		if len(s.memBlobOrder) >= maxMemBlobs {
++		if len(b.data) > maxMemBlobBytes {
++			continue
++		}
++		for len(s.memBlobOrder) >= maxMemBlobs || s.memBlobBytes+len(b.data) > maxMemBlobBytes {
+ 			evict := s.memBlobOrder[0]
+ 			s.memBlobOrder = s.memBlobOrder[1:]
++			s.memBlobBytes -= len(s.memBlobs[evict])
+ 			delete(s.memBlobs, evict)
+ 		}
++		s.memBlobBytes += len(b.data)
+ 		s.memBlobs[b.hash] = b.data
+ 		s.memBlobOrder = append(s.memBlobOrder, b.hash)
+ 	}
+diff --git a/internal/web/transcript.go b/internal/web/transcript.go
+index 12afb57..214291e 100644
+--- a/internal/web/transcript.go
++++ b/internal/web/transcript.go
+@@ -24,6 +24,7 @@ type ImageAttachmentDTO struct {
+ 
+ // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
+ type ViewItem struct {
++	Deferred        bool   `json:"deferred,omitempty"`
+ 	ID              string `json:"id"`
+ 	EntryID         string `json:"entryId,omitempty"`
+ 	ResponseEntryID string `json:"responseEntryId,omitempty"`
+@@ -154,11 +155,7 @@ func (t *webTranscript) reset() {
+ }
+ 
+ func (t *webTranscript) snapshot() []ViewItem {
+-	out := make([]ViewItem, len(t.items))
+-	for i := range t.items {
+-		out[i] = t.items[i].materialize()
+-	}
+-	return out
++	return t.page(max(0, len(t.items)-historyWindow), historyWindow)
+ }
+ 
+ func toImageDTOs(refs []app.ImageAttachmentRef) []ImageAttachmentDTO {
+@@ -196,19 +193,6 @@ func (t *webTranscript) appendUser(entryID, text string, refs []app.ImageAttachm
+ 	return &t.items[len(t.items)-1].item
+ }
+ 
+-func (t *webTranscript) setLastUserEntryID(entryID string) (string, bool) {
+-	if entryID == "" {
+-		return "", false
+-	}
+-	for i := len(t.items) - 1; i >= 0; i-- {
+-		if t.items[i].item.Kind == "user" && t.items[i].item.EntryID == "" {
+-			t.items[i].item.EntryID = entryID
+-			return t.items[i].item.ID, true
+-		}
+-	}
+-	return "", false
+-}
+-
+ func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
+ 	if text == "" {
+ 		return nil
+-- 
+2.53.0.windows.1
+
