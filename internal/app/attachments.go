@@ -19,6 +19,8 @@ import (
 // MaxInlineImageBytes caps per-image inline attachment size sent to Gemini.
 const MaxInlineImageBytes = 15 * 1024 * 1024
 
+const maxTotalAttachmentBytes = 32 * 1024 * 1024
+
 var supportedImageExtMIME = map[string]string{
 	".png":  "image/png",
 	".jpg":  "image/jpeg",
@@ -52,6 +54,14 @@ func NormalizeImageMIME(mimeType string) (string, bool) {
 // BuildUserContentWithImages inspects userText for @path references to local image files
 // (.png, .jpg, .jpeg, .webp, .gif) and attaches them plus any direct uploads as genai.Part.InlineData.
 func BuildUserContentWithImages(cwd, userText string, uploads ...ImageUpload) (content *genai.Content, labels []string, warnings []string) {
+	remaining := int64(maxTotalAttachmentBytes)
+	for _, u := range uploads {
+		remaining -= int64(len(u.Data))
+	}
+	if remaining < 0 {
+		return nil, nil, []string{"attachment budget exceeded"}
+	}
+
 	var parts []*genai.Part
 	if userText != "" || len(uploads) == 0 {
 		parts = append(parts, genai.NewPartFromText(userText))
@@ -84,6 +94,10 @@ func BuildUserContentWithImages(cwd, userText string, uploads ...ImageUpload) (c
 		if info.Size() > MaxInlineImageBytes {
 			warnings = append(warnings, fmt.Sprintf("Skipped %s (%s exceeds 15MB inline limit)", rawRef, fsutil.FormatSize(info.Size())))
 			continue
+		}
+		remaining -= info.Size()
+		if remaining < 0 {
+			return nil, nil, []string{"attachment budget exceeded"}
 		}
 		data, err := os.ReadFile(absPath)
 		if err != nil {

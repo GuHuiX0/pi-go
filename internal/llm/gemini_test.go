@@ -386,3 +386,16 @@ func TestCollectPreDeltaTransientRetryAndBuilderFlushOnError(t *testing.T) {
 		t.Fatalf("expected no retry on 400, got %d attempts", attempts3)
 	}
 }
+
+func TestCollectRejectsNilAndEmptyStreams(t *testing.T) {
+	if _, err := Collect(context.Background(), nil, "gemini-2.5-pro", nil, nil, StreamCallbacks{}); err == nil {
+		t.Fatal("expected nil StreamFunc to fail")
+	}
+
+	emptyStream := func(_ context.Context, _ string, _ []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {}
+	}
+	if _, err := Collect(context.Background(), emptyStream, "gemini-2.5-pro", nil, nil, StreamCallbacks{}); err == nil {
+		t.Fatal("expected empty stream with no output to fail")
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"pi-go/internal/limits"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
 	"pi-go/internal/tool"
@@ -274,30 +275,74 @@ func (r *Runtime) ThinkingLevel() llm.ThinkingLevel {
 
 // SetModel switches the active Gemini model and records it in the session.
 func (r *Runtime) SetModel(modelID string) error {
-	modelID = strings.TrimSpace(modelID)
-	if modelID == "" {
+	if strings.TrimSpace(modelID) == "" {
 		return errors.New("model id cannot be empty")
 	}
-	r.mu.Lock()
-	r.model = modelID
-	store := r.store
-	thinking := r.thinking
-	r.mu.Unlock()
-
-	_, err := store.AppendConfig(modelID, thinking)
-	return err
+	return r.Configure(modelID, "")
 }
 
 // SetThinking switches the active thinking level and records it in the session.
 func (r *Runtime) SetThinking(level llm.ThinkingLevel) error {
-	r.mu.Lock()
-	r.thinking = level
-	store := r.store
-	model := r.model
-	r.mu.Unlock()
+	return r.Configure("", level)
+}
 
-	_, err := store.AppendConfig(model, level)
-	return err
+// Configure atomically persists a coherent (model, thinking) pair before updating runtime state.
+func (r *Runtime) Configure(model string, level llm.ThinkingLevel) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if model = strings.TrimSpace(model); model == "" {
+		model = r.model
+	}
+	if level == "" {
+		level = r.thinking
+	}
+	if _, err := r.store.AppendConfig(model, level); err != nil {
+		return err
+	}
+	r.model, r.thinking = model, level
+	return nil
+}
+
+// Sibling returns a new Runtime sharing provider, policy, tools, and probed shell state
+// while giving the session its own conversation store, steering queue, and config.
+func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
+	r.mu.RLock()
+	cfg := Config{
+		Stream:             r.stream,
+		Store:              store,
+		CWD:                store.CWD(),
+		SessionDir:         sessionDir,
+		ShellPath:          r.resolvedShell.Path,
+		Model:              r.model,
+		ThinkingLevel:      r.thinking,
+		CustomPrompt:       r.customPrompt,
+		AppendSystemPrompt: r.appendSystemPrompt,
+		Compaction:         r.compaction,
+		MaxTurns:           r.maxTurns,
+		Hooks:              r.hooks,
+		NoSession:          store.FilePath() == "",
+	}
+	if cfg.CWD == r.cwd {
+		cfg.Tools = r.tools
+	}
+	r.mu.RUnlock()
+
+	select {
+	case <-r.shellEnvDone:
+		env := r.shellEnv
+		cfg.ShellEnv = &env
+	default:
+	}
+
+	if model, level := store.LastConfig(); model != "" || level != "" {
+		if model != "" {
+			cfg.Model = model
+		}
+		if level != "" {
+			cfg.ThinkingLevel = level
+		}
+	}
+	return NewRuntime(cfg)
 }
 
 // NewSession resets to a fresh empty session store.
@@ -528,12 +573,26 @@ func (r *Runtime) ClearSteering() []*genai.Content {
 	return out
 }
 
-func (r *Runtime) injectSteering(store *session.Store, send func(Event)) (bool, error) {
+type steeringKey struct{}
+
+// WithSteering supplies an externally owned steering queue. The caller removes
+// each item only upon receiving the corresponding EventSteeringInjected.
+func WithSteering(ctx context.Context, get func() []*genai.Content) context.Context {
+	return context.WithValue(ctx, steeringKey{}, get)
+}
+
+func (r *Runtime) injectSteering(ctx context.Context, store *session.Store, send func(Event)) (bool, error) {
 	queued := r.ClearSteering()
+	if read, ok := ctx.Value(steeringKey{}).(func() []*genai.Content); ok && read != nil {
+		queued = append(queued, read()...)
+	}
 	if len(queued) == 0 {
 		return false, nil
 	}
 	for _, sc := range queued {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		entryID, perr := store.AppendContent(sc, "", "", nil)
 		if perr != nil {
 			perr = fmt.Errorf("persist steering message: %w", perr)
@@ -621,7 +680,10 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 				}
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
-				entryID, _ := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				entryID, saveErr := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				if saveErr != nil {
+					return errors.Join(err, fmt.Errorf("persist partial reply: %w", saveErr))
+				}
 				send(Event{Kind: EventAssistantEnd, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
 			}
 			if !errors.Is(err, context.Canceled) {
@@ -642,7 +704,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
 		if len(calls) == 0 {
-			injected, serr := r.injectSteering(store, send)
+			injected, serr := r.injectSteering(ctx, store, send)
 			if serr != nil {
 				return serr
 			}
@@ -665,7 +727,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		if cancelErr != nil {
 			return cancelErr
 		}
-		if _, serr := r.injectSteering(store, send); serr != nil {
+		if _, serr := r.injectSteering(ctx, store, send); serr != nil {
 			return serr
 		}
 	}
@@ -711,19 +773,17 @@ func (r *Runtime) executeToolCalls(
 				keys[off] = nextCallKey(calls[i+off], callSeq)
 				send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[i+off]})
 			}
-			sem := make(chan struct{}, min(batchLen, maxParallelTools))
+			workers := min(batchLen, maxParallelTools)
 			var wg sync.WaitGroup
-			for off := 0; off < batchLen; off++ {
-				idx := i + off
-				call := calls[idx]
-				key := keys[off]
+			for worker := 0; worker < workers; worker++ {
 				wg.Add(1)
-				go func() {
+				go func(start int) {
 					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, call, key, send)
-				}()
+					for off := start; off < batchLen; off += workers {
+						idx := i + off
+						respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, calls[idx], keys[off], send)
+					}
+				}(worker)
 			}
 			wg.Wait()
 		}
@@ -770,16 +830,26 @@ func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCal
 	return r.runToolCallBody(ctx, call, callKey, send)
 }
 
-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (part *genai.Part, diff, meta string) {
+	defer func() {
+		if v := recover(); v != nil {
+			err := fmt.Errorf("tool %s interrupted by panic: %v", call.Name, v)
+			part = llm.NewFunctionResponsePart(call, "", err)
+			send(Event{Kind: EventToolEnd, CallKey: callKey, FunctionCall: call, Err: err})
+		}
+	}()
+
 	var (
 		res     tool.Result
 		toolErr error
 	)
-	if r.hooks.BeforeToolCall != nil {
+	if ctx.Err() != nil {
+		toolErr = ctx.Err()
+	} else if r.hooks.BeforeToolCall != nil {
 		toolErr = r.hooks.BeforeToolCall(ctx, call)
 	}
 	if toolErr == nil {
-		res, toolErr = r.tools.ExecuteMap(ctx, call.Name, call.Args, func(chunk string) {
+		res, toolErr = r.executeBounded(ctx, call, func(chunk string) {
 			send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
 		})
 	}
@@ -808,6 +878,12 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		send(Event{Kind: EventBashEnd, Command: command, Err: r.resolvedShellErr})
 		return session.BashRecord{}, r.resolvedShellErr
 	}
+	if err := toolSlots.Acquire(ctx); err != nil {
+		send(Event{Kind: EventBashEnd, Command: command, Err: err})
+		return session.BashRecord{}, err
+	}
+	defer toolSlots.Release()
+
 	out, err := tool.RunBashResolved(ctx, r.cwd, r.resolvedShell, command, 0, func(chunk string) {
 		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
 	})
@@ -832,6 +908,9 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		return rec, perr
 	}
 	send(Event{Kind: EventBashEnd, EntryID: bashEntryID, Bash: &rec})
+	if rec.Cancelled || ctx.Err() != nil {
+		return rec, context.Canceled
+	}
 	return rec, nil
 }
 
@@ -871,7 +950,7 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 			return op.Read, op.Modified
 		}
 	}
-	rec, err := session.Compact(ctx, r.stream, model, store.Entries(), compCfg, custom)
+	rec, err := session.Compact(ctx, r.stream, model, store.CompactionEntries(), compCfg, custom)
 	if err != nil {
 		send(Event{Kind: EventCompactionEnd, Reason: reason, Err: err})
 		return session.CompactionRecord{}, err
@@ -884,4 +963,15 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 	}
 	send(Event{Kind: EventCompactionEnd, EntryID: compEntryID, Reason: reason, Compaction: &rec})
 	return rec, nil
+}
+
+// toolSlots bounds aggregate tool and shell execution across concurrent sessions.
+var toolSlots = make(limits.Pool, limits.Setting("PI_TOOL_SLOTS", maxParallelTools, 64))
+
+func (r *Runtime) executeBounded(ctx context.Context, call *genai.FunctionCall, update func(string)) (res tool.Result, err error) {
+	if err := toolSlots.Acquire(ctx); err != nil {
+		return res, err
+	}
+	defer toolSlots.Release()
+	return r.tools.ExecuteMap(ctx, call.Name, call.Args, update)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"math/rand/v2"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"google.golang.org/genai"
+
+	"pi-go/internal/limits"
 )
 
 // StreamFunc matches (*genai.Models).GenerateContentStream directly.
@@ -120,6 +123,10 @@ func Collect(
 	}
 }
 
+var providerSlots = make(limits.Pool, limits.Setting("PI_PROVIDER_SLOTS", 8, 16))
+
+const streamIdleTimeout = 3 * time.Minute
+
 func collectOnce(
 	ctx context.Context,
 	stream StreamFunc,
@@ -170,11 +177,25 @@ func collectOnce(
 		}
 	}
 
+	if stream == nil {
+		return res, false, errors.New("missing provider")
+	}
+	if err := providerSlots.Acquire(ctx); err != nil {
+		return res, false, err
+	}
+	defer providerSlots.Release()
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(streamIdleTimeout, func() { cancel(errors.New("model stream idle for 3 minutes")) })
+	defer timer.Stop()
+
 	for chunk, err := range stream(ctx, model, contents, cfg) {
+		timer.Reset(streamIdleTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				res.StopReason = "aborted"
-				return res, emitted, ctx.Err()
+				return res, emitted, context.Cause(ctx)
 			}
 			return res, emitted, err
 		}
@@ -239,7 +260,10 @@ func collectOnce(
 
 	if ctx.Err() != nil {
 		res.StopReason = "aborted"
-		return res, emitted, ctx.Err()
+		return res, emitted, context.Cause(ctx)
+	}
+	if !emitted {
+		return res, false, fmt.Errorf("model returned no output (finish reason %q)", res.StopReason)
 	}
 	return res, emitted, nil
 }

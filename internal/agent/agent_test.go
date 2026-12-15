@@ -910,3 +910,74 @@ func TestCustomToolFileOpsAndArgSummarizer(t *testing.T) {
 		t.Fatalf("ModifiedFiles = %v, want [app.go]", rec.ModifiedFiles)
 	}
 }
+
+type panicTool struct{}
+
+func (panicTool) Name() string               { return "boom" }
+func (panicTool) Description() string        { return "panics during execution" }
+func (panicTool) PromptSnippet() string      { return "" }
+func (panicTool) PromptGuidelines() []string { return nil }
+func (panicTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
+func (panicTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) (tool.Result, error) {
+	panic("kaboom")
+}
+
+func TestConfigureRollbackAndToolPanicRecovery(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "sessions")
+	st, err := session.New(dir, blocker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocker, []byte("regular file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := tool.NewRegistry()
+	reg.Register(panicTool{})
+
+	rt := NewRuntime(Config{
+		Stream: func(_ context.Context, _ string, contents []*genai.Content, _ *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+			return func(yield func(*genai.GenerateContentResponse, error) bool) {
+				if len(contents) == 1 {
+					yield(&genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{{
+							FinishReason: genai.FinishReasonStop,
+							Content: &genai.Content{
+								Role:  genai.RoleModel,
+								Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "p1", Name: "boom"}}},
+							},
+						}},
+					}, nil)
+					return
+				}
+				yield(&genai.GenerateContentResponse{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+						Content:      genai.NewContentFromText("recovered", genai.RoleModel),
+					}},
+				}, nil)
+			}
+		},
+		Tools:         reg,
+		Store:         st,
+		CWD:           dir,
+		Model:         "before-model",
+		ThinkingLevel: llm.ThinkingLow,
+	})
+
+	if err := rt.Configure("after-model", llm.ThinkingHigh); err == nil {
+		t.Fatal("expected persistence error when session dir is a regular file")
+	}
+	if rt.Model() != "before-model" || rt.ThinkingLevel() != llm.ThinkingLow {
+		t.Fatalf("expected model/thinking rollback on failure, got model=%q thinking=%q", rt.Model(), rt.ThinkingLevel())
+	}
+
+	sib := rt.Sibling(session.NewMemory(dir), "")
+	if sib.Store().ID() == rt.Store().ID() {
+		t.Fatal("expected Sibling to use independent store")
+	}
+	if err := sib.Prompt(context.Background(), "trigger panic tool", nil); err != nil {
+		t.Fatalf("expected panicked tool to convert to error response and continue, got %v", err)
+	}
+}

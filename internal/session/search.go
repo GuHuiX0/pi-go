@@ -12,7 +12,11 @@ import (
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
+
+	"pi-go/internal/limits"
 )
+
+var scanSlots = make(limits.Pool, limits.Setting("PI_SEARCH_SLOTS", 8, 32))
 
 const (
 	maxSnippetsPerSession = 3
@@ -101,7 +105,11 @@ func SearchSessions(ctx context.Context, cwd, sessionDir, query string, limit in
 		}
 
 		// Stream-scan full session JSONL text for deeper hits and EntryID navigation.
+		if err := scanSlots.Acquire(ctx); err != nil {
+			return err
+		}
 		fileMatches, fileHits, serr := scanSessionFile(ctx, sum.Path, q, prefilter, maxSnippetsPerSession-len(matches))
+		scanSlots.Release()
 		if serr != nil && ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
