@@ -3,9 +3,8 @@
 import {
   el,
   state,
-  SNAPSHOT_WINDOW_THRESHOLD,
-  SNAPSHOT_INITIAL_TAIL,
   apiPost,
+  scoped,
   autoSizeComposer,
   fmtTokens,
   initTheme,
@@ -19,28 +18,29 @@ import { escHtml, flushIncrementalMarkdown } from './markdown.js';
 import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
 import {
   addItem,
-  applyCompactedStyling,
   attachCardActions,
-  clearHero,
-  createCard,
   initTranscriptEvents,
-  renderHero,
-  renderOlderBanner,
+  mountSnapshot,
+  rememberPosition,
   scheduleAssistantFlush,
   scheduleBashFlush,
   scheduleFrameFlush,
   scheduleToolFlush,
-  scrollToBottom,
   setExpandAllTools,
   syncAssistantThought,
   syncAssistantTruncBadge,
-  syncReadOnlyGroups,
   updateBashCardInPlace,
   updateToolCardInPlace,
 } from './transcript.js';
 import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
 import { initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
-import { initComposerEvents, initComposerResizeObserver, submitInput } from './composer.js';
+import {
+  initComposerEvents,
+  initComposerResizeObserver,
+  loadDraft,
+  saveDraft,
+  submitInput,
+} from './composer.js';
 
 // --- Stats, RunState & Snapshot ---
 
@@ -164,7 +164,7 @@ function applyRunState(rs) {
   el.btnUndo.disabled = busy;
   el.btnFork.disabled = busy;
   el.btnCompact.disabled = busy;
-  el.btnNew.disabled = busy;
+  el.btnNew.disabled = false;
   el.composer.placeholder = busy
     ? (state.runState.runningPrompt
       ? 'Steer while running (Enter to steer, Esc to stop)...'
@@ -186,7 +186,17 @@ function applyRunState(rs) {
   }
 }
 
+let nextDraft = '';
+
 function applySnapshot(snap) {
+  rememberPosition();
+  state.sid = snap.stats?.sessionId || '';
+  state.switching = false;
+  el.composer.disabled = false;
+  try {
+    sessionStorage.setItem('selected', state.sid);
+  } catch (_) {}
+
   state.models = snap.models || [];
   state.thinkingLevels = snap.thinkingLevels || [];
   state.commands = snap.commands || [];
@@ -204,46 +214,23 @@ function applySnapshot(snap) {
     .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
     .join('');
 
-  const sessionChanged = (snap.stats?.sessionId || '') !== state.lastSessionId;
-  state.lastSessionId = snap.stats?.sessionId || '';
+  const sessionChanged = state.sid !== state.lastSessionId;
+  state.lastSessionId = state.sid;
   applyStats(snap.stats);
-
-  const visibleItems = snap.items || [];
-  state.items.clear();
-  state.dirtyAssistants.clear();
-  state.dirtyTools.clear();
-  state.dirtyBashes.clear();
-  state.pendingScroll = false;
-  state.programmaticScroll = false;
-  state.lastScrollTop = 0;
-  state.olderItems = [];
-  state.olderBanner = null;
-  el.transcript.innerHTML = '';
-  if (visibleItems.length === 0) {
-    renderHero();
-  } else {
-    clearHero();
-    let mountItems = visibleItems;
-    if (visibleItems.length > SNAPSHOT_WINDOW_THRESHOLD) {
-      const cut = visibleItems.length - SNAPSHOT_INITIAL_TAIL;
-      state.olderItems = visibleItems.slice(0, cut);
-      mountItems = visibleItems.slice(cut);
-    }
-    const frag = document.createDocumentFragment();
-    if (state.olderItems.length > 0) {
-      frag.appendChild(renderOlderBanner());
-    }
-    for (const item of mountItems) {
-      const rec = createCard(item);
-      state.items.set(item.id, rec);
-      frag.appendChild(rec.node);
-    }
-    el.transcript.appendChild(frag);
-    syncReadOnlyGroups();
-    applyCompactedStyling();
-    scrollToBottom(true);
+  if (sessionChanged) {
+    loadDraft(state.sid, nextDraft);
+    nextDraft = '';
+    state.followTail = true;
+    state.sessionsLoaded = false;
+    state.sbSearchSeq++;
+    clearTimeout(state.sbSearchTimer);
+    state.sbSearchAbort?.abort();
+    state.sbSearchResults = null;
+    state.sbQuery = el.sbSearch.value = '';
+    if (state.find.open) closeFindBar();
   }
 
+  mountSnapshot(snap);
   applyRunState(snap.runState);
   if (state.pendingFocusEntryId) {
     const target = state.pendingFocusEntryId;
@@ -271,8 +258,16 @@ function setConnBanner(show, msg, isErr, showBtn) {
 async function diagnoseDisconnect() {
   if (state.connProbePending || state.serverStopped) return;
   state.connProbePending = true;
+  const active = state.sid;
   try {
     const res = await fetch('/api/ping', { credentials: 'same-origin' });
+    if (active && active === state.sid && res.ok) {
+      const scopedRes = await fetch(scoped('/api/ping'), { credentials: 'same-origin' });
+      if (scopedRes.status === 404 && active === state.sid) {
+        state.selectSession('');
+        return;
+      }
+    }
     if (res.status === 401 || res.status === 403) {
       if (es) es.close();
       setConnBanner(true, 'Session token changed or unauthorized — open the latest URL printed by pi.', true, false);
@@ -290,7 +285,11 @@ function connectSSE() {
   if (es) es.close();
   state.serverStopped = false;
   el.connDot.className = 'conn-dot';
-  es = new EventSource('/api/events');
+  es = new EventSource(scoped('/api/events'));
+  es.addEventListener('jobs', () => {
+    state.sessionsDirty = true;
+    maybeLoadSessions();
+  });
 
   es.onopen = () => {
     el.connDot.className = 'conn-dot live';
@@ -313,13 +312,6 @@ function connectSSE() {
   es.addEventListener('item_add', (e) => {
     const { item } = JSON.parse(e.data);
     if (item) addItem(item);
-  });
-  es.addEventListener('item_entry_id', (e) => {
-    const { id, entryId } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (!rec || !entryId) return;
-    rec.item.entryId = entryId;
-    attachCardActions(rec.node, rec.item);
   });
   es.addEventListener('sessions_changed', () => {
     state.sessionsDirty = true;
@@ -366,7 +358,7 @@ function connectSSE() {
   es.addEventListener('tool_end', (e) => {
     const { item } = JSON.parse(e.data);
     const rec = state.items.get(item.id);
-    if (!rec) { addItem(item); return; }
+    if (!rec) return;
     state.dirtyTools.delete(item.id);
     rec.item = item;
     updateToolCardInPlace(rec);
@@ -382,7 +374,7 @@ function connectSSE() {
   es.addEventListener('bash_end', (e) => {
     const { item } = JSON.parse(e.data);
     const rec = state.items.get(item.id);
-    if (!rec) { addItem(item); return; }
+    if (!rec) return;
     state.dirtyBashes.delete(item.id);
     rec.item = item;
     updateBashCardInPlace(rec);
@@ -441,9 +433,9 @@ function initControls() {
 
   el.tbParent.addEventListener('click', async () => {
     const pid = state.stats?.parentId;
-    if (!pid || state.runState.running) return;
+    if (!pid) return;
     try {
-      await apiPost('/api/sessions/switch', { ref: pid });
+      await apiPost('/api/activate', { action: 'open', ref: pid });
     } catch (err) {
       showToast(err.message);
     }
@@ -498,10 +490,13 @@ function initControls() {
   el.btnUndo.addEventListener('click', () => submitInput('/undo'));
   el.btnFork.addEventListener('click', () => submitInput('/fork'));
   el.btnCompact.addEventListener('click', () => submitInput('/compact'));
-  el.btnNew.addEventListener('click', () => submitInput('/new'));
+  el.btnNew.addEventListener('click', () => {
+    apiPost('/api/activate', { action: 'new' }).catch((err) => showToast(err.message));
+  });
   el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
 
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return;
     if (state.lightboxOpen && e.key === 'Escape') {
       e.preventDefault();
       closeLightbox();
@@ -543,5 +538,36 @@ initFind();
 initComposerEvents();
 initComposerResizeObserver();
 initControls();
-connectSSE();
-el.composer.focus();
+
+state.reconnect = connectSSE;
+state.selectSession = (id, extra = '') => {
+  rememberPosition();
+  saveDraft();
+  state.switching = true;
+  el.composer.disabled = true;
+  state.sid = id;
+  nextDraft = extra;
+  connectSSE();
+};
+
+async function start() {
+  let id = '';
+  try {
+    id = sessionStorage.getItem('selected') || '';
+  } catch (_) {}
+  if (id) {
+    try {
+      const res = await fetch('/api/activate', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'open', ref: id }),
+      });
+      if (res.ok) state.sid = id;
+    } catch (_) {}
+  }
+  connectSSE();
+  el.composer.focus();
+}
+
+start();

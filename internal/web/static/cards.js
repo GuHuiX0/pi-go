@@ -8,6 +8,7 @@ import {
   ICON_REWIND,
   ICON_BRANCH,
   apiPost,
+  scoped,
   fmtTokens,
   repoName,
   showToast,
@@ -107,8 +108,8 @@ export function pinBoxBodyToBottom(refs) {
 
 async function executeBranch(entryId, mode) {
   try {
-    const res = await apiPost('/api/turns/branch', { entryId, mode });
-    if (res.restoredText) setComposerDraft(res.restoredText);
+    const res = await apiPost('/api/activate', { action: 'fork', entryId, mode });
+    if (!res.sessionId && res.restoredText) setComposerDraft(res.restoredText);
   } catch (err) {
     showToast(err.message);
   }
@@ -319,7 +320,32 @@ function toolDiffStatsHtml(item) {
   return '';
 }
 
+export function loadBody(item, refs) {
+  if (refs.loading) return refs.loading;
+  refs.body.textContent = 'Loading output…';
+  refs.loading = fetch(scoped('/api/history?item=' + encodeURIComponent(item.id)), {
+    credentials: 'same-origin',
+  })
+    .then(async (res) => {
+      if (!res.ok) throw new Error();
+      const full = await res.json();
+      if (refs.item !== item) return;
+      Object.assign(item, full, { deferred: false });
+      refs.bodyHydrated = false;
+      if (item.kind === 'bash') hydrateBashBody(item, refs);
+      else hydrateToolBody(item, refs);
+    })
+    .catch(() => {
+      refs.body.textContent = 'Could not load output. Reopen to retry.';
+    })
+    .finally(() => {
+      refs.loading = null;
+    });
+  return refs.loading;
+}
+
 export function hydrateToolBody(item, refs) {
+  if (item.deferred) return loadBody(item, refs);
   if (refs.bodyHydrated) return;
   refs.bodyHydrated = true;
   refs.body.innerHTML = '';
@@ -353,7 +379,7 @@ export function hydrateToolBody(item, refs) {
 }
 
 function populateToolCard(wrap, item, refs) {
-  const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
+  const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
   const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
   const diffStats = toolDiffStatsHtml(item);
 
@@ -400,7 +426,7 @@ function populateToolCard(wrap, item, refs) {
   }
   details.addEventListener('toggle', () => {
     const cur = refs.item;
-    if (details.open && (cur.toolCmd || cur.toolDiff || cur.toolOutput)) {
+    if (details.open && (cur.deferred || cur.toolCmd || cur.toolDiff || cur.toolOutput)) {
       body.classList.remove('is-hidden');
       hydrateToolBody(cur, refs);
     }
@@ -431,7 +457,7 @@ export function updateToolCardInPlace(rec) {
   refs.roTag.classList.toggle('is-hidden', !item.toolReadOnly);
   refs.metaEl.textContent = toolMetaLabel(item);
 
-  const hasBody = Boolean(item.toolCmd || item.toolDiff || item.toolOutput);
+  const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
   refs.body.classList.toggle('is-hidden', !hasBody);
 
   if (!refs.userToggled && (item.toolDiff || item.isError)) {
@@ -501,6 +527,7 @@ function hasBashLongCmd(item) {
 }
 
 export function hydrateBashBody(item, refs) {
+  if (item.deferred) return loadBody(item, refs);
   if (refs.bodyHydrated) return;
   refs.bodyHydrated = true;
   refs.body.innerHTML = '';
@@ -535,7 +562,7 @@ export function hydrateBashBody(item, refs) {
 function populateBashCard(wrap, item, refs) {
   const prefix = item.bashExcluded ? '!!' : '$';
   const scope = item.bashExcluded ? 'local' : 'context';
-  const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+  const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
 
   const details = document.createElement('details');
   details.className = 'box-card' + (isBashError(item) ? ' err-card' : '');
@@ -574,7 +601,7 @@ function populateBashCard(wrap, item, refs) {
   }
   details.addEventListener('toggle', () => {
     const cur = refs.item;
-    if (details.open && (hasBashLongCmd(cur) || cur.bashOutput || (cur.bashTruncated && cur.bashSpill))) {
+    if (details.open && (cur.deferred || hasBashLongCmd(cur) || cur.bashOutput || (cur.bashTruncated && cur.bashSpill))) {
       body.classList.remove('is-hidden');
       hydrateBashBody(cur, refs);
     }
@@ -599,7 +626,7 @@ export function updateBashCardInPlace(rec) {
   refs.argEl.textContent = item.bashCmd || '';
   refs.argEl.title = item.bashCmd || '';
 
-  const hasBody = Boolean(hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+  const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
   refs.body.classList.toggle('is-hidden', !hasBody);
 
   if (!refs.userToggled && err) {
@@ -689,12 +716,12 @@ export function createCard(item) {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'img-thumb';
-          btn.dataset.lightboxSrc = ref.url;
+          btn.dataset.lightboxSrc = scoped(ref.url);
           btn.dataset.lightboxCap = ref.label || '';
           btn.title = ref.label || 'Click to view image';
 
           const img = document.createElement('img');
-          img.src = ref.url;
+          img.src = scoped(ref.url);
           img.loading = 'lazy';
           img.alt = ref.label || 'attached image';
           img.addEventListener('error', () => {

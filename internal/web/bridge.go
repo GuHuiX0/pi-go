@@ -299,6 +299,7 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
 	done := make(chan struct{})
 
 	s.running = true
+	s.hub.signal()
 	s.runningPrompt = isPrompt
 	s.runLabel = label
 	s.runStartedAt = time.Now()
@@ -472,6 +473,9 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 		s.putMemBlobsLocked(prep.blobs)
 		if item := s.transcript.appendUser(ev.EntryID, prep.parsed.Raw, prep.imgRefs); item != nil {
 			s.broadcastLocked("item_add", itemEventPayload{Item: *item})
+			if len(s.transcript.items) == 1 && s.hub != nil {
+				s.hub.signal()
+			}
 		}
 
 	case agent.EventThoughtDelta:
@@ -572,6 +576,17 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 
 func (s *Server) finishRunLocked(err error) {
 	s.running = false
+	s.outcome = "Done"
+	if err != nil {
+		s.outcome = "Failed"
+		if errors.Is(err, agent.ErrMaxTurnsReached) {
+			s.outcome = "Needs input"
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		s.outcome = "Stopped"
+	}
+	s.hub.signal()
 	s.runningPrompt = false
 	s.runLabel = ""
 	s.cancelRun = nil

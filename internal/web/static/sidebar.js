@@ -8,6 +8,7 @@ import {
   ICON_TRASH,
   apiMethod,
   apiPost,
+  scoped,
   isSidebarCollapsed,
   shortModel,
   showToast,
@@ -38,6 +39,23 @@ export function initSidebar() {
   el.btnCollapseSb.addEventListener('click', () => setSidebarCollapsed(true));
   el.btnOpenSb.addEventListener('click', () => setSidebarCollapsed(false));
 
+  document.addEventListener('keydown', async (e) => {
+    if (!e.altKey || !['ArrowDown', 'ArrowUp'].includes(e.key) || state.modalOpen) return;
+    e.preventDefault();
+    if (isSidebarCollapsed()) {
+      setSidebarCollapsed(false);
+      await maybeLoadSessions();
+    }
+    const list = e.shiftKey
+      ? state.sessions.filter((s) => s.id === state.sid || ['Needs input', 'Failed'].includes(s.status))
+      : state.sessions;
+    if (list.length < 2) return;
+    const index = list.findIndex((s) => s.id === state.sid);
+    const base = index >= 0 ? index : 0;
+    const next = list[(base + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length];
+    apiPost('/api/activate', { action: 'open', ref: next.id }).catch((err) => showToast(err.message));
+  });
+
   el.sbSearch.addEventListener('input', triggerSidebarSearch);
   el.sbSearchClear.addEventListener('click', () => {
     el.sbSearch.value = '';
@@ -63,9 +81,13 @@ function startInlineRename(row, sessionItem) {
     if (finished) return;
     finished = true;
     if (save) {
+      const nextTitle = input.value.trim();
       try {
-        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: input.value.trim() });
-        showToast(input.value.trim() ? 'Session renamed.' : 'Custom title cleared.');
+        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: nextTitle });
+        sessionItem.title = nextTitle;
+        showToast(nextTitle ? 'Session renamed.' : 'Custom title cleared.');
+        renderSidebarList();
+        await maybeLoadSessions();
         return;
       } catch (err) {
         showToast(err.message);
@@ -107,7 +129,7 @@ function confirmDeleteSession(s) {
 function renderSessionRow(s) {
   const row = document.createElement('div');
   row.className = 'sess-row' + (s.current ? ' current' : '');
-  row.tabIndex = 0;
+  row.dataset.session = s.id;
 
   const head = document.createElement('div');
   head.className = 'sess-head';
@@ -126,9 +148,12 @@ function renderSessionRow(s) {
     head.appendChild(g);
   }
 
-  const title = document.createElement('div');
+  const title = document.createElement('button');
+  title.type = 'button';
   title.className = 'sess-title';
   title.textContent = s.title || s.preview || 'New session';
+  title.setAttribute('aria-current', s.current ? 'true' : 'false');
+  title.setAttribute('aria-label', [s.title || s.preview || s.id, s.status].filter(Boolean).join(', '));
   head.appendChild(title);
 
   const acts = document.createElement('div');
@@ -166,16 +191,19 @@ function renderSessionRow(s) {
     confirmDeleteSession(s);
   });
 
-  acts.append(btnPin, btnRen, btnDel);
+  if (!s.ephemeral && s.path) acts.append(btnPin, btnRen);
+  acts.append(btnDel);
   head.appendChild(acts);
 
   const sub = document.createElement('div');
   sub.className = 'sess-sub';
-  const count = s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`;
+  const count = !s.fileSize ? '' : (s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`);
   const dateShort = (s.updatedAt || '').slice(5);
   const modelTag = shortModel(s.model);
   const leftText = modelTag ? `${s.id} · ${modelTag}` : s.id;
-  sub.innerHTML = `<span class="sess-sub-left">${escHtml(leftText)}</span><span class="sess-sub-right">${escHtml(dateShort)} · ${count}</span>`;
+  sub.innerHTML =
+    `<span class="sess-sub-left">${escHtml(leftText)}</span>` +
+    `<span class="sess-sub-right">${[escHtml(dateShort), count].filter(Boolean).join(' · ')}</span>`;
 
   const tipLines = [s.title || s.preview || s.id];
   if (s.model) tipLines.push(`Model: ${s.model}`);
@@ -185,10 +213,19 @@ function renderSessionRow(s) {
   row.title = tipLines.join('\n');
 
   row.append(head, sub);
+  if (s.status) {
+    const job = document.createElement('div');
+    job.className = 'job-status';
+    job.dataset.status = s.status;
+    job.dataset.since = String(s.startedAtMs || 0);
+    if (s.runLabel) job.dataset.label = s.runLabel;
+    updateStatus(job);
+    row.append(job);
+  }
   row.addEventListener('click', async () => {
     if (s.current) return;
     try {
-      await apiPost('/api/sessions/switch', { ref: s.id });
+      await apiPost('/api/activate', { action: 'open', ref: s.id });
       if (window.innerWidth < 760) setSidebarCollapsed(true);
     } catch (err) {
       showToast(err.message);
@@ -198,11 +235,6 @@ function renderSessionRow(s) {
 }
 
 export function renderSidebarList() {
-  if (state.stats?.ephemeral) {
-    el.sessionsList.innerHTML = '<div class="sb-empty">Ephemeral (--no-session)</div>';
-    return;
-  }
-
   const q = state.sbQuery.trim().toLowerCase();
   if (q && state.sbSearchResults !== null) {
     if (!state.sbSearchResults.length) {
@@ -214,14 +246,15 @@ export function renderSidebarList() {
       const s = hit.session;
       const grp = document.createElement('div');
       grp.className = 'search-group';
-      const head = document.createElement('div');
+      const head = document.createElement('button');
+      head.type = 'button';
       head.className = 'search-group-head';
       head.innerHTML =
         `<span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>` +
         `<span class="sess-glyph">${hit.hitCount}</span>`;
       head.addEventListener('click', async () => {
         if (!s.current) {
-          try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+          try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
           catch (err) { showToast(err.message); }
         }
         if (window.innerWidth < 760) setSidebarCollapsed(true);
@@ -238,7 +271,7 @@ export function renderSidebarList() {
             if (m.entryId) focusEntryById(m.entryId);
           } else {
             state.pendingFocusEntryId = m.entryId || '';
-            try { await apiPost('/api/sessions/switch', { ref: s.id }); }
+            try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
             catch (err) { state.pendingFocusEntryId = ''; showToast(err.message); }
           }
           if (window.innerWidth < 760) setSidebarCollapsed(true);
@@ -262,7 +295,8 @@ export function renderSidebarList() {
     );
   }
   if (!list.length) {
-    el.sessionsList.innerHTML = `<div class="sb-empty">${q ? 'Searching...' : 'No saved sessions'}</div>`;
+    const emptyMsg = q ? 'Searching...' : (state.stats?.ephemeral ? 'Ephemeral (--no-session)' : 'No saved sessions');
+    el.sessionsList.innerHTML = `<div class="sb-empty">${emptyMsg}</div>`;
     return;
   }
   const frag = document.createDocumentFragment();
@@ -274,6 +308,7 @@ export function renderSidebarList() {
 }
 
 export function triggerSidebarSearch() {
+  state.sbSearchSeq++;
   clearTimeout(state.sbSearchTimer);
   if (state.sbSearchAbort) {
     state.sbSearchAbort.abort();
@@ -288,12 +323,12 @@ export function triggerSidebarSearch() {
   const trimmed = q.trim();
   if (trimmed.length < 2 || state.stats?.ephemeral) return;
 
-  const seq = ++state.sbSearchSeq;
+  const seq = state.sbSearchSeq;
   state.sbSearchTimer = setTimeout(async () => {
     const ctrl = new AbortController();
     state.sbSearchAbort = ctrl;
     try {
-      const res = await fetch('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30', {
+      const res = await fetch(scoped('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30'), {
         credentials: 'same-origin',
         signal: ctrl.signal,
       });
@@ -306,25 +341,55 @@ export function triggerSidebarSearch() {
   }, 220);
 }
 
-export async function maybeLoadSessions() {
-  if (state.stats?.ephemeral) {
-    state.sessions = [];
-    state.sessionsLoaded = true;
-    state.sessionsDirty = false;
-    renderSidebarList();
-    return;
+function updateStatus(node) {
+  const { status, since, label } = node.dataset;
+  if (status === 'Running') {
+    const secs = Number(since) > 0 ? Math.max(0, Math.floor((Date.now() - Number(since)) / 1000)) : 0;
+    node.textContent = label ? `${label} · ${secs}s` : `Running · ${secs}s`;
+  } else {
+    node.textContent = status;
   }
+}
+
+setInterval(() => {
+  el.sessionsList.querySelectorAll('.job-status[data-status="Running"]').forEach(updateStatus);
+}, 1000);
+
+let listSeq = 0;
+
+export async function maybeLoadSessions() {
   if (isSidebarCollapsed()) {
     state.sessionsDirty = true;
     return;
   }
+  const seq = ++listSeq;
+  const sid = state.sid;
   try {
-    const res = await fetch('/api/sessions', { credentials: 'same-origin' });
-    if (!res.ok) return;
-    const data = await res.json();
-    state.sessions = data.sessions || [];
+    const [sessionsRes, jobsRes] = await Promise.all([
+      state.stats?.ephemeral
+        ? Promise.resolve({})
+        : fetch(scoped('/api/sessions'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : {})),
+      fetch(scoped('/api/jobs'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)),
+    ]);
+    if (seq !== listSeq || sid !== state.sid || !Array.isArray(jobsRes)) return;
+
+    const rows = new Map((sessionsRes.sessions || []).map((s) => [s.id, { ...s, current: s.id === sid }]));
+    for (const j of jobsRes) {
+      const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
+      rows.set(j.id, {
+        ...old,
+        ...j,
+        title: old.title || j.title,
+        current: j.id === sid,
+      });
+    }
+    state.sessions = [...rows.values()].sort(
+      (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
+    );
     state.sessionsLoaded = true;
     state.sessionsDirty = false;
-    renderSidebarList();
+    if (!el.sessionsList.querySelector('.sess-rename-input')) {
+      renderSidebarList();
+    }
   } catch (_) {}
 }

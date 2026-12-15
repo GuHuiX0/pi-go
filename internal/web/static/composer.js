@@ -5,6 +5,7 @@ import {
   el,
   state,
   apiPost,
+  scoped,
   autoSizeComposer,
   fmtTokens,
   showToast,
@@ -22,7 +23,7 @@ export async function submitInput(rawText, pendingImgs) {
       for (const img of pendingImgs) {
         fd.append('images', img.file, img.name);
       }
-      const res = await fetch('/api/input', {
+      const res = await fetch(scoped('/api/input'), {
         method: 'POST',
         credentials: 'same-origin',
         body: fd,
@@ -46,6 +47,11 @@ export function addImageFiles(fileList) {
     if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) continue;
     if (file.size > 15 * 1024 * 1024) {
       showToast(`Skipped ${file.name}: exceeds 15MB limit`);
+      continue;
+    }
+    const total = state.pendingImages.reduce((sum, img) => sum + img.file.size, file.size);
+    if (total > 32 * 1024 * 1024) {
+      showToast('Attachments exceed 32 MiB. Remove an image before adding another.');
       continue;
     }
     state.pendingImages.push({
@@ -193,7 +199,7 @@ function updateAC() {
       const ctrl = new AbortController();
       state.acAbort = ctrl;
       try {
-        const res = await fetch('/api/files?q=' + encodeURIComponent(query), {
+        const res = await fetch(scoped('/api/files?q=' + encodeURIComponent(query)), {
           credentials: 'same-origin',
           signal: ctrl.signal,
         });
@@ -216,10 +222,34 @@ function updateAC() {
   closeAC();
 }
 
-// --- Send & Composer Events ---
+// --- Per-Session Drafts & Composer Events ---
+
+const drafts = new Map();
+
+export function saveDraft() {
+  if (!state.sid || state.switching) return;
+  drafts.set(state.sid, {
+    text: el.composer.value,
+    images: state.pendingImages,
+    history: state.history,
+  });
+}
+
+export function loadDraft(id, extra = '') {
+  closeAC();
+  const saved = drafts.get(id);
+  el.composer.value = [extra, saved?.text || ''].filter(Boolean).join('\n');
+  state.pendingImages = saved?.images || [];
+  state.history = saved?.history || [];
+  state.historyIdx = -1;
+  state.draft = '';
+  renderPendingImages();
+  autoSizeComposer();
+  updateSendBtn();
+}
 
 export async function doSend() {
-  if (state.submitting) return;
+  if (state.submitting || state.switching) return;
   const rawValue = el.composer.value;
   const text = rawValue.trim();
   const savedImgs = [...state.pendingImages];
@@ -234,20 +264,30 @@ export async function doSend() {
   closeAC();
   autoSizeComposer();
   updateSendBtn();
+  if (state.detached) el.jumpBtn.click();
   state.followTail = true;
 
+  const sid = state.sid;
   const res = await submitInput(text, savedImgs);
   state.submitting = false;
-  if (!res.ok || res.status === 'busy') {
-    el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
-    state.pendingImages = [...savedImgs, ...state.pendingImages];
-    renderPendingImages();
-    autoSizeComposer();
-    updateSendBtn();
-    el.composer.focus();
+  if (!res.ok || res.status === 'busy' || res.status === 'full') {
+    if (sid === state.sid && !state.switching) {
+      el.composer.value = el.composer.value ? `${rawValue}\n${el.composer.value}` : rawValue;
+      state.pendingImages = [...savedImgs, ...state.pendingImages];
+      renderPendingImages();
+      autoSizeComposer();
+      updateSendBtn();
+      el.composer.focus();
+    } else if (sid) {
+      const d = drafts.get(sid) || { text: '', images: [], history: [] };
+      d.text = [rawValue, d.text].filter(Boolean).join('\n');
+      d.images = [...savedImgs, ...d.images];
+      drafts.set(sid, d);
+    }
     return;
   }
   revokeImages(savedImgs);
+  if (sid !== state.sid) return;
   if (text && (state.history.length === 0 || state.history[state.history.length - 1] !== text)) {
     state.history.push(text);
     if (state.history.length > 100) state.history.shift();
@@ -255,6 +295,7 @@ export async function doSend() {
 }
 
 export function initComposerEvents() {
+  window.addEventListener('pagehide', saveDraft);
   el.attachBtn.addEventListener('click', () => el.filePicker.click());
   el.filePicker.addEventListener('change', () => {
     if (el.filePicker.files?.length) addImageFiles(el.filePicker.files);

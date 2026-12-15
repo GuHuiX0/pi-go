@@ -144,15 +144,19 @@ type Server struct {
 	resolvedSessionDir string
 	onQuit             func()
 
-	fileCache app.FileIndexCache
+	fileCache *app.FileIndexCache
 	mux       *http.ServeMux
 
+	hub             *sessionHub
 	mu              sync.Mutex
 	historyGen      uint64
 	transcript      webTranscript
 	activeMetaID    string
 	activeMeta      session.SessionMeta
 	switching       bool
+	retired         bool
+	inflight        int
+	outcome         string
 	running         bool
 	runningPrompt   bool
 	runLabel        string
@@ -177,9 +181,18 @@ type Server struct {
 // allowedHost enforces Host/Origin validation against DNS rebinding and CSRF; when empty
 // (e.g. in unit tests), Host/Origin checks still block cross-site requests and require auth.
 func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Server {
+	hub := newSessionHub(allowedHost)
+	root := newWorker(rt, token, allowedHost, onQuit, hub)
+	hub.root = root
+	hub.workers[root] = true
+	return root
+}
+
+func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub *sessionHub) *Server {
 	allowedHosts, cookieName := buildHostPolicy(allowedHost)
 	resolvedSessDir, _ := session.ResolveSessionDir(rt.CWD(), rt.SessionDir())
 	s := &Server{
+		hub:                hub,
 		rt:                 rt,
 		token:              token,
 		allowedHosts:       allowedHosts,
@@ -194,6 +207,15 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	if note := rt.Store().RecoveryNotice(); note != "" {
 		s.transcript.appendNotice(note, true)
 	}
+	for _, w := range hub.list() {
+		if w.rt.CWD() == rt.CWD() {
+			s.fileCache = w.fileCache
+			break
+		}
+	}
+	if s.fileCache == nil {
+		s.fileCache = new(app.FileIndexCache)
+	}
 	s.fileCache.Warmup(rt.CWD())
 
 	mux := http.NewServeMux()
@@ -202,6 +224,8 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
 	mux.HandleFunc("GET /api/history", s.withAPIAuth(s.handleHistory))
+	mux.HandleFunc("GET /api/jobs", s.withAPIAuth(s.handleJobs))
+	mux.HandleFunc("POST /api/activate", s.withAPIAuth(s.handleActivate))
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
@@ -231,11 +255,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		}
 	}()
+	if id := r.URL.Query().Get("sid"); id != "" && strings.HasPrefix(r.URL.Path, "/api/") {
+		if !s.validateHost(r) || !s.validateSameOrigin(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid request")
+			return
+		}
+		if !s.isAuthenticated(r) {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized: open the tokenized URL printed by pi")
+			return
+		}
+		worker := s.hub.find(id)
+		if worker == nil {
+			writeJSONError(w, http.StatusNotFound, "session no longer loaded")
+			return
+		}
+		worker.mu.Lock()
+		if worker.retired || worker.stoppedLocked() || worker.rt.Store().ID() != id {
+			worker.mu.Unlock()
+			writeJSONError(w, http.StatusConflict, "session changed")
+			return
+		}
+		worker.inflight++
+		worker.mu.Unlock()
+		defer func() {
+			worker.mu.Lock()
+			worker.inflight--
+			worker.mu.Unlock()
+		}()
+		s = worker
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
-// Stop cancels any active agent run, waits briefly for cleanup, and closes all SSE streams.
+// Stop cancels all active worker runs, waits briefly for cleanup, and closes all SSE streams.
 func (s *Server) Stop() {
+	s.hub.mu.Lock()
+	s.hub.closed = true
+	s.hub.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, worker := range s.hub.list() {
+		wg.Add(1)
+		go func(w *Server) {
+			defer wg.Done()
+			w.stopWorker()
+		}(worker)
+	}
+	wg.Wait()
+}
+
+func (s *Server) stopWorker() {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
 	})
@@ -432,6 +501,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 	}
+	changes := s.hub.watch()
 	sub := s.broker.registerLocked()
 	snap := s.buildSnapshotLocked()
 	s.mu.Unlock()
@@ -458,6 +528,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
+		case <-changes:
+			changes = s.hub.watch()
+			if !writeSSEFrame(w, flusher, "jobs", []byte("{}")) {
+				return
+			}
 		case <-r.Context().Done():
 			return
 		case <-s.shutdownCh:

@@ -1,7 +1,8 @@
 // In-transcript search (Ctrl+F), CSS Custom Highlight API word highlighting, and entry-ID navigation.
 
-import { el, state } from './state.js';
-import { allTranscriptItems, revealItemById } from './transcript.js';
+import { el, state, scoped } from './state.js';
+import { loadBody } from './cards.js';
+import { allTranscriptItems, loadRange, revealItemById } from './transcript.js';
 
 const supportsCustomHighlight =
   typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
@@ -46,12 +47,16 @@ function collectRangesInNode(root, lowerQuery, out, limit) {
   }
 }
 
+function motionBehavior() {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+}
+
 function scrollRangeIntoView(range) {
   const rect = range.getBoundingClientRect();
   if (!rect || (rect.width === 0 && rect.height === 0)) return false;
   const vpRect = el.viewport.getBoundingClientRect();
   const targetTop = el.viewport.scrollTop + (rect.top - vpRect.top) - vpRect.height / 2 + rect.height / 2;
-  el.viewport.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  el.viewport.scrollTo({ top: Math.max(0, targetTop), behavior: motionBehavior() });
   return true;
 }
 
@@ -138,27 +143,28 @@ export function focusRecord(rec, opts = {}) {
       }
       applyTextHighlights(rec, activeRanges);
       if (activeRanges.length === 0 || !scrollRangeIntoView(activeRanges[0])) {
-        rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        rec.node.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
       }
     });
     return;
   }
 
-  rec.node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  rec.node.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
 }
 
-export function focusEntryById(entryId) {
+export async function focusEntryById(entryId) {
   if (!entryId) return;
-  for (const rec of state.items.values()) {
-    if (rec.item.entryId === entryId || rec.item.responseEntryId === entryId) {
-      focusRecord(rec, { openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction' });
-      return;
-    }
+  const findMounted = () =>
+    [...state.items.values()].find(({ item }) => item.entryId === entryId || item.responseEntryId === entryId);
+  let rec = findMounted();
+  if (!rec) {
+    await loadRange({ entry: entryId });
+    rec = findMounted();
   }
-  const older = state.olderItems.find((it) => it.entryId === entryId || it.responseEntryId === entryId);
-  if (older) {
-    const rec = revealItemById(older.id);
-    focusRecord(rec, { openBox: older.kind === 'tool' || older.kind === 'bash' || older.kind === 'compaction' });
+  if (rec) {
+    focusRecord(rec, {
+      openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction',
+    });
   }
 }
 
@@ -212,7 +218,9 @@ export function closeFindBar() {
   el.composer.focus();
 }
 
-export function runFind(jump = true, opts = {}) {
+let findRequest = 0;
+
+export async function runFind(jump = true, opts = {}) {
   const q = el.findInput.value.trim().toLowerCase();
   const force = Boolean(opts.force);
   state.find.query = q;
@@ -223,9 +231,25 @@ export function runFind(jump = true, opts = {}) {
     clearSearchFocus();
     return;
   }
-  for (const item of allTranscriptItems()) {
-    const hit = matchItemFields(item, q);
-    if (hit) state.find.matches.push({ id: item.id, opts: hit });
+  const seq = ++findRequest;
+  if (state.start > 0 || state.detached || [...state.items.values()].some((r) => r.item.deferred)) {
+    try {
+      const sid = state.sid;
+      const res = await fetch(scoped('/api/history?find=' + encodeURIComponent(q)), {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) return;
+      const matches = await res.json();
+      if (seq !== findRequest || state.sid !== sid || q !== state.find.query || !state.find.open) return;
+      state.find.matches = matches.map((hit) => ({ ...hit, opts: hit }));
+    } catch (_) {
+      return;
+    }
+  } else {
+    for (const [index, item] of allTranscriptItems().entries()) {
+      const hit = matchItemFields(item, q);
+      if (hit) state.find.matches.push({ id: item.id, index, opts: hit });
+    }
   }
   if (state.find.matches.length === 0) {
     el.findCount.textContent = '0 / 0';
@@ -240,17 +264,23 @@ export function runFind(jump = true, opts = {}) {
   state.find.index = state.find.matches.length - 1;
   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
   if (jump) {
-    jumpToFindMatch();
+    await jumpToFindMatch();
   } else {
     applyTextHighlights(null);
   }
 }
 
-function jumpToFindMatch() {
+async function jumpToFindMatch() {
   const m = state.find.matches[state.find.index];
   if (!m) return;
   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
-  const rec = revealItemById(m.id);
+  const rec = await revealItemById(m.id, m.index);
+  if (!state.find.open || state.find.matches[state.find.index] !== m || !rec) return;
+  if (rec.item.deferred && rec.refs?.details) {
+    rec.refs.details.open = true;
+    await loadBody(rec.item, rec.refs);
+    if (!state.find.open || state.find.matches[state.find.index] !== m) return;
+  }
   focusRecord(rec, { ...m.opts, highlight: true });
 }
 

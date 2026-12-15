@@ -70,14 +70,16 @@ export const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="
 export const ICON_TRASH = '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
 
 export const supportsFieldSizing = Boolean(window.CSS?.supports?.('field-sizing', 'content'));
-export const SNAPSHOT_WINDOW_THRESHOLD = 200;
-export const SNAPSHOT_INITIAL_TAIL = 120;
-export const SNAPSHOT_OLDER_BATCH = 80;
 
 export const state = {
+  sid: '',
+  switching: false,
   items: new Map(), // id -> { item, node, refs }
-  olderItems: [],   // Leading historical items deferred until user clicks "Load earlier"
-  olderBanner: null,
+  start: 0,
+  total: 0,
+  detached: false,
+  selectSession: null,
+  reconnect: null,
   stats: null,
   runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },
   models: [],
@@ -190,15 +192,29 @@ export function syncSelectValue(sel, val) {
   sel.value = val;
 }
 
+export function scoped(path) {
+  if (!state.sid) return path;
+  const url = new URL(path, location.origin);
+  url.searchParams.set('sid', state.sid);
+  return url.pathname + url.search;
+}
+
 export async function apiMethod(method, path, body) {
   const opts = { method, credentials: 'same-origin' };
   if (body !== undefined) {
     opts.headers = { 'Content-Type': 'application/json' };
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
+  const origin = state.sid;
+  const res = await fetch(scoped(path), opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (origin === state.sid && state.selectSession) {
+    const target = data.sessionId || (data.deletedId === origin && data.defaultSession);
+    if (target && target !== origin) {
+      state.selectSession(target, data.restoredText || '');
+    }
+  }
   return data;
 }
 
@@ -222,7 +238,7 @@ export function updateSendBtn() {
 
 export function setComposerDraft(text) {
   if (!text) return;
-  el.composer.value = text;
+  el.composer.value = [text, el.composer.value].filter(Boolean).join('\n');
   autoSizeComposer();
   updateSendBtn();
   el.composer.focus();

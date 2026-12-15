@@ -1756,3 +1756,38 @@ details.ro-group[open] > summary .chev { transform: rotate(90deg); }
   .tb-sess { display: none; }
   .msg-user { max-width: 96%; }
 }
+
+.job-status {
+  font-size: 11px;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.job-status[data-status="Running"] { color: var(--green); }
+.job-status[data-status="Failed"] { color: var(--red); }
+.job-status[data-status="Stopped"] { color: var(--amber); }
+
+button.sess-title,
+button.search-group-head {
+  text-align: left;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+button.search-group-head { width: 100%; }
+.sess-row:has(.sess-title:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}

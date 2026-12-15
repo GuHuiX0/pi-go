@@ -4,7 +4,8 @@
 import {
   el,
   state,
-  SNAPSHOT_OLDER_BATCH,
+  scoped,
+  showToast,
   setComposerDraft,
 } from './state.js';
 import { flushIncrementalMarkdown } from './markdown.js';
@@ -57,43 +58,27 @@ export function scrollToBottom(force) {
   el.jumpBtn.classList.remove('show');
 }
 
-function flushToolOutput(rec) {
+function flushBoxOutput(rec) {
   const item = rec.item;
   const refs = rec.refs;
-  const output = item.toolOutput || '';
-  if (output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
+  const isBash = item.kind === 'bash';
+  const output = (isBash ? item.bashOutput : item.toolOutput) || '';
+  if (!isBash && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
     refs.autoOpened = true;
     refs.details.open = true;
   }
   if (refs.details?.open) {
     refs.body.classList.remove('is-hidden');
-    if (!refs.bodyHydrated) hydrateToolBody(item, refs);
+    if (!refs.bodyHydrated) {
+      if (isBash) hydrateBashBody(item, refs);
+      else hydrateToolBody(item, refs);
+    }
     if (!refs.outputPre && output) {
       const pre = document.createElement('pre');
-      pre.className = 'box-pre' + (item.isError ? ' err-text' : '');
+      pre.className = 'box-pre' + (!isBash && item.isError ? ' err-text' : '');
       refs.body.appendChild(pre);
       refs.outputPre = pre;
-      refs.bodyKind = 'text';
-    }
-    if (refs.outputPre) {
-      refs.outputPre.textContent = output;
-      pinBoxBodyToBottom(refs);
-    }
-  }
-}
-
-function flushBashOutput(rec) {
-  const item = rec.item;
-  const refs = rec.refs;
-  const output = item.bashOutput || '';
-  if (refs.details?.open) {
-    refs.body.classList.remove('is-hidden');
-    if (!refs.bodyHydrated) hydrateBashBody(item, refs);
-    if (!refs.outputPre && output) {
-      const pre = document.createElement('pre');
-      pre.className = 'box-pre';
-      refs.body.appendChild(pre);
-      refs.outputPre = pre;
+      if (!isBash) refs.bodyKind = 'text';
     }
     if (refs.outputPre) {
       refs.outputPre.textContent = output;
@@ -124,13 +109,13 @@ export function scheduleFrameFlush(wantScroll = true) {
 
     for (const toolId of state.dirtyTools) {
       const rec = state.items.get(toolId);
-      if (rec) flushToolOutput(rec);
+      if (rec) flushBoxOutput(rec);
     }
     state.dirtyTools.clear();
 
     for (const bashId of state.dirtyBashes) {
       const rec = state.items.get(bashId);
-      if (rec) flushBashOutput(rec);
+      if (rec) flushBoxOutput(rec);
     }
     state.dirtyBashes.clear();
 
@@ -157,6 +142,20 @@ export function scheduleBashFlush(id) {
 }
 
 export function addItem(item) {
+  if (state.items.has(item.id)) return;
+  state.total++;
+  if (state.detached || (!state.followTail && state.items.size >= 240)) {
+    state.detached = true;
+    el.jumpBtn.classList.add('show');
+    return;
+  }
+  if (state.items.size >= 240) {
+    const tail = allTranscriptItems().slice(-119);
+    tail.push(item);
+    mountRange(tail, state.total - tail.length, state.total);
+    scheduleFrameFlush(true);
+    return;
+  }
   clearHero();
   const rec = createCard(item);
   state.items.set(item.id, rec);
@@ -233,7 +232,7 @@ export function setExpandAllTools(expand) {
 // --- Windowed History & Compaction Styling ---
 
 export function allTranscriptItems() {
-  const out = [...state.olderItems];
+  const out = [];
   for (const child of el.transcript.children) {
     if (child.classList?.contains('ro-group')) {
       const body = child._refs?.body || child.querySelector(':scope > .ro-group-body');
@@ -289,93 +288,149 @@ export function applyCompactedStyling() {
   el.transcript.querySelectorAll('details.ro-group').forEach((g) => updateReadOnlyGroupSummary(g));
 }
 
-export function renderOlderBanner() {
-  if (state.olderItems.length === 0) {
-    if (state.olderBanner) {
-      state.olderBanner.remove();
-      state.olderBanner = null;
+let pageRequest = 0;
+const positions = new Map();
+
+export function rememberPosition() {
+  if (!state.sid || state.switching) return;
+  if (state.followTail && !state.detached) {
+    positions.delete(state.sid);
+    return;
+  }
+  const top = el.viewport.getBoundingClientRect().top;
+  for (const [id, { node, item }] of state.items) {
+    const rect = node.getBoundingClientRect();
+    if (rect.height && rect.bottom > top) {
+      positions.set(state.sid, {
+        scroll: el.viewport.scrollTop,
+        id,
+        entry: item.entryId,
+        delta: rect.top - top,
+        start: state.start,
+      });
+      break;
     }
-    return null;
   }
-  if (!state.olderBanner) {
-    const wrap = document.createElement('div');
-    wrap.className = 'load-older-wrap';
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'load-older-btn';
-    btn.addEventListener('click', loadOlderBatch);
-    wrap.appendChild(btn);
-    state.olderBanner = wrap;
-  }
-  const nextBatch = Math.min(SNAPSHOT_OLDER_BATCH, state.olderItems.length);
-  state.olderBanner.firstChild.textContent =
-    `↑ Load ${nextBatch} earlier items (${state.olderItems.length} hidden)`;
-  return state.olderBanner;
 }
 
-export function loadOlderBatch() {
-  if (state.olderItems.length === 0) return;
-  const prevHeight = el.viewport.scrollHeight;
-  const prevTop = el.viewport.scrollTop;
+function restoreAnchor(pos) {
+  const rec =
+    state.items.get(pos.id) ||
+    [...state.items.values()].find((r) => pos.entry && r.item.entryId === pos.entry);
+  if (!rec) return false;
+  state.followTail = false;
+  state.programmaticScroll = true;
+  const align = () => {
+    if (!rec.node.isConnected || state.followTail) return;
+    state.programmaticScroll = true;
+    el.viewport.scrollTop =
+      pos.scroll < 2 && pos.start === state.start
+        ? 0
+        : el.viewport.scrollTop +
+          rec.node.getBoundingClientRect().top -
+          el.viewport.getBoundingClientRect().top -
+          pos.delta;
+  };
+  align();
+  requestAnimationFrame(align);
+  state.lastScrollTop = el.viewport.scrollTop;
+  el.jumpBtn.classList.add('show');
+  return true;
+}
 
-  const start = Math.max(0, state.olderItems.length - SNAPSHOT_OLDER_BATCH);
-  const batch = state.olderItems.splice(start);
+function pageButton(text, start) {
+  const wrap = document.createElement('div');
+  wrap.className = 'load-older-wrap';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'load-older-btn';
+  btn.textContent = text;
+  btn.addEventListener('click', () => loadRange({ start }));
+  wrap.appendChild(btn);
+  return wrap;
+}
+
+export function mountRange(items, start, total) {
+  pageRequest++;
+  stopLazyExpand();
+  state.start = start;
+  state.total = total;
+  state.detached = start + items.length < total;
+  state.items.clear();
+  state.dirtyAssistants.clear();
+  state.dirtyTools.clear();
+  state.dirtyBashes.clear();
+  state.pendingScroll = false;
+
   const frag = document.createDocumentFragment();
-  for (const item of batch) {
+  if (start > 0) {
+    frag.appendChild(pageButton('↑ Earlier · ' + start, Math.max(0, start - 100)));
+  }
+  for (const item of items) {
     const rec = createCard(item);
     state.items.set(item.id, rec);
     frag.appendChild(rec.node);
   }
-
-  const banner = state.olderBanner;
-  if (banner && banner.parentNode === el.transcript) {
-    banner.after(frag);
+  if (state.detached) {
+    frag.appendChild(pageButton('↓ Newer · ' + (total - start - items.length), start + items.length - 10));
+  }
+  el.transcript.replaceChildren(frag);
+  el.viewport.classList.toggle('empty-mode', items.length === 0);
+  if (!items.length) {
+    renderHero();
   } else {
-    el.transcript.prepend(frag);
+    syncReadOnlyGroups();
+    applyCompactedStyling();
   }
-  renderOlderBanner();
-  syncReadOnlyGroups();
-  applyCompactedStyling();
-
-  const delta = el.viewport.scrollHeight - prevHeight;
-  if (delta !== 0) {
-    state.programmaticScroll = true;
-    el.viewport.scrollTop = prevTop + delta;
-  }
-  state.lastScrollTop = el.viewport.scrollTop;
 }
 
-export function revealItemById(itemId) {
-  if (state.items.has(itemId)) return state.items.get(itemId);
-  const idx = state.olderItems.findIndex((it) => it.id === itemId);
-  if (idx < 0) return null;
+export function mountSnapshot(snap) {
+  const items = snap.items || [];
+  const total = snap.total ?? items.length;
+  const pos = positions.get(state.sid);
+  mountRange(items, total - items.length, total);
+  if (pos && !state.pendingFocusEntryId) {
+    if (restoreAnchor(pos)) return;
+    if (pos.start < state.start) {
+      loadRange({ start: pos.start }, pos);
+      return;
+    }
+  }
+  state.followTail = true;
+  scrollToBottom(true);
+}
 
-  const prevHeight = el.viewport.scrollHeight;
-  const prevTop = el.viewport.scrollTop;
-  const batch = state.olderItems.splice(idx);
-  const frag = document.createDocumentFragment();
-  for (const item of batch) {
-    const rec = createCard(item);
-    state.items.set(item.id, rec);
-    frag.appendChild(rec.node);
+export async function loadRange(params, pos = null) {
+  const seq = ++pageRequest;
+  const sid = state.sid;
+  try {
+    const res = await fetch(scoped('/api/history?' + new URLSearchParams(params)), {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) throw new Error('History moved. Try again.');
+    const page = await res.json();
+    if (seq !== pageRequest || sid !== state.sid) return;
+    // Live appends won the race; retain total and any actively streamed cards.
+    if (page.total < state.total) page.total = state.total;
+    page.items = page.items.map((item) => state.items.get(item.id)?.item || item);
+    state.followTail = false;
+    mountRange(page.items, page.start, page.total);
+    if (!pos || !restoreAnchor(pos)) {
+      state.programmaticScroll = true;
+      el.viewport.scrollTop = 0;
+      state.lastScrollTop = 0;
+    }
+    el.jumpBtn.classList.add('show');
+  } catch (err) {
+    if (seq === pageRequest) showToast(err.message);
   }
-  const banner = state.olderBanner;
-  if (banner && banner.parentNode === el.transcript) {
-    banner.after(frag);
-  } else {
-    el.transcript.prepend(frag);
-  }
-  renderOlderBanner();
-  syncReadOnlyGroups();
-  applyCompactedStyling();
+}
 
-  const delta = el.viewport.scrollHeight - prevHeight;
-  if (delta !== 0) {
-    state.programmaticScroll = true;
-    el.viewport.scrollTop = prevTop + delta;
+export async function revealItemById(id, index) {
+  if (!state.items.has(id)) {
+    await loadRange({ around: index });
   }
-  state.lastScrollTop = el.viewport.scrollTop;
-  return state.items.get(itemId) || null;
+  return state.items.get(id) || null;
 }
 
 export function initTranscriptEvents() {
@@ -389,7 +444,7 @@ export function initTranscriptEvents() {
       el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);
       return;
     }
-    if (near) {
+    if (near && !state.detached) {
       state.followTail = true;
     } else if (curTop < state.lastScrollTop - 2) {
       state.followTail = false;
@@ -399,6 +454,13 @@ export function initTranscriptEvents() {
   }, { passive: true });
 
   el.jumpBtn.addEventListener('click', () => {
+    if (state.detached) {
+      positions.delete(state.sid);
+      state.detached = false;
+      state.followTail = true;
+      state.reconnect?.();
+      return;
+    }
     state.followTail = true;
     scrollToBottom(true);
   });

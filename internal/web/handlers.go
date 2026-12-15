@@ -70,6 +70,21 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "attachment budget exceeded (32 MiB total)")
 		return
 	}
+	if r.URL.Query().Get("sid") != "" && prep.parsed.Kind == app.InputSlash {
+		switch prep.parsed.Command {
+		case "clear", "new":
+			s.activate(w, r, activationRequest{Action: "new"})
+			return
+		case "resume":
+			if prep.parsed.Args != "" {
+				s.activate(w, r, activationRequest{Action: "open", Ref: prep.parsed.Args})
+				return
+			}
+		case "fork":
+			s.activate(w, r, activationRequest{Action: "fork"})
+			return
+		}
+	}
 	quit, status := s.submitPrepared(prep)
 	if status == "full" {
 		writeJSONError(w, http.StatusTooManyRequests, "queue full, keep this draft and retry later")
@@ -265,7 +280,8 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "nothing to update")
 		return
 	}
-	if s.rt.Store().FilePath() == "" && id == s.rt.Store().ID() {
+	if (s.rt.Store().FilePath() == "" && id == s.rt.Store().ID()) ||
+		func() bool { t := s.hub.find(id); return t != nil && t.rt.Store().FilePath() == "" }() {
 		writeJSONError(w, http.StatusBadRequest, "cannot rename or pin an ephemeral (--no-session) session")
 		return
 	}
@@ -276,14 +292,19 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	if id == s.rt.Store().ID() {
-		s.activeMetaID = id
-		s.activeMeta = meta
-		s.broadcastLocked("stats", s.statsDTOLocked())
+	if target := s.hub.find(id); target != nil {
+		target.mu.Lock()
+		if id == target.rt.Store().ID() {
+			target.activeMetaID = id
+			target.activeMeta = meta
+			target.broadcastLocked("stats", target.statsDTOLocked())
+		}
+		target.mu.Unlock()
 	}
+	s.mu.Lock()
 	s.broadcastLocked("sessions_changed", map[string]any{"id": id})
 	s.mu.Unlock()
+	s.hub.signal()
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
 }
@@ -365,6 +386,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	if r.URL.Query().Get("sid") != "" {
+		s.deleteWorker(w, r, id)
 		return
 	}
 
@@ -512,6 +537,10 @@ func (s *Server) handleBranch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if r.URL.Query().Get("sid") != "" {
+		s.activate(w, r, activationRequest{Action: "fork", EntryID: req.EntryID, Mode: req.Mode})
+		return
+	}
 
 	var oldID, newID, restoredText string
 	code, opErr := s.runExclusiveSessionOp("cannot branch while a run or switch is active", func() (int, []sessionOpFollowup, error) {
@@ -552,6 +581,10 @@ func (s *Server) handleSwitchSession(w http.ResponseWriter, r *http.Request) {
 	ref := strings.TrimSpace(req.Ref)
 	if ref == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing session ref")
+		return
+	}
+	if r.URL.Query().Get("sid") != "" {
+		s.activate(w, r, activationRequest{Action: "open", Ref: ref})
 		return
 	}
 
