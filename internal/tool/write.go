@@ -69,8 +69,8 @@ func (t *WriteTool) Parameters() map[string]any {
 }
 
 type writeArgs struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
+	Path    string  `json:"path"`
+	Content *string `json:"content"`
 }
 
 func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
@@ -81,6 +81,11 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	if strings.TrimSpace(args.Path) == "" {
 		return Result{}, errors.New("path is required")
 	}
+
+	if args.Content == nil {
+		return Result{}, errors.New("content is required and must be a string")
+	}
+	content := *args.Content
 
 	absPath := ResolvePath(t.cwd, args.Path)
 	unlock := t.locker.Lock(absPath)
@@ -105,24 +110,24 @@ func (t *WriteTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func
 	var diffText string
 	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() {
 		perm = info.Mode().Perm()
-		if info.Size() <= writeDiffMaxFileBytes && len(args.Content) <= writeDiffMaxFileBytes && strings.IndexByte(args.Content, 0) == -1 {
+		if info.Size() <= writeDiffMaxFileBytes && len(content) <= writeDiffMaxFileBytes && strings.IndexByte(content, 0) == -1 {
 			if oldBytes, rerr := os.ReadFile(targetPath); rerr == nil && bytes.IndexByte(oldBytes, 0) == -1 {
 				oldNorm := normalizeToLF(strings.TrimPrefix(string(oldBytes), utf8BOM))
-				newNorm := normalizeToLF(strings.TrimPrefix(args.Content, utf8BOM))
+				newNorm := normalizeToLF(strings.TrimPrefix(content, utf8BOM))
 				if oldNorm != newNorm {
 					diffText = generateDisplayDiff(oldNorm, newNorm, 3)
 				}
 			}
 		}
 	}
-	if err := fsutil.AtomicWriteFile(targetPath, []byte(args.Content), perm); err != nil {
+	if err := fsutil.AtomicWriteFile(targetPath, []byte(content), perm); err != nil {
 		return Result{}, err
 	}
 
-	lines := len(splitLinesForCounting(args.Content))
+	lines := len(splitLinesForCounting(content))
 	return Result{
-		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(args.Content), lines),
+		Output: fmt.Sprintf("Successfully wrote to %s (%d bytes, %d lines)", args.Path, len(content), lines),
 		Diff:   diffText,
-		Meta:   map[string]any{"bytes": len(args.Content), "lines": lines},
+		Meta:   map[string]any{"bytes": len(content), "lines": lines},
 	}, nil
 }

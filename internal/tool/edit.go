@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,59 +93,52 @@ type textEdit struct {
 }
 
 func parseEditArgs(raw json.RawMessage) (string, []textEdit, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	var args struct {
+		Path  string          `json:"path"`
+		Edits json.RawMessage `json:"edits"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", nil, fmt.Errorf("invalid edit arguments: %w", err)
 	}
-
-	var path string
-	if rawPath, ok := obj["path"]; ok {
-		if err := json.Unmarshal(rawPath, &path); err != nil {
-			return "", nil, fmt.Errorf("invalid path: %w", err)
-		}
-	}
-	if strings.TrimSpace(path) == "" {
+	if strings.TrimSpace(args.Path) == "" {
 		return "", nil, errors.New("path is required")
 	}
 
-	var edits []textEdit
-	if rawEdits, ok := obj["edits"]; ok && len(rawEdits) > 0 && string(rawEdits) != "null" {
-		if err := json.Unmarshal(rawEdits, &edits); err != nil {
-			// Fallback 1: model sent a single edit object instead of array.
-			var single textEdit
-			if err2 := json.Unmarshal(rawEdits, &single); err2 == nil && single.OldText != "" {
-				edits = []textEdit{single}
-			} else {
-				// Fallback 2: model sent edits as a JSON-encoded string.
-				var asStr string
-				if err3 := json.Unmarshal(rawEdits, &asStr); err3 == nil {
-					if err4 := json.Unmarshal([]byte(asStr), &edits); err4 != nil {
-						if err5 := json.Unmarshal([]byte(asStr), &single); err5 == nil {
-							edits = []textEdit{single}
-						}
-					}
-				}
-			}
+	// Normalize the legacy top-level, single-object and JSON-encoded forms
+	// before decoding. Never reuse a partially decoded batch after an error.
+	data := args.Edits
+	if data == nil {
+		data = raw
+	} else if data[0] == '"' {
+		var encoded string
+		if err := json.Unmarshal(data, &encoded); err != nil {
+			return "", nil, fmt.Errorf("invalid encoded edits: %w", err)
 		}
+		data = []byte(encoded)
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '{' {
+		data = append(append([]byte{'['}, data...), ']')
 	}
 
-	// Fallback 3: legacy top-level oldText/newText.
-	if len(edits) == 0 {
-		if rawOld, ok := obj["oldText"]; ok {
-			var oldText, newText string
-			if err := json.Unmarshal(rawOld, &oldText); err == nil {
-				if rawNew, ok2 := obj["newText"]; ok2 {
-					_ = json.Unmarshal(rawNew, &newText)
-				}
-				edits = []textEdit{{OldText: oldText, NewText: newText}}
-			}
-		}
+	var inputs []struct {
+		OldText string  `json:"oldText"`
+		NewText *string `json:"newText"`
 	}
-
-	if len(edits) == 0 {
+	if err := json.Unmarshal(data, &inputs); err != nil {
+		return "", nil, fmt.Errorf("invalid edits: %w", err)
+	}
+	if len(inputs) == 0 {
 		return "", nil, errors.New("edits must contain at least one {oldText, newText} replacement")
 	}
-	return path, edits, nil
+	edits := make([]textEdit, len(inputs))
+	for i, input := range inputs {
+		if input.OldText == "" || input.NewText == nil {
+			return "", nil, fmt.Errorf("edits[%d] requires a non-empty oldText and a string newText", i)
+		}
+		edits[i] = textEdit{OldText: input.OldText, NewText: *input.NewText}
+	}
+	return args.Path, edits, nil
 }
 
 func (t *EditTool) Execute(ctx context.Context, rawArgs json.RawMessage, _ func(string)) (Result, error) {
@@ -363,12 +357,8 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 	for i, e := range normEdits {
 		// Try exact matching per edit first so one fuzzy edit never weakens other edits in the batch.
 		if idx := strings.Index(content, e.OldText); idx != -1 {
-			if strings.Index(content[idx+len(e.OldText):], e.OldText) != -1 {
-				count := strings.Count(content, e.OldText)
-				if len(normEdits) == 1 {
-					return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
-				}
-				return "", nil, fmt.Errorf("found %d occurrences of edits[%d].oldText in %s; each oldText must be unique", count, i, path)
+			if strings.Contains(content[idx+1:], e.OldText) {
+				return "", nil, fmt.Errorf("edits[%d].oldText matches multiple locations in %s; provide more context", i, path)
 			}
 			matched = append(matched, textReplacement{
 				editIndex:   i,
@@ -398,12 +388,8 @@ func applyEditsToNormalized(content string, edits []textEdit, path string) (stri
 			}
 			return "", nil, fmt.Errorf("could not find edits[%d].oldText in %s", i, path)
 		}
-		if strings.Index(fIdx.text[idx+len(needle):], needle) != -1 {
-			count := strings.Count(fIdx.text, needle)
-			if len(normEdits) == 1 {
-				return "", nil, fmt.Errorf("found %d occurrences of oldText in %s; provide more surrounding context to make it unique", count, path)
-			}
-			return "", nil, fmt.Errorf("found %d occurrences of edits[%d].oldText in %s; each oldText must be unique", count, i, path)
+		if strings.Contains(fIdx.text[idx+1:], needle) {
+			return "", nil, fmt.Errorf("edits[%d].oldText matches multiple locations in %s; provide more context", i, path)
 		}
 		oStart, oEnd := fIdx.mapSpan(content, idx, idx+len(needle), e.OldText)
 		matched = append(matched, textReplacement{
