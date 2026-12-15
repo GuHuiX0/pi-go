@@ -17,6 +17,7 @@ import {
 import {
   escHtml,
   flushIncrementalMarkdown,
+  renderMarkdown,
 } from './markdown.js';
 import {
   countDiffStats,
@@ -706,7 +707,14 @@ export function createCard(item) {
     if (item.text) {
       const txt = document.createElement('div');
       txt.className = 'user-text';
-      txt.textContent = item.text;
+      // Preserve whitespace in ordinary prompts and the original text for rewind.
+      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)/.test(item.text) && renderMarkdown(item.text);
+      if (rich && (rich.includes('class="code-wrap"') || rich.includes('class="katex"'))) {
+        txt.classList.add('md');
+        txt.innerHTML = rich;
+      } else {
+        txt.textContent = item.text;
+      }
       wrap.appendChild(txt);
     }
     if (item.imageRefs?.length) {

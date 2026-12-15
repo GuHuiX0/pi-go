@@ -88,6 +88,11 @@ go build -o pi.exe ./cmd/pi
 
 ### WebUI Shortcuts & Security
 
+- Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+- The sidebar hides unused sessions. A draft remains accessible in the tab where you entered it. Bash cards start collapsed.
+- Fenced code has local syntax highlighting. Click the language to fold a block or **Copy** to copy the original source.
+- Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
+
 - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)

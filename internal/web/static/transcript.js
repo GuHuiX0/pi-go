@@ -471,6 +471,13 @@ export function initTranscriptEvents() {
       openImageLightbox(thumb.dataset.lightboxSrc, thumb.dataset.lightboxCap || '');
       return;
     }
+    const fold = e.target.closest('button[data-fold]');
+    if (fold) {
+      const pre = fold.closest('.code-wrap').querySelector('pre');
+      pre.hidden = !pre.hidden;
+      fold.setAttribute('aria-expanded', String(!pre.hidden));
+      return;
+    }
     const copyBtn = e.target.closest('button[data-copy]');
     if (copyBtn) {
       const code = copyBtn.closest('.code-wrap')?.querySelector('pre code')?.textContent || '';

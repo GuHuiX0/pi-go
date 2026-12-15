@@ -1,6 +1,9 @@
 // Pure Markdown and fenced-code incremental streaming helpers.
 // Zero top-level DOM references so this module can be unit-tested directly in Node.
 
+import hljs from './highlight.min.js';
+import katex from './katex.min.js';
+
 export function escHtml(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -38,7 +41,7 @@ function replaceMarkdownLinks(s) {
     let valid = false;
     while (j < s.length) {
       const ch = s[j];
-      if (ch === ' ' || ch === '\t' || ch === '\n') break;
+      if (ch === '\x00' || ch === ' ' || ch === '\t' || ch === '\n') break;
       if (ch === '(') {
         depth++;
       } else if (ch === ')') {
@@ -64,37 +67,85 @@ function replaceMarkdownLinks(s) {
   return out;
 }
 
+// MathML keeps the layout native and works under the existing self-only CSP.
+function renderMath(source, display, fallback) {
+  if (!source.trim() || source.length > 16384) return escHtml(fallback);
+  try {
+    return katex.renderToString(source, {
+      output: 'mathml', displayMode: display, trust: false, throwOnError: true,
+      strict: 'ignore', maxExpand: 500, maxSize: 20,
+    });
+  } catch {
+    return escHtml(fallback);
+  }
+}
+
+// Match literals first. Math and code must never pass through emphasis/link
+// processing, nor can they be substituted into an href. Leave prices intact.
+const INLINE = /`([^`]+)`|\\\$|\\\((.+?)\\\)|\\\[(.+?)\\\]|\$\$(.+?)\$\$|\$(?![\s$])((?:\\.|[^\\$\n])+?)(?<!\s)\$(?![\d$])/g;
+
 export function renderInlineMd(raw) {
-  let s = escHtml(raw);
-  const codeSpans = [];
-  s = s.replace(/`([^`]+)`/g, (_, code) => {
-    const idx = codeSpans.push(`<code class="inline">${code}</code>`) - 1;
-    return `\x00C${idx}\x00`;
-  });
-  s = replaceMarkdownLinks(s);
+  const spans = [];
+  const marked = String(raw ?? '').replace(/\x00/g, '\uFFFD').replace(INLINE,
+    (whole, code, parens, brackets, dollars, single) => {
+      if (whole === '\\$') return '$';
+      const html = code !== undefined
+        ? `<code class="inline">${escHtml(code)}</code>`
+        : renderMath(parens ?? brackets ?? dollars ?? single, !!(brackets || dollars), whole);
+      return `\x00C${spans.push(html) - 1}\x00`;
+    });
+  let s = replaceMarkdownLinks(escHtml(marked));
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-  s = s.replace(/\x00C(\d+)\x00/g, (_, i) => codeSpans[Number(i)]);
-  return s;
+  return s.replace(/\x00C(\d+)\x00/g, (_, i) => spans[Number(i)]);
+}
+
+// Display blocks may span paragraphs. Keep them together during streaming.
+function displayEnd(line) {
+  const trimmed = line.trimStart();
+  const end = trimmed.startsWith('$$') ? '$$' : trimmed.startsWith('\\[') ? '\\]' : '';
+  return end && !trimmed.includes(end, 2) ? end : '';
+}
+
+function highlight(code, lang) {
+  if (!code || code.length > 96 * 1024) return escHtml(code);
+  const language = lang.toLowerCase();
+  try {
+    if (!language && code.length <= 8192) {
+      return hljs.highlightAuto(code, ['go', 'python', 'javascript', 'bash', 'json', 'sql', 'rust']).value;
+    }
+    if (hljs.getLanguage(language)) {
+      return hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    }
+  } catch {
+    // A language grammar failure must not prevent loading the transcript.
+  }
+  return escHtml(code);
+}
+
+function codeBlock(code, lang) {
+  if (lang === 'math' && code) {
+    return `<div class="math-block">${renderMath(code, true, code)}</div>`;
+  }
+  return `<div class="code-wrap"><div class="code-head">` +
+    `<button type="button" class="code-fold" data-fold aria-expanded="true" title="Toggle code">${escHtml(lang || 'text')}</button>` +
+    `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
+    `<pre><code>${highlight(code, lang)}</code></pre></div>`;
 }
 
 export function matchOpenFence(line) {
-  const m = line.match(/^(`{3,})([^\s`]*)\s*$/);
+  const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)[^`]*$/);
   if (!m) return null;
-  return { len: m[1].length, lang: m[2] || 'text' };
+  return { marker: m[1][0], len: m[1].length, lang: m[2] };
 }
 
-export function isClosingFence(line, fenceLen) {
-  const trimmed = line.replace(/\s+$/, '');
-  if (trimmed.length < fenceLen) return false;
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed.charCodeAt(i) !== 96) return false;
-  }
-  return true;
+export function isClosingFence(line, fenceLen, marker = '`') {
+  const trimmed = line.trim();
+  return trimmed.length >= fenceLen && trimmed[0] === marker && /^(`+|~+)$/.test(trimmed);
 }
 
 export function isPotentialFencePrefix(partial) {
-  return partial.length > 0 && /^`+$/.test(partial);
+  return partial.length > 0 && /^[ \t]*(`+|~+)[ \t]*$/.test(partial);
 }
 
 const LIST_ITEM_RE = /^([ \t]*)([-*]|\d+\.)\s+(.*)$/;
@@ -168,17 +219,25 @@ export function renderMarkdown(text) {
       const lang = fence.lang;
       const codeLines = [];
       i++;
-      while (i < lines.length && !isClosingFence(lines[i], fence.len)) {
+      while (i < lines.length && !isClosingFence(lines[i], fence.len, fence.marker)) {
         codeLines.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++;
-      out.push(
-        `<div class="code-wrap"><div class="code-head"><span>${escHtml(lang)}</span>` +
-        `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
-        `<pre><code>${escHtml(codeLines.join('\n'))}</code></pre></div>`
-      );
+      out.push(codeBlock(codeLines.join('\n'), lang));
       continue;
+    }
+
+    const end = displayEnd(line);
+    if (end) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trimEnd().endsWith(end) && !matchOpenFence(lines[j])) j++;
+      if (j < lines.length && lines[j].trimEnd().endsWith(end)) {
+        const raw = lines.slice(i, j + 1).join('\n').trim();
+        out.push(`<div class="math-block">${renderMath(raw.slice(2, -2), true, raw)}</div>`);
+        i = j + 1;
+        continue;
+      }
     }
 
     if (line.trim() === '') { i++; continue; }
@@ -228,6 +287,7 @@ export function renderMarkdown(text) {
       i < lines.length &&
       lines[i].trim() !== '' &&
       !matchOpenFence(lines[i]) &&
+      (!para.length || !displayEnd(lines[i])) &&
       !/^---+$/.test(lines[i].trim()) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
@@ -246,6 +306,7 @@ function resetLiveCode(refs) {
   refs.liveCodeEl = null;
   refs.liveCodeStart = 0;
   refs.liveCodeFenceLen = 0;
+  refs.liveCodeLang = refs.liveCodeMarker = null;
   refs.liveCodeScanPos = 0;
   refs.liveCodeRendered = 0;
 }
@@ -257,16 +318,15 @@ function clearTailTimer(refs) {
   }
 }
 
-function createLiveCodeNode(refs, lang, fenceLen, scanPos, codeStart) {
+function createLiveCodeNode(refs, fence, scanPos, codeStart) {
   clearTailTimer(refs);
   refs.lastTailText = '';
-  refs.mdTail.innerHTML =
-    `<div class="code-wrap"><div class="code-head"><span>${escHtml(lang)}</span>` +
-    `<button type="button" class="copy-btn" data-copy>Copy</button></div>` +
-    `<pre><code></code></pre></div>`;
+  refs.mdTail.innerHTML = codeBlock('', fence.lang);
   refs.liveCodeEl = refs.mdTail.querySelector('pre code');
   refs.liveCodeStart = codeStart;
-  refs.liveCodeFenceLen = fenceLen;
+  refs.liveCodeFenceLen = fence.len;
+  refs.liveCodeLang = fence.lang;
+  refs.liveCodeMarker = fence.marker;
   refs.liveCodeScanPos = scanPos;
   refs.liveCodeRendered = codeStart;
 }
@@ -281,19 +341,13 @@ function appendLiveCodeDelta(text, refs, completeLineEnd) {
 }
 
 function promoteLiveCodeNode(text, refs, codeEnd, nextCommittedOffset) {
-  if (codeEnd > refs.liveCodeRendered) {
-    refs.liveCodeEl.insertAdjacentText('beforeend', text.slice(refs.liveCodeRendered, codeEnd));
-  } else if (codeEnd < refs.liveCodeRendered) {
-    const last = refs.liveCodeEl.lastChild;
-    if (last && last.nodeType === 3 && last.data.endsWith('\n') && refs.liveCodeRendered - codeEnd === 1) {
-      last.deleteData(last.length - 1, 1);
-    } else {
-      refs.liveCodeEl.textContent = text.slice(refs.liveCodeStart, codeEnd);
-    }
-  }
-  const codeWrap = refs.mdTail.firstElementChild;
-  if (codeWrap) {
-    refs.mdBlocks.appendChild(codeWrap);
+  // Highlight once on completion, preserving scroll position and fold state.
+  const code = text.slice(refs.liveCodeStart, codeEnd);
+  if (refs.liveCodeLang === 'math') {
+    refs.mdBlocks.insertAdjacentHTML('beforeend', codeBlock(code, refs.liveCodeLang));
+  } else {
+    refs.liveCodeEl.innerHTML = highlight(code, refs.liveCodeLang);
+    refs.mdBlocks.appendChild(refs.mdTail.firstElementChild);
   }
   refs.mdTail.innerHTML = '';
   refs.lastTailText = '';
@@ -301,18 +355,19 @@ function promoteLiveCodeNode(text, refs, codeEnd, nextCommittedOffset) {
   resetLiveCode(refs);
 }
 
-function findClosingFence(text, scanPos, fenceLen, allowEOF) {
+function findClosingFence(text, refs, allowEOF) {
+  let scanPos = refs.liveCodeScanPos;
   while (scanPos < text.length) {
     const nl = text.indexOf('\n', scanPos);
     if (nl === -1) {
-      if (allowEOF && isClosingFence(text.slice(scanPos), fenceLen)) {
+      if (allowEOF && isClosingFence(text.slice(scanPos), refs.liveCodeFenceLen, refs.liveCodeMarker)) {
         return { closingLineStart: scanPos, closedAt: text.length, nextScanPos: text.length };
       }
       break;
     }
     const line = text.slice(scanPos, nl);
     const nextPos = nl + 1;
-    if (isClosingFence(line, fenceLen)) {
+    if (isClosingFence(line, refs.liveCodeFenceLen, refs.liveCodeMarker)) {
       return { closingLineStart: scanPos, closedAt: nextPos, nextScanPos: nextPos };
     }
     scanPos = nextPos;
@@ -328,7 +383,7 @@ export function flushIncrementalMarkdown(item, refs) {
   if (!item.streaming) {
     clearTailTimer(refs);
     if (refs.liveCodeEl) {
-      const res = findClosingFence(text, refs.liveCodeScanPos, refs.liveCodeFenceLen, true);
+      const res = findClosingFence(text, refs, true);
       if (res.closedAt !== -1) {
         let codeEnd = res.closingLineStart;
         if (codeEnd > refs.liveCodeStart && text[codeEnd - 1] === '\n') codeEnd--;
@@ -349,7 +404,7 @@ export function flushIncrementalMarkdown(item, refs) {
 
   // Fast path: currently streaming inside an open fenced code block.
   if (refs.liveCodeEl) {
-    const res = findClosingFence(text, refs.liveCodeScanPos, refs.liveCodeFenceLen, false);
+    const res = findClosingFence(text, refs, false);
     if (res.closedAt === -1) {
       refs.liveCodeScanPos = res.nextScanPos;
       appendLiveCodeDelta(text, refs, res.nextScanPos);
@@ -365,9 +420,8 @@ export function flushIncrementalMarkdown(item, refs) {
   let pos = 0;
   let blockStart = 0;
   let hasContent = false;
-  let inFence = false;
-  let fenceLen = 0;
-  let fenceLang = 'text';
+  let fence = null;
+  let mathEnd = '';
   let fenceCodeAbsStart = 0;
   let committedDelta = 0;
 
@@ -377,8 +431,14 @@ export function flushIncrementalMarkdown(item, refs) {
     const line = slice.slice(pos, nl);
     const nextPos = nl + 1;
 
-    if (!inFence) {
+    if (!fence) {
       const open = matchOpenFence(line);
+      if (mathEnd && !open) {
+        if (line.trimEnd().endsWith(mathEnd)) mathEnd = '';
+        pos = nextPos;
+        continue;
+      }
+      mathEnd = displayEnd(line);
       if (open) {
         if (hasContent && pos > blockStart) {
           const pre = slice.slice(blockStart, pos);
@@ -387,9 +447,7 @@ export function flushIncrementalMarkdown(item, refs) {
         committedDelta = pos;
         blockStart = pos;
         hasContent = false;
-        inFence = true;
-        fenceLen = open.len;
-        fenceLang = open.lang;
+        fence = open;
         fenceCodeAbsStart = baseOffset + nextPos;
       } else if (line.trim() === '') {
         if (hasContent) {
@@ -405,13 +463,12 @@ export function flushIncrementalMarkdown(item, refs) {
       } else {
         hasContent = true;
       }
-    } else if (isClosingFence(line, fenceLen)) {
+    } else if (isClosingFence(line, fence.len, fence.marker)) {
       const chunk = slice.slice(blockStart, nextPos);
       refs.mdBlocks.insertAdjacentHTML('beforeend', renderMarkdown(chunk));
       committedDelta = nextPos;
       blockStart = nextPos;
-      inFence = false;
-      fenceLen = 0;
+      fence = null;
       hasContent = false;
     }
     pos = nextPos;
@@ -421,8 +478,8 @@ export function flushIncrementalMarkdown(item, refs) {
     refs.committedOffset = baseOffset + committedDelta;
   }
 
-  if (inFence) {
-    createLiveCodeNode(refs, fenceLang, fenceLen, baseOffset + pos, fenceCodeAbsStart);
+  if (fence) {
+    createLiveCodeNode(refs, fence, baseOffset + pos, fenceCodeAbsStart);
     appendLiveCodeDelta(text, refs, baseOffset + pos);
     return;
   }

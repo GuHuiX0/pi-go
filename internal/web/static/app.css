@@ -943,6 +943,29 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
 }
 .md tr:last-child td { border-bottom: none; }
 
+@font-face {
+  font-family: 'STIX Two Math';
+  src: url('./stix-two-math.woff2') format('woff2');
+  font-display: swap;
+}
+.user-text.md { white-space: normal; }
+.user-text.md > :last-child { margin-bottom: 0; }
+.katex math {
+  font-family: 'STIX Two Math', math;
+  font-size: 1.12em;
+}
+.katex:has(> math[display="block"]) {
+  display: block;
+  overflow-x: auto;
+  padding: 10px 2px;
+}
+.katex math[display="block"] {
+  min-width: max-content;
+  margin: 0;
+  font-size: 1.26em;
+}
+.math-block { margin: 6px 0 12px; }
+
 .code-wrap {
   margin: 10px 0 12px;
   border: 1px solid var(--border);
@@ -961,6 +984,29 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
   font-size: 11px;
   color: var(--text-muted);
 }
+.code-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  padding: 3px 6px 3px 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.code-fold:hover { color: var(--text); }
+.code-fold::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.code-fold[aria-expanded="true"]::before { transform: translateY(-2px) rotate(45deg); }
+.code-wrap:has(pre[hidden]) .code-head { border-bottom: 0; }
 .copy-btn {
   border: 1px solid var(--border);
   background: transparent;
@@ -976,11 +1022,20 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
 .code-wrap pre {
   margin: 0;
   padding: 12px 14px;
-  overflow-x: auto;
+  max-height: min(54vh, 480px);
+  overflow: auto;
   font-family: var(--mono);
   font-size: 12.5px;
   line-height: 1.5;
 }
+
+.code-wrap code { font: inherit; }
+.hljs-comment, .hljs-quote { color: var(--text-secondary); font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name { color: var(--purple); }
+.hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class { color: var(--link); }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute { color: var(--diff-add-fg); }
+.hljs-number, .hljs-literal, .hljs-symbol, .hljs-variable, .hljs-bullet { color: var(--amber); }
+.hljs-deletion, .hljs-doctag { color: var(--diff-del-fg); }
 
 .stream-caret {
   display: inline-block;
