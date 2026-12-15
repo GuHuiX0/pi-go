@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	sseSubscriberBuffer = 1024
-	sseKeepalivePeriod  = 20 * time.Second
-	deltaCoalesceWindow = 16 * time.Millisecond
+	sseSubscriberBuffer   = 1024
+	sseSubscriberMaxBytes = 8 << 20
+	sseKeepalivePeriod    = 20 * time.Second
+	sseWriteDeadline      = 30 * time.Second
+	deltaCoalesceWindow   = 16 * time.Millisecond
 )
 
 type sseMessage struct {
@@ -20,7 +23,9 @@ type sseMessage struct {
 }
 
 type subscriber struct {
-	ch chan sseMessage
+	bytes   atomic.Int64
+	dropped chan struct{}
+	ch      chan sseMessage
 }
 
 type pendingAssistantDelta struct {
@@ -48,7 +53,10 @@ func newSSEBroker() *sseBroker {
 // the newcomer so the newcomer's atomic snapshot never duplicates an already-included delta.
 func (b *sseBroker) registerLocked() *subscriber {
 	b.flushDeltaLocked()
-	sub := &subscriber{ch: make(chan sseMessage, sseSubscriberBuffer)}
+	sub := &subscriber{
+		dropped: make(chan struct{}),
+		ch:      make(chan sseMessage, sseSubscriberBuffer),
+	}
 	b.subs[sub] = struct{}{}
 	return sub
 }
@@ -156,21 +164,31 @@ func (b *sseBroker) broadcastRawLocked(event string, data []byte) {
 	}
 	msg := sseMessage{event: event, data: data}
 	for sub := range b.subs {
+		if sub.bytes.Add(int64(len(data))) > sseSubscriberMaxBytes {
+			close(sub.dropped)
+			delete(b.subs, sub)
+			continue
+		}
 		select {
 		case sub.ch <- msg:
 		default:
-			// Slow subscriber: drop cleanly so agent execution is never blocked;
+			// Slow subscriber: signal drop cleanly so agent execution is never blocked;
 			// EventSource will reconnect and receive a fresh atomic snapshot.
-			close(sub.ch)
+			close(sub.dropped)
 			delete(b.subs, sub)
 		}
 	}
 }
 
 func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, event string, data []byte) bool {
+	setFrameDeadline(w)
 	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
 		return false
 	}
 	flusher.Flush()
 	return true
+}
+
+func setFrameDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(sseWriteDeadline))
 }

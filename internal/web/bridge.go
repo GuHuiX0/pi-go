@@ -5,16 +5,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 
 	"pi-go/internal/agent"
 	"pi-go/internal/app"
+	"pi-go/internal/limits"
 	"pi-go/internal/llm"
 	"pi-go/internal/session"
+)
+
+const (
+	maxQueuedPrompts = 16
+	maxPendingBytes  = 48 << 20
+)
+
+var (
+	globalPendingCap = int64(limits.Setting("PI_QUEUE_MIB", 192, 4096)) << 20
+	globalPending    atomic.Int64
 )
 
 // preparedInput holds a parsed user submission whose @image files and uploads have
@@ -38,6 +54,9 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
 	if parsed.Kind == app.InputPrompt {
 		var imgLabels []string
 		prep.content, imgLabels, prep.warnings = app.BuildUserContentWithImages(cwd, parsed.Raw, uploads...)
+		if prep.content == nil {
+			return prep
+		}
 		prep.imgRefs = app.InlineImageRefsFromContent(prep.content, imgLabels)
 		prep.blobs = extractBlobsWithRefs(prep.content, prep.imgRefs)
 		for i, u := range uploads {
@@ -51,6 +70,44 @@ func prepareInput(cwd, raw string, uploads []app.ImageUpload) preparedInput {
 	return prep
 }
 
+func (p preparedInput) size() int64 {
+	n := int64(len(p.parsed.Raw))
+	for _, blob := range p.blobs {
+		n += int64(len(blob.data))
+	}
+	return n
+}
+
+func (s *Server) reserveLocked(p preparedInput) bool {
+	n := p.size()
+	if len(s.queuedSteering)+len(s.queuedFollowUps) >= maxQueuedPrompts || s.pending+n > maxPendingBytes {
+		return false
+	}
+	if globalPending.Add(n) > globalPendingCap {
+		globalPending.Add(-n)
+		return false
+	}
+	s.pending += n
+	return true
+}
+
+func (s *Server) releaseLocked(p preparedInput) {
+	n := p.size()
+	globalPending.Add(-n)
+	s.pending -= n
+}
+
+func shortPreview(v string) string {
+	if len(v) <= 160 {
+		return v
+	}
+	v = v[:160]
+	for len(v) > 0 && !utf8.ValidString(v) {
+		v = v[:len(v)-1]
+	}
+	return v
+}
+
 // SubmitInitial queues an initial CLI prompt through the exact same input pipeline as the WebUI.
 func (s *Server) SubmitInitial(raw string) {
 	raw = strings.TrimSpace(raw)
@@ -58,6 +115,12 @@ func (s *Server) SubmitInitial(raw string) {
 		return
 	}
 	prep := prepareInput(s.rt.CWD(), raw, nil)
+	if prep.parsed.Kind == app.InputPrompt && prep.content == nil {
+		s.mu.Lock()
+		s.transcript.appendNotice("attachment budget exceeded", true)
+		s.mu.Unlock()
+		return
+	}
 	_, _ = s.submitPrepared(prep)
 }
 
@@ -69,7 +132,7 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.switching {
+	if s.switching || s.stoppedLocked() {
 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
 		return false, "busy"
 	}
@@ -81,13 +144,16 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
 			})
 			return false, "busy"
 		}
+		if !s.reserveLocked(prep) {
+			s.broadcastLocked("toast", map[string]any{"message": "Queue full — keep this draft and retry in a moment."})
+			return false, "full"
+		}
 		if s.runningPrompt {
 			for _, w := range prep.warnings {
 				if item := s.transcript.appendNotice(w, true); item != nil {
 					s.broadcastLocked("item_add", map[string]any{"item": *item})
 				}
 			}
-			s.rt.EnqueueSteering(prep.content)
 			s.queuedSteering = append(s.queuedSteering, prep)
 			s.broadcastLocked("run_state", s.buildRunStateLocked())
 			return false, "steered"
@@ -98,18 +164,10 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
 	}
 
 	switch prep.parsed.Kind {
-	case app.InputBashContext:
-		cmd := prep.parsed.Command
+	case app.InputBashContext, app.InputBashExcluded:
+		cmd, excluded := prep.parsed.Command, prep.parsed.Kind == app.InputBashExcluded
 		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
-			_, err := s.rt.ExecBash(ctx, cmd, false, emit)
-			return err
-		})
-		return false, "bash"
-
-	case app.InputBashExcluded:
-		cmd := prep.parsed.Command
-		s.startAsyncRunLocked("Running shell command...", false, func(ctx context.Context, emit func(agent.Event)) error {
-			_, err := s.rt.ExecBash(ctx, cmd, true, emit)
+			_, err := s.rt.ExecBash(ctx, cmd, excluded, emit)
 			return err
 		})
 		return false, "bash"
@@ -122,7 +180,7 @@ func (s *Server) submitPrepared(prep preparedInput) (quit bool, status string) {
 
 func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status string) {
 	s.mu.Lock()
-	if s.switching {
+	if s.switching || s.stoppedLocked() {
 		s.broadcastLocked("toast", map[string]any{"message": "Session switch in progress — try again in a moment."})
 		s.mu.Unlock()
 		return false, "busy"
@@ -133,20 +191,6 @@ func (s *Server) submitSlashCommand(prep preparedInput) (quit bool, status strin
 		})
 		s.mu.Unlock()
 		return false, "busy"
-	}
-
-	switch prep.parsed.Command {
-	case "quit", "exit", "q":
-		s.broadcastLocked("shutdown", map[string]any{"reason": "Session closed via /quit."})
-		s.mu.Unlock()
-		return true, "quit"
-	case "compact":
-		s.startAsyncRunLocked("Compacting context...", false, func(ctx context.Context, emit func(agent.Event)) error {
-			_, err := s.rt.Compact(ctx, prep.parsed.Args, emit)
-			return err
-		})
-		s.mu.Unlock()
-		return false, "compacting"
 	}
 
 	s.switching = true
@@ -232,13 +276,21 @@ func (s *Server) startPreparedPromptLocked(prep preparedInput) {
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 	}
-	s.putMemBlobsLocked(prep.blobs)
-	if item := s.transcript.appendUser("", prep.parsed.Raw, prep.imgRefs); item != nil {
-		s.broadcastLocked("item_add", map[string]any{"item": *item})
-	}
+	s.submitting = prep
 	content := prep.content
 	s.startAsyncRunLocked("Thinking...", true, func(ctx context.Context, emit func(agent.Event)) error {
-		return s.rt.PromptContent(ctx, content, emit)
+		return s.rt.PromptContent(agent.WithSteering(ctx, func() []*genai.Content {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if ctx.Err() != nil {
+				return nil
+			}
+			queued := make([]*genai.Content, len(s.queuedSteering))
+			for i, q := range s.queuedSteering {
+				queued[i] = q.content
+			}
+			return queued
+		}), content, emit)
 	})
 }
 
@@ -257,8 +309,50 @@ func (s *Server) startAsyncRunLocked(label string, isPrompt bool, fn func(ctx co
 
 	go func() {
 		defer close(done)
-		err := fn(ctx, s.handleAgentEvent)
+		defer cancel()
+
+		interrupted := false
+		err := func() (err error) {
+			defer func() {
+				if v := recover(); v != nil {
+					interrupted = true
+					log.Printf("run interrupted: %v\n%s", v, debug.Stack())
+					err = errors.New("run interrupted by an internal error")
+				}
+			}()
+			release, rerr := s.rt.Store().BeginRun()
+			if rerr != nil {
+				return rerr
+			}
+			defer release()
+			return fn(ctx, s.handleAgentEvent)
+		}()
+
+		if interrupted || errors.Is(err, session.ErrConflict) {
+			st := s.rt.Store()
+			if path := st.FilePath(); path != "" {
+				if _, statErr := os.Stat(path); statErr == nil {
+					if reloadErr := s.rt.SwitchSession(path); reloadErr != nil {
+						err = errors.Join(err, reloadErr)
+					} else {
+						err = fmt.Errorf("%w. Saved history refreshed", err)
+					}
+				}
+			}
+			s.mu.Lock()
+			seq := s.transcript.seq
+			s.mu.Unlock()
+			var released bool
+			s.commitReloadedTranscript(&released, seq, nil)
+		}
+
 		s.mu.Lock()
+		if ctx.Err() != nil && err == nil {
+			err = ctx.Err()
+		}
+		if s.stoppedLocked() {
+			err = context.Canceled
+		}
 		s.finishRunLocked(err)
 		s.mu.Unlock()
 	}()
@@ -373,8 +467,11 @@ func (s *Server) handleAgentEvent(ev agent.Event) {
 func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttachmentRef, preBlobs []memBlob) {
 	switch ev.Kind {
 	case agent.EventTurnStart:
-		if id, ok := s.transcript.setLastUserEntryID(ev.EntryID); ok {
-			s.broadcastLocked("item_entry_id", map[string]any{"id": id, "entryId": ev.EntryID})
+		prep := s.submitting
+		s.submitting = preparedInput{}
+		s.putMemBlobsLocked(prep.blobs)
+		if item := s.transcript.appendUser(ev.EntryID, prep.parsed.Raw, prep.imgRefs); item != nil {
+			s.broadcastLocked("item_add", itemEventPayload{Item: *item})
 		}
 
 	case agent.EventThoughtDelta:
@@ -447,6 +544,8 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 		blobs := preBlobs
 		if len(s.queuedSteering) > 0 {
 			queued := s.queuedSteering[0]
+			s.releaseLocked(queued)
+			s.queuedSteering[0] = preparedInput{}
 			s.queuedSteering = s.queuedSteering[1:]
 			if len(queued.imgRefs) > 0 {
 				imgRefs = queued.imgRefs
@@ -502,17 +601,27 @@ func (s *Server) finishRunLocked(err error) {
 			}
 		}
 
-		// Return any unconsumed steering/follow-ups to the composer (and explicitly report
-		// any uploaded images that weren't sent so nothing vanishes silently).
+		// Return any unconsumed steering/follow-ups (plus an unpersisted initial prompt)
+		// to the composer, reporting any dropped image filenames explicitly.
 		var leftoverText []string
 		var droppedImages []string
+		if s.submitting.parsed.Kind == app.InputPrompt {
+			if strings.TrimSpace(s.submitting.parsed.Raw) != "" {
+				leftoverText = append(leftoverText, s.submitting.parsed.Raw)
+			}
+			droppedImages = append(droppedImages, s.submitting.uploadNames...)
+		}
+		s.submitting = preparedInput{}
+
 		for _, q := range s.queuedSteering {
+			s.releaseLocked(q)
 			if strings.TrimSpace(q.parsed.Raw) != "" {
 				leftoverText = append(leftoverText, q.parsed.Raw)
 			}
 			droppedImages = append(droppedImages, q.uploadNames...)
 		}
 		for _, q := range s.queuedFollowUps {
+			s.releaseLocked(q)
 			if strings.TrimSpace(q.parsed.Raw) != "" {
 				leftoverText = append(leftoverText, q.parsed.Raw)
 			}
@@ -526,10 +635,13 @@ func (s *Server) finishRunLocked(err error) {
 				"droppedImages": droppedImages,
 			})
 		}
-	} else if len(s.queuedSteering) > 0 {
-		// Steering submitted after the agent's last check before finish: promote to follow-ups.
-		s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
-		s.queuedSteering = nil
+	} else {
+		s.submitting = preparedInput{}
+		if len(s.queuedSteering) > 0 {
+			// Steering submitted after the agent's last check before finish: promote to follow-ups.
+			s.queuedFollowUps = append(s.queuedSteering, s.queuedFollowUps...)
+			s.queuedSteering = nil
+		}
 	}
 
 	s.broadcastLocked("stats", s.statsDTOLocked())
@@ -537,6 +649,8 @@ func (s *Server) finishRunLocked(err error) {
 
 	if err == nil && len(s.queuedFollowUps) > 0 {
 		next := s.queuedFollowUps[0]
+		s.releaseLocked(next)
+		s.queuedFollowUps[0] = preparedInput{}
 		s.queuedFollowUps = s.queuedFollowUps[1:]
 		s.startPreparedPromptLocked(next)
 	}
@@ -577,7 +691,17 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
 	} else if len(s.queuedFollowUps) > 0 {
 		rs.QueuedPreview = s.queuedFollowUps[0].parsed.Raw
 	}
+	rs.QueuedPreview = shortPreview(rs.QueuedPreview)
 	return rs
+}
+
+func (s *Server) stoppedLocked() bool {
+	select {
+	case <-s.shutdownCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func thinkingStyleString(style llm.ThinkingStyle) string {
@@ -607,6 +731,7 @@ func (s *Server) buildSnapshotLocked() SnapshotDTO {
 		levels[i] = string(l)
 	}
 	return SnapshotDTO{
+		Total:          len(s.transcript.items),
 		Items:          s.transcript.snapshot(),
 		Stats:          s.statsDTOLocked(),
 		RunState:       s.buildRunStateLocked(),

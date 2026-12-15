@@ -16,6 +16,10 @@ import (
 	"pi-go/internal/session"
 )
 
+const maxTextBytes = 4 << 20
+
+var preparing = make(chan struct{}, 4)
+
 type inputRequest struct {
 	Text   string `json:"text"`
 	Images []struct {
@@ -26,6 +30,13 @@ type inputRequest struct {
 }
 
 func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+	select {
+	case preparing <- struct{}{}:
+		defer func() { <-preparing }()
+	default:
+		writeJSONError(w, http.StatusTooManyRequests, "busy preparing prompts, please retry")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxInputBodyBytes)
 
 	var (
@@ -43,6 +54,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if len(text) > maxTextBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "prompt exceeds 4 MiB")
+		return
+	}
 	if strings.TrimSpace(text) == "" && len(uploads) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "empty input")
 		return
@@ -51,7 +66,15 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	// Resolve @image files, SHA-256 digests, and blob metadata OUTSIDE s.mu so slow/large file
 	// reads and hashing never block SSE or /api/cancel.
 	prep := prepareInput(s.rt.CWD(), text, uploads)
+	if prep.parsed.Kind == app.InputPrompt && prep.content == nil {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "attachment budget exceeded (32 MiB total)")
+		return
+	}
 	quit, status := s.submitPrepared(prep)
+	if status == "full" {
+		writeJSONError(w, http.StatusTooManyRequests, "queue full, keep this draft and retry later")
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -106,10 +129,13 @@ func parseMultipartInput(r *http.Request) (string, []app.ImageUpload, error) {
 		}
 		switch part.FormName() {
 		case "text":
-			b, rerr := io.ReadAll(io.LimitReader(part, 4<<20))
+			b, rerr := io.ReadAll(io.LimitReader(part, maxTextBytes+1))
 			_ = part.Close()
 			if rerr != nil {
 				return "", nil, fmt.Errorf("read text field: %w", rerr)
+			}
+			if len(b) > maxTextBytes {
+				return "", nil, errors.New("prompt exceeds 4 MiB")
 			}
 			text = string(b)
 		case "images":
@@ -313,6 +339,7 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
 	metaID, meta := s.loadActiveMeta()
 
 	s.mu.Lock()
+	s.historyGen++
 	s.transcript = next
 	s.activeMetaID = metaID
 	s.activeMeta = meta
@@ -598,14 +625,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if modelID != "" {
-		if err := s.rt.SetModel(modelID); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if wantThinking {
-		if err := s.rt.SetThinking(thinkingLvl); err != nil {
+	if wantThinking || modelID != "" {
+		if err := s.rt.Configure(modelID, thinkingLvl); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}

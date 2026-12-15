@@ -24,6 +24,7 @@ type ImageAttachmentDTO struct {
 
 // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
 type ViewItem struct {
+	Deferred        bool   `json:"deferred,omitempty"`
 	ID              string `json:"id"`
 	EntryID         string `json:"entryId,omitempty"`
 	ResponseEntryID string `json:"responseEntryId,omitempty"`
@@ -154,11 +155,7 @@ func (t *webTranscript) reset() {
 }
 
 func (t *webTranscript) snapshot() []ViewItem {
-	out := make([]ViewItem, len(t.items))
-	for i := range t.items {
-		out[i] = t.items[i].materialize()
-	}
-	return out
+	return t.page(max(0, len(t.items)-historyWindow), historyWindow)
 }
 
 func toImageDTOs(refs []app.ImageAttachmentRef) []ImageAttachmentDTO {
@@ -194,19 +191,6 @@ func (t *webTranscript) appendUser(entryID, text string, refs []app.ImageAttachm
 	}
 	t.items = append(t.items, liveItem{item: item})
 	return &t.items[len(t.items)-1].item
-}
-
-func (t *webTranscript) setLastUserEntryID(entryID string) (string, bool) {
-	if entryID == "" {
-		return "", false
-	}
-	for i := len(t.items) - 1; i >= 0; i-- {
-		if t.items[i].item.Kind == "user" && t.items[i].item.EntryID == "" {
-			t.items[i].item.EntryID = entryID
-			return t.items[i].item.ID, true
-		}
-	}
-	return "", false
 }
 
 func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {

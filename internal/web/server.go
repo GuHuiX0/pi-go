@@ -31,7 +31,8 @@ const (
 
 	tokenCookiePrefix = "pi_token"
 	maxInputBodyBytes = 36 << 20 // 36 MiB (handles raw multipart or base64 uploads up to 15 MiB)
-	maxMemBlobs       = 24       // Bounded in-memory fallback for ephemeral/just-submitted images
+	maxMemBlobBytes   = 32 << 20
+	maxMemBlobs       = 24 // Bounded in-memory fallback for ephemeral/just-submitted images
 )
 
 // Options configures the local WebUI server.
@@ -95,6 +96,7 @@ type RunStateDTO struct {
 
 // SnapshotDTO is sent as the initial SSE frame so every tab and reload is atomically in sync.
 type SnapshotDTO struct {
+	Total          int                    `json:"total"`
 	Items          []ViewItem             `json:"items"`
 	Stats          StatsDTO               `json:"stats"`
 	RunState       RunStateDTO            `json:"runState"`
@@ -146,6 +148,7 @@ type Server struct {
 	mux       *http.ServeMux
 
 	mu              sync.Mutex
+	historyGen      uint64
 	transcript      webTranscript
 	activeMetaID    string
 	activeMeta      session.SessionMeta
@@ -157,12 +160,15 @@ type Server struct {
 	runErrorShown   bool
 	cancelRun       context.CancelFunc
 	runDone         chan struct{}
+	submitting      preparedInput
+	pending         int64
 	queuedSteering  []preparedInput
 	queuedFollowUps []preparedInput
 
 	broker       *sseBroker
 	memBlobs     map[string][]byte
 	memBlobOrder []string
+	memBlobBytes int
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -185,6 +191,9 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	}
 	s.transcript.loadFromStore(rt, rt.Store())
 	s.activeMetaID, s.activeMeta = s.loadActiveMeta()
+	if note := rt.Store().RecoveryNotice(); note != "" {
+		s.transcript.appendNotice(note, true)
+	}
 	s.fileCache.Warmup(rt.CWD())
 
 	mux := http.NewServeMux()
@@ -192,6 +201,7 @@ func NewServer(rt *agent.Runtime, token, allowedHost string, onQuit func()) *Ser
 	mux.HandleFunc("GET /static/{file}", s.handleStatic)
 	mux.HandleFunc("GET /api/ping", s.withAPIAuth(s.handlePing))
 	mux.HandleFunc("GET /api/events", s.withAPIAuth(s.handleEvents))
+	mux.HandleFunc("GET /api/history", s.withAPIAuth(s.handleHistory))
 	mux.HandleFunc("POST /api/input", s.withAPIAuth(s.handleInput))
 	mux.HandleFunc("POST /api/cancel", s.withAPIAuth(s.handleCancel))
 	mux.HandleFunc("GET /api/sessions", s.withAPIAuth(s.handleListSessions))
@@ -452,14 +462,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.shutdownCh:
 			return
+		case <-sub.dropped:
+			return
 		case msg, ok := <-sub.ch:
 			if !ok {
 				return
 			}
+			sub.bytes.Add(-int64(len(msg.data)))
 			if !writeSSEFrame(w, flusher, msg.event, msg.data) {
 				return
 			}
 		case <-ticker.C:
+			setFrameDeadline(w)
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
@@ -511,11 +525,16 @@ func (s *Server) putMemBlobsLocked(blobs []memBlob) {
 		if _, exists := s.memBlobs[b.hash]; exists {
 			continue
 		}
-		if len(s.memBlobOrder) >= maxMemBlobs {
+		if len(b.data) > maxMemBlobBytes {
+			continue
+		}
+		for len(s.memBlobOrder) >= maxMemBlobs || s.memBlobBytes+len(b.data) > maxMemBlobBytes {
 			evict := s.memBlobOrder[0]
 			s.memBlobOrder = s.memBlobOrder[1:]
+			s.memBlobBytes -= len(s.memBlobs[evict])
 			delete(s.memBlobs, evict)
 		}
+		s.memBlobBytes += len(b.data)
 		s.memBlobs[b.hash] = b.data
 		s.memBlobOrder = append(s.memBlobOrder, b.hash)
 	}
