@@ -33,7 +33,7 @@
     <div id="sessionsList" class="sb-list"></div>
 
     <div class="sb-foot">
-      <div id="sbCwd" class="sb-cwd" title=""></div>
+      <button type="button" id="sbCwd" class="sb-cwd" aria-label="Choose working directory"></button>
       <div id="sbUsage" class="sb-usage">tok 0</div>
     </div>
   </aside>
@@ -45,7 +45,11 @@
           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
         <div class="tb-title">
-          <span id="tbRepo" class="tb-repo">pi-go</span>
+          <button type="button" id="chooseCwd" class="cwd-btn" aria-label="Choose working directory" aria-haspopup="dialog">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3Z"/><path d="M3 10h18"/></svg>
+            <span id="tbRepo" class="tb-repo">pi-go</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
           <span id="tbSess" class="tb-sess"></span>
           <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
         </div>
@@ -153,6 +157,22 @@
     </div>
   </main>
 </div>
+
+<dialog id="cwdDialog" aria-labelledby="cwdTitle">
+  <h3 class="modal-title" id="cwdTitle">Working directory</h3>
+  <p class="modal-body">Start a new session in this folder. Other sessions keep their working directories.</p>
+  <form id="cwdBrowse">
+    <button type="button" class="m-btn" id="cwdUp" title="Parent directory" aria-label="Parent directory">↑</button>
+    <input class="modal-input" id="cwdPath" aria-label="Directory path" autocomplete="off" spellcheck="false" autofocus>
+    <button type="submit" class="m-btn">Go</button>
+  </form>
+  <div id="cwdFolders" aria-label="Subdirectories"></div>
+  <p id="cwdError" role="alert"></p>
+  <div class="modal-actions">
+    <button type="button" class="m-btn" id="cwdCancel">Cancel</button>
+    <button type="button" class="m-btn primary" id="cwdUse">Start session</button>
+  </div>
+</dialog>
 
 <div id="modalBackdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
   <div class="modal-card">

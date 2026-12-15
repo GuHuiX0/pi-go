@@ -1791,3 +1791,51 @@ button.search-group-head { width: 100%; }
     animation: none !important;
   }
 }
+
+/* Per-session directory picker */
+.cwd-btn, .sb-cwd, #cwdFolders button {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 6px;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+}
+.cwd-btn, #cwdFolders button { display: flex; align-items: center; gap: 7px; }
+.cwd-btn svg, #cwdFolders svg {
+  flex: none;
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.cwd-btn:hover, .sb-cwd:hover, #cwdFolders button:hover { background: var(--surface-hover); }
+#cwdDialog {
+  width: min(488px, 94vw);
+  padding: 20px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-pop);
+}
+#cwdDialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+#cwdDialog .modal-body { margin: 5px 0 14px; }
+#cwdBrowse { display: flex; gap: 6px; margin-bottom: 10px; }
+#cwdPath { min-width: 0; }
+#cwdUp:disabled { opacity: .45; cursor: default; }
+#cwdFolders {
+  height: min(34vh, 280px);
+  overflow-y: auto;
+  padding: 6px;
+  margin-bottom: 16px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+#cwdFolders button { width: 100%; padding: 8px; color: var(--text); overflow-wrap: anywhere; }
+#cwdError { color: var(--red); font-size: 13px; overflow-wrap: anywhere; }
+#cwdError:empty { display: none; }

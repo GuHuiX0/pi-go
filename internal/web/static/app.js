@@ -14,6 +14,7 @@ import {
   syncSelectValue,
   updateSendBtn,
 } from './state.js';
+import { initDirectoryPicker } from './directories.js';
 import { escHtml, flushIncrementalMarkdown } from './markdown.js';
 import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
 import {
@@ -78,6 +79,7 @@ function applyStats(st) {
   if (!st) return;
   state.stats = st;
   el.tbRepo.textContent = st.title || repoName(st.cwd);
+  document.getElementById('chooseCwd').title = 'Choose working directory · ' + st.cwd;
   el.tbRepo.title = st.title ? `${st.title} · ${st.cwd}` : (st.cwd || '');
   el.tbSess.textContent = st.ephemeral
     ? 'ephemeral'
@@ -538,6 +540,7 @@ initFind();
 initComposerEvents();
 initComposerResizeObserver();
 initControls();
+initDirectoryPicker();
 
 state.reconnect = connectSSE;
 state.selectSession = (id, extra = '') => {

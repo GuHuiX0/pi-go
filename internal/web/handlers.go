@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -197,6 +198,7 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
 		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
 	}
 	return SessionSummaryDTO{
+		CWD:          filepath.ToSlash(item.CWD),
 		Empty:        item.Empty,
 		ID:           item.ID,
 		Path:         item.Path,
@@ -287,7 +289,11 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.effectiveSessionDir(), id, req.Title, req.Pinned)
+	owner := s
+	if target := s.hub.find(id); target != nil {
+		owner = target
+	}
+	meta, err := session.UpdateSessionMeta(owner.rt.CWD(), owner.effectiveSessionDir(), id, req.Title, req.Pinned)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

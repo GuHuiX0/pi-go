@@ -11,6 +11,7 @@ import {
   scoped,
   isSidebarCollapsed,
   shortModel,
+  repoName,
   showToast,
 } from './state.js';
 import { escHtml } from './markdown.js';
@@ -201,7 +202,8 @@ function renderSessionRow(s) {
   const count = !s.fileSize ? '' : (s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`);
   const dateShort = (s.updatedAt || '').slice(5);
   const modelTag = shortModel(s.model);
-  const leftText = modelTag ? `${s.id} · ${modelTag}` : s.id;
+  const workspace = s.cwd && s.cwd !== state.stats?.cwd ? repoName(s.cwd) : '';
+  const leftText = [workspace, s.id, modelTag].filter(Boolean).join(' · ');
   sub.innerHTML =
     `<span class="sess-sub-left">${escHtml(leftText)}</span>` +
     `<span class="sess-sub-right">${[escHtml(dateShort), count].filter(Boolean).join(' · ')}</span>`;
@@ -210,6 +212,7 @@ function renderSessionRow(s) {
   if (s.model) tipLines.push(`Model: ${s.model}`);
   if (s.createdAt) tipLines.push(`Created: ${s.createdAt}`);
   if (s.updatedAt) tipLines.push(`Updated: ${s.updatedAt}`);
+  if (s.cwd) tipLines.push(s.cwd);
   if (s.path) tipLines.push(s.path);
   row.title = tipLines.join('\n');
 

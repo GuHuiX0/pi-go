@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"pi-go/internal/app"
@@ -79,6 +80,7 @@ func (h *sessionHub) remove(w *Server) {
 }
 
 type jobDTO struct {
+	CWD         string `json:"cwd"`
 	Empty       bool   `json:"empty"`
 	Preview     string `json:"preview,omitempty"`
 	ID          string `json:"id"`
@@ -105,6 +107,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		preview, empty := v.transcript.sidebarPreview()
 		out = append(out, jobDTO{
+			CWD:         filepath.ToSlash(v.rt.CWD()),
 			Empty:       empty && !v.running,
 			Preview:     preview,
 			ID:          st.ID(),
@@ -120,6 +123,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 type activationRequest struct {
+	CWD     string `json:"cwd"`
 	Action  string `json:"action"`
 	Ref     string `json:"ref"`
 	EntryID string `json:"entryId"`
@@ -156,6 +160,19 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
 	h := s.hub
 	dir := s.effectiveSessionDir()
 	cwd := s.rt.CWD()
+	if a.CWD != "" {
+		if a.Action != "new" {
+			return nil, "", errors.New("a working directory can only be selected for a new session")
+		}
+		var err error
+		cwd, err = resolveDirectory(cwd, a.CWD)
+		if err != nil {
+			return nil, "", err
+		}
+		// Only a CLI override is shared. Never reuse a previous worker's
+		// resolved default (it contains that workspace's directory hash).
+		dir = h.root.rt.SessionDir()
+	}
 
 	if a.Action == "open" {
 		if existing := h.find(a.Ref); existing != nil {
@@ -275,7 +292,11 @@ func (s *Server) deleteWorker(w http.ResponseWriter, _ *http.Request, id string)
 		}
 	}
 	if needDiskDelete {
-		if _, err := session.DeleteSession(s.rt.CWD(), s.effectiveSessionDir(), id); err != nil {
+		owner := s
+		if target != nil {
+			owner = target
+		}
+		if _, err := session.DeleteSession(owner.rt.CWD(), owner.effectiveSessionDir(), id); err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
 		}

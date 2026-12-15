@@ -108,6 +108,7 @@ type SnapshotDTO struct {
 
 // SessionSummaryDTO describes a saved session for the WebUI sessions sidebar.
 type SessionSummaryDTO struct {
+	CWD          string `json:"cwd,omitempty"`
 	Empty        bool   `json:"empty,omitempty"`
 	ID           string `json:"id"`
 	Path         string `json:"path"`
@@ -238,6 +239,7 @@ func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub 
 	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
 	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
 	mux.HandleFunc("POST /api/config", s.withAPIAuth(s.handleConfig))
+	mux.HandleFunc("GET /api/directories", s.withAPIAuth(s.handleDirectories))
 	mux.HandleFunc("GET /api/files", s.withAPIAuth(s.handleFiles))
 	mux.HandleFunc("GET /api/blobs/{sha256}", s.withAPIAuth(s.handleBlob))
 	s.mux = mux
@@ -664,8 +666,8 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var data []byte
-	if s.rt.Store().FilePath() != "" {
-		if diskData, err := session.ReadBlob(s.rt.CWD(), s.effectiveSessionDir(), hash); err == nil {
+	if path := s.rt.Store().FilePath(); path != "" {
+		if diskData, err := session.ReadBlob(s.rt.CWD(), filepath.Dir(path), hash); err == nil {
 			data = diskData
 		}
 	}

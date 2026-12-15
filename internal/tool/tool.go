@@ -79,6 +79,28 @@ func DefaultRegistry(cwd string, shellPath string) *Registry {
 	return reg
 }
 
+// ForDirectory rebinds only built-in tools. Keep the registry's custom tools,
+// shell resolution and shared file locks across concurrent workspaces.
+func (r *Registry) ForDirectory(cwd string) *Registry {
+	reg := NewRegistry()
+	for _, t := range r.All() {
+		switch v := t.(type) {
+		case *ReadTool:
+			t = NewReadTool(cwd)
+		case *WriteTool:
+			t = NewWriteTool(cwd, v.locker)
+		case *EditTool:
+			t = NewEditTool(cwd, v.locker)
+		case *BashTool:
+			bash := *v
+			bash.cwd = cwd
+			t = &bash
+		}
+		reg.Register(t)
+	}
+	return reg
+}
+
 // Register adds or replaces a tool by name.
 func (r *Registry) Register(t Tool) {
 	r.mu.Lock()

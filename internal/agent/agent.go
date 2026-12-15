@@ -322,8 +322,9 @@ func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
 		Hooks:              r.hooks,
 		NoSession:          store.FilePath() == "",
 	}
-	if cfg.CWD == r.cwd {
-		cfg.Tools = r.tools
+	cfg.Tools = r.tools
+	if cfg.CWD != r.cwd {
+		cfg.Tools = r.tools.ForDirectory(cfg.CWD)
 	}
 	r.mu.RUnlock()
 
