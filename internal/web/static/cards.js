@@ -514,13 +514,17 @@ export function updateToolCardInPlace(rec) {
 
 function bashStatusHtml(item) {
   if (!item.bashDone) return `<span class="spin"></span>`;
-  if (item.isError || item.bashExitCode !== 0) return `<span class="st-err">exit ${item.bashExitCode}</span>`;
   if (item.bashCancelled) return `<span class="st-run">stopped</span>`;
+  if (isBashError(item)) {
+    const label = item.bashExitCode ? 'exit ' + item.bashExitCode : 'failed';
+    return `<span class="st-err">${escHtml(label)}</span>`;
+  }
   return `<span class="st-ok">✓</span>`;
 }
 
 function isBashError(item) {
-  return Boolean(item.bashDone && (item.isError || item.bashExitCode !== 0));
+  // Zero exit codes are omitted from the JSON payload.
+  return Boolean(item.bashDone && !item.bashCancelled && (item.isError || item.bashExitCode));
 }
 
 function hasBashLongCmd(item) {
