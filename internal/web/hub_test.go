@@ -167,3 +167,61 @@ func TestSessionHubConcurrentRunsSwitchForkAndDelete(t *testing.T) {
 		t.Fatalf("expected 200 deleting idle child session, got %d", code)
 	}
 }
+
+func TestEmptyWorkersDoNotExhaustSlots(t *testing.T) {
+	dir := t.TempDir()
+	st := session.NewMemory(dir)
+	s := NewServer(agent.NewRuntime(agent.Config{CWD: dir, Store: st, NoSession: true}), "test", "", nil)
+	defer s.Stop()
+	cur := s
+	for i := 0; i < maxResidentSessions+4; i++ {
+		var err error
+		cur, _, err = cur.selectWorker(activationRequest{Action: "new"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur.transcript.appendNotice("Help", false)
+	rec := httptest.NewRecorder()
+	s.handleJobs(rec, httptest.NewRequest("GET", "/api/jobs", nil))
+	var jobs []jobDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &jobs); err != nil || len(jobs) != maxResidentSessions {
+		t.Fatalf("jobs: %v %v", jobs, err)
+	}
+	for _, job := range jobs {
+		if !job.Empty {
+			t.Errorf("unused worker marked nonempty: %+v", job)
+		}
+	}
+	cur.transcript.startBash("pwd", false)
+	if preview, empty := cur.transcript.sidebarPreview(); empty || preview != "!pwd" {
+		t.Errorf("lost shell-only session: %q %v", preview, empty)
+	}
+}
+
+func TestEmptySavedSessionSummary(t *testing.T) {
+	dir := t.TempDir()
+	st, err := session.New(dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		list, err := session.ListSessions(dir, dir)
+		if err != nil || len(list) != 1 || summaryToDTO(list[0], st.ID()).Empty != want {
+			t.Fatalf("want empty=%v, got %+v, %v", want, list, err)
+		}
+	}
+	if _, err := st.AppendConfig("demo", ""); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := st.AppendBash(session.BashRecord{Command: "pwd"}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if _, err := st.UndoLastTurn(); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+}

@@ -226,6 +226,12 @@ function updateAC() {
 
 const drafts = new Map();
 
+// A draft is only visible in the tab that owns it.
+export function draftPreview(id) {
+  const d = drafts.get(id);
+  return d?.text.trim().slice(0, 80) || (d?.images.length ? 'Image attachment' : '');
+}
+
 export function saveDraft() {
   if (!state.sid || state.switching) return;
   drafts.set(state.sid, {

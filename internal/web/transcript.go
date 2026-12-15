@@ -154,6 +154,28 @@ func (t *webTranscript) reset() {
 	t.pendingToolIndices = nil
 }
 
+// sidebarPreview ignores transient notices such as /help. An image or
+// shell command counts as a conversation even without any prompt text.
+func (t *webTranscript) sidebarPreview() (preview string, empty bool) {
+	for i := range t.items {
+		it := &t.items[i].item
+		switch it.Kind {
+		case "notice":
+			continue
+		case "bash":
+			return "!" + shortPreview(it.BashCmd), false
+		case "user":
+			if it.Text == "" && len(it.ImageRefs) > 0 {
+				return "Image attachment", false
+			}
+			return shortPreview(it.Text), false
+		default:
+			return "", false
+		}
+	}
+	return "", true
+}
+
 func (t *webTranscript) snapshot() []ViewItem {
 	return t.page(max(0, len(t.items)-historyWindow), historyWindow)
 }

@@ -108,6 +108,7 @@ type Entry struct {
 
 // SessionSummary provides metadata for listing, searching, and managing saved sessions.
 type SessionSummary struct {
+	Empty        bool // confirmed header/config-only file, never inferred from a sampled count
 	ID           string
 	Path         string
 	CWD          string

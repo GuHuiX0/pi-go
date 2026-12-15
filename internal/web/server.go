@@ -108,6 +108,7 @@ type SnapshotDTO struct {
 
 // SessionSummaryDTO describes a saved session for the WebUI sessions sidebar.
 type SessionSummaryDTO struct {
+	Empty        bool   `json:"empty,omitempty"`
 	ID           string `json:"id"`
 	Path         string `json:"path"`
 	Title        string `json:"title,omitempty"`

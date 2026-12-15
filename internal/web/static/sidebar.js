@@ -14,6 +14,7 @@ import {
   showToast,
 } from './state.js';
 import { escHtml } from './markdown.js';
+import { draftPreview } from './composer.js';
 import { openModal } from './modal.js';
 import { focusEntryById } from './find.js';
 
@@ -335,7 +336,7 @@ export function triggerSidebarSearch() {
       if (!res.ok || seq !== state.sbSearchSeq) return;
       const data = await res.json();
       if (seq !== state.sbSearchSeq) return;
-      state.sbSearchResults = data.results || [];
+      state.sbSearchResults = (data.results || []).filter((hit) => !hit.session.empty);
       renderSidebarList();
     } catch (_) {}
   }, 220);
@@ -376,14 +377,18 @@ export async function maybeLoadSessions() {
     const rows = new Map((sessionsRes.sessions || []).map((s) => [s.id, { ...s, current: s.id === sid }]));
     for (const j of jobsRes) {
       const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
+      // Keep unsent drafts reachable when switching away from a blank chat.
+      const draft = j.empty && j.id !== sid && draftPreview(j.id);
       rows.set(j.id, {
         ...old,
         ...j,
         title: old.title || j.title,
+        empty: j.empty && !draft,
+        preview: draft ? 'Draft · ' + draft : old.preview || j.preview,
         current: j.id === sid,
       });
     }
-    state.sessions = [...rows.values()].sort(
+    state.sessions = [...rows.values()].filter((s) => !s.empty).sort(
       (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
     );
     state.sessionsLoaded = true;

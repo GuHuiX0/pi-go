@@ -79,6 +79,8 @@ func (h *sessionHub) remove(w *Server) {
 }
 
 type jobDTO struct {
+	Empty       bool   `json:"empty"`
+	Preview     string `json:"preview,omitempty"`
 	ID          string `json:"id"`
 	Status      string `json:"status"`
 	Title       string `json:"title,omitempty"`
@@ -101,7 +103,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 				started = v.runStartedAt.UnixMilli()
 			}
 		}
+		preview, empty := v.transcript.sidebarPreview()
 		out = append(out, jobDTO{
+			Empty:       empty && !v.running,
+			Preview:     preview,
 			ID:          st.ID(),
 			Status:      status,
 			Title:       v.activeMeta.Title,
@@ -166,8 +171,10 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
 			}
 			v.mu.Lock()
 			idle := !v.running && !v.switching && v.inflight == 0 && len(v.broker.subs) == 0
-			persisted := v.rt.Store().FilePath() != "" && v.rt.Stats().EntryCount > 0
-			if idle && persisted {
+			// A never-used worker has no history to lose. Reclaim it, too,
+			// so repeated New clicks cannot exhaust all hidden slots.
+			_, empty := v.transcript.sidebarPreview()
+			if idle && (v.rt.Store().FilePath() != "" || empty) {
 				v.retired = true
 				victim = v
 			}

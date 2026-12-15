@@ -197,6 +197,7 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
 		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
 	}
 	return SessionSummaryDTO{
+		Empty:        item.Empty,
 		ID:           item.ID,
 		Path:         item.Path,
 		Title:        item.Title,
@@ -362,6 +363,7 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
 	s.mu.Lock()
 	s.historyGen++
 	s.transcript = next
+	s.hub.signal()
 	s.activeMetaID = metaID
 	s.activeMeta = meta
 	snap := s.buildSnapshotLocked()

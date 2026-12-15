@@ -297,7 +297,10 @@ func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
 		if e.Config != nil && e.Config.Model != "" {
 			sum.Model = e.Config.Model
 		}
+	case EntryBash, EntryCompaction:
+		sum.Empty = false
 	case EntryContent:
+		sum.Empty = false
 		if len(e.Content) == 0 || string(e.Content) == "null" {
 			return
 		}
@@ -334,10 +337,14 @@ func summarizeSessionFile(path string, fileSize int64, modTime time.Time) Sessio
 	defer f.Close()
 
 	if fileSize <= sessionSummaryFullScanMaxBytes {
+		sum.Empty = true
 		scanner := bufio.NewScanner(f)
 		scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
 		for scanner.Scan() {
 			applySummaryLine(&sum, scanner.Bytes(), true)
+		}
+		if scanner.Err() != nil || sum.CWD == "" {
+			sum.Empty = false
 		}
 		return sum
 	}
