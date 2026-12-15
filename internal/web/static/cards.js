@@ -380,7 +380,8 @@ export function hydrateToolBody(item, refs) {
 
 function populateToolCard(wrap, item, refs) {
   const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
-  const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
+  const shouldOpen = state.expandTools || (item.toolName !== 'bash' &&
+    (item.toolDiff || item.isError || (!item.toolDone && item.toolOutput)));
   const diffStats = toolDiffStatsHtml(item);
 
   const details = document.createElement('details');
@@ -460,7 +461,7 @@ export function updateToolCardInPlace(rec) {
   const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
   refs.body.classList.toggle('is-hidden', !hasBody);
 
-  if (!refs.userToggled && (item.toolDiff || item.isError)) {
+  if (item.toolName !== 'bash' && !refs.userToggled && (item.toolDiff || item.isError)) {
     refs.details.open = true;
   }
 
@@ -566,7 +567,7 @@ function populateBashCard(wrap, item, refs) {
 
   const details = document.createElement('details');
   details.className = 'box-card' + (isBashError(item) ? ' err-card' : '');
-  details.open = state.expandTools || !item.bashDone || isBashError(item);
+  details.open = state.expandTools;
   details.innerHTML =
     `<summary>${ICON_CHEV}<span class="st-slot">${bashStatusHtml(item)}</span>` +
     `<span class="bash-tag">${prefix}</span>` +
@@ -628,10 +629,6 @@ export function updateBashCardInPlace(rec) {
 
   const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
   refs.body.classList.toggle('is-hidden', !hasBody);
-
-  if (!refs.userToggled && err) {
-    refs.details.open = true;
-  }
 
   if (!refs.details.open) {
     refs.bodyHydrated = false;

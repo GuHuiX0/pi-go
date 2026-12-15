@@ -63,7 +63,7 @@ function flushBoxOutput(rec) {
   const refs = rec.refs;
   const isBash = item.kind === 'bash';
   const output = (isBash ? item.bashOutput : item.toolOutput) || '';
-  if (!isBash && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
+  if (!isBash && item.toolName !== 'bash' && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
     refs.autoOpened = true;
     refs.details.open = true;
   }
