@@ -197,6 +197,7 @@ func collectOnce(
 				res.StopReason = "aborted"
 				return res, emitted, context.Cause(ctx)
 			}
+			res.StopReason = "error"
 			return res, emitted, err
 		}
 		if chunk == nil {
@@ -221,6 +222,9 @@ func collectOnce(
 			continue
 		}
 		cand := chunk.Candidates[0]
+		if cand == nil {
+			continue
+		}
 		if cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
 			res.StopReason = normalizeFinishReason(cand.FinishReason)
 		}
@@ -264,6 +268,27 @@ func collectOnce(
 	}
 	if !emitted {
 		return res, false, fmt.Errorf("model returned no output (finish reason %q)", res.StopReason)
+	}
+	// EOF alone does not establish that the provider finished generating the
+	// turn. Returning an error lets the agent preserve text but discard calls.
+	switch res.StopReason {
+	case "stop":
+		for _, call := range ContentFunctionCalls(res.Content) {
+			if (call.WillContinue != nil && *call.WillContinue) || len(call.PartialArgs) != 0 {
+				res.StopReason = "error"
+				return res, emitted, errors.New("model returned an incomplete tool call")
+			}
+		}
+	case "length":
+		// Keep the existing truncation badge for text-only answers.
+		if len(ContentFunctionCalls(res.Content)) != 0 {
+			return res, emitted, errors.New("model hit the token limit during a tool turn; no calls executed")
+		}
+	case "":
+		res.StopReason = "error"
+		return res, emitted, errors.New("model stream ended without a finish reason")
+	default:
+		return res, emitted, fmt.Errorf("model stopped unexpectedly (finish reason %q)", res.StopReason)
 	}
 	return res, emitted, nil
 }
