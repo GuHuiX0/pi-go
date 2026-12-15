@@ -50,7 +50,7 @@ func marshalEntryForDisk(srcSessionPath, dstSessionPath string, e Entry) ([]byte
 			return nil, fmt.Errorf("create session blobs dir: %w", err)
 		}
 		for _, ref := range e.BlobRefs {
-			if !isValidSHA256Hex(ref.SHA256) {
+			if !IsValidSHA256Hex(ref.SHA256) {
 				continue
 			}
 			dstPath := filepath.Join(dstBlobsDir, ref.SHA256)
@@ -134,7 +134,7 @@ func hydrateEntryBlobs(sessionFilePath string, e *Entry) {
 		if e.Content.Parts[idx] == nil {
 			e.Content.Parts[idx] = &genai.Part{}
 		}
-		if !isValidSHA256Hex(ref.SHA256) {
+		if !IsValidSHA256Hex(ref.SHA256) {
 			e.Content.Parts[idx].Text = fmt.Sprintf("[invalid attachment ref %s]", ref.MIMEType)
 			continue
 		}
@@ -167,10 +167,6 @@ func IsValidSHA256Hex(s string) bool {
 		}
 	}
 	return true
-}
-
-func isValidSHA256Hex(s string) bool {
-	return IsValidSHA256Hex(s)
 }
 
 // ReadBlob loads a content-addressed binary blob from <resolvedSessionDir>/blobs/<sha256>.

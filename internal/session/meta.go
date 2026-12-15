@@ -166,10 +166,11 @@ func UpdateSessionMeta(cwd, sessionDir, sessionID string, title *string, pinned 
 		return SessionMeta{}, err
 	}
 
-	metaWriteMu.Lock()
-	defer metaWriteMu.Unlock()
-
-	all := cloneMetaMap(loadMetaFileCached(dir))
+	all, unlock, err := editMeta(dir)
+	if err != nil {
+		return SessionMeta{}, err
+	}
+	defer unlock()
 	cur := all[sessionID]
 	if title != nil {
 		clean := strings.Join(strings.Fields(strings.TrimSpace(*title)), " ")
@@ -193,6 +194,36 @@ func UpdateSessionMeta(cwd, sessionDir, sessionID string, title *string, pinned 
 	return cur, nil
 }
 
+// editMeta loads the authoritative meta.json under both the process mutex and cross-process file lock.
+func editMeta(dir string) (map[string]SessionMeta, func(), error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, nil, err
+	}
+	metaWriteMu.Lock()
+	release, err := fsutil.Lock(filepath.Join(dir, "meta.lock"), true)
+	if err != nil {
+		metaWriteMu.Unlock()
+		return nil, nil, err
+	}
+	unlock := func() {
+		release()
+		metaWriteMu.Unlock()
+	}
+	data, err := os.ReadFile(filepath.Join(dir, metaFileName))
+	m := make(map[string]SessionMeta)
+	if err == nil {
+		err = json.Unmarshal(data, &m)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		unlock()
+		return nil, nil, err
+	}
+	if m == nil {
+		m = make(map[string]SessionMeta)
+	}
+	return m, unlock, nil
+}
+
 // DeleteSession deletes a persisted session's JSONL file and removes its meta.json entry.
 // Shared content-addressed blob files are preserved so sibling/forked sessions remain intact.
 func DeleteSession(cwd, sessionDir, ref string) (string, error) {
@@ -200,12 +231,29 @@ func DeleteSession(cwd, sessionDir, ref string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil {
+		path = resolved
+	}
+
+	release, err := fsutil.Lock(path+".run", false)
+	if err != nil {
+		return "", fmt.Errorf("session in use: %w", err)
+	}
+	defer release()
+	unlock, err := fsutil.Lock(path+".lock", true)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 
 	// Determine the session's canonical ID before removing the file.
 	info, statErr := os.Stat(path)
 	var sessID string
 	if statErr == nil {
 		sessID = getCachedSummary(path, info.Size(), info.ModTime()).ID
+	}
+	if sessID == "" || sessID != ref {
+		return "", errors.New("delete requires the exact session ID")
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("delete session file: %w", err)
@@ -216,13 +264,17 @@ func DeleteSession(cwd, sessionDir, ref string) (string, error) {
 	summaryCacheMu.Unlock()
 
 	if dir, derr := ResolveSessionDir(cwd, sessionDir); derr == nil && sessID != "" {
-		metaWriteMu.Lock()
-		all := cloneMetaMap(loadMetaFileCached(dir))
+		all, done, err := editMeta(dir)
+		if err != nil {
+			return sessID, err
+		}
+		defer done()
 		if _, exists := all[sessID]; exists {
 			delete(all, sessID)
-			_ = saveMetaFileLocked(dir, all)
+			if err := saveMetaFileLocked(dir, all); err != nil {
+				return sessID, err
+			}
 		}
-		metaWriteMu.Unlock()
 	}
 	return sessID, nil
 }

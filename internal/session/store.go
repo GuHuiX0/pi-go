@@ -1,10 +1,8 @@
 package session
 
 import (
-	"bufio"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -170,6 +168,9 @@ type Store struct {
 	branchFromID      string
 	filePath          string // empty when in-memory (--no-session)
 	headerSaved       bool
+	leased            bool
+	disk              os.FileInfo
+	recovery          string
 	createdAt         time.Time
 	entries           []Entry
 	lastCompactionIdx int
@@ -183,7 +184,7 @@ func New(cwd, sessionDir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	id := newID()
+	id := NewID()
 	now := time.Now().UTC()
 	filename := fmt.Sprintf("%s_%s.jsonl", now.Format("20060102T150405Z"), id)
 	return &Store{
@@ -198,58 +199,11 @@ func New(cwd, sessionDir string) (*Store, error) {
 // NewMemory creates an ephemeral session store that never writes to disk.
 func NewMemory(cwd string) *Store {
 	return &Store{
-		id:                newID(),
+		id:                NewID(),
 		cwd:               cwd,
 		createdAt:         time.Now().UTC(),
 		lastCompactionIdx: -1,
 	}
-}
-
-// Open loads an existing JSONL session file. Externalized BlobRefs remain unhydrated until
-// active entries are requested by BuildAPIContents or BuildContext.
-func Open(path string) (*Store, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	s := &Store{
-		filePath:          path,
-		headerSaved:       true,
-		lastCompactionIdx: -1,
-	}
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var e Entry
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue // tolerate truncated trailing line after an abrupt crash
-		}
-		if e.Type == EntryHeader {
-			s.id = e.ID
-			s.cwd = e.CWD
-			s.parentID = e.ParentID
-			s.branchFromID = e.BranchFromID
-			s.createdAt = e.Timestamp
-			continue
-		}
-		s.entries = append(s.entries, e)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read session %s: %w", path, err)
-	}
-	if s.id == "" {
-		s.id = strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	}
-	s.recomputeStatsLocked()
-	return s, nil
 }
 
 func (s *Store) ID() string           { s.mu.RLock(); defer s.mu.RUnlock(); return s.id }
@@ -388,7 +342,7 @@ func (s *Store) AppendContentWithToolData(content *genai.Content, model, stopRea
 	metaCopy := cloneNonEmptyStringMap(toolMeta)
 	return s.appendEntry(Entry{
 		Type:       EntryContent,
-		ID:         newID(),
+		ID:         NewID(),
 		Timestamp:  time.Now().UTC(),
 		Content:    llm.CloneContentSharedMedia(content),
 		Model:      model,
@@ -450,7 +404,7 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 	}
 	s.mu.RUnlock()
 
-	id := newID()
+	id := NewID()
 	now := time.Now().UTC()
 	forked := &Store{
 		id:                id,
@@ -488,6 +442,9 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 		return nil, "", err
 	}
 	forked.headerSaved = true
+	if err := forked.refreshDisk(); err != nil {
+		return nil, "", err
+	}
 	return forked, restoredText, nil
 }
 
@@ -542,7 +499,15 @@ func (s *Store) RewindTo(entryID string, mode CutMode, isMutatingCall func(*gena
 	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
 
 	if s.filePath != "" && s.headerSaved {
+		unlock, err := s.beginWrite()
+		if err != nil {
+			return RewindResult{}, err
+		}
+		defer unlock()
 		if err := writeSessionFile(s.filePath, s.filePath, s.headerEntryLocked(), remaining); err != nil {
+			return RewindResult{}, err
+		}
+		if err := s.refreshDisk(); err != nil {
 			return RewindResult{}, err
 		}
 	}
@@ -632,11 +597,11 @@ func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error
 	}
 	return fsutil.AtomicWrite(dstPath, 0o600, ".pi-session-*", func(w io.Writer) error {
 		writeLine := func(e Entry) error {
-			b, merr := marshalEntryForDisk(srcPath, dstPath, e)
+			b, merr := encodeLine(srcPath, dstPath, e)
 			if merr != nil {
 				return merr
 			}
-			_, werr := w.Write(append(b, '\n'))
+			_, werr := w.Write(b)
 			return werr
 		}
 		if err := writeLine(hdr); err != nil {
@@ -655,7 +620,7 @@ func (s *Store) AppendBash(rec BashRecord) (string, error) {
 	r := rec
 	return s.appendEntry(Entry{
 		Type:      EntryBash,
-		ID:        newID(),
+		ID:        NewID(),
 		Timestamp: time.Now().UTC(),
 		Bash:      &r,
 	})
@@ -671,7 +636,7 @@ func (s *Store) AppendCompaction(rec CompactionRecord) (string, error) {
 	}
 	return s.appendEntry(Entry{
 		Type:       EntryCompaction,
-		ID:         newID(),
+		ID:         NewID(),
 		Timestamp:  time.Now().UTC(),
 		Compaction: &r,
 	})
@@ -680,7 +645,7 @@ func (s *Store) AppendCompaction(rec CompactionRecord) (string, error) {
 func (s *Store) AppendConfig(model string, thinking llm.ThinkingLevel) (string, error) {
 	return s.appendEntry(Entry{
 		Type:      EntryConfig,
-		ID:        newID(),
+		ID:        NewID(),
 		Timestamp: time.Now().UTC(),
 		Config:    &ConfigRecord{Model: model, ThinkingLevel: thinking},
 	})
@@ -738,38 +703,6 @@ func (s *Store) recomputeStatsLocked() {
 	s.lastCompactionIdx = lastComp
 	s.totalUsage = total
 	s.contextTokens = EstimateContextTokens(s.entries)
-}
-
-func (s *Store) persistLocked(e Entry) error {
-	if !s.headerSaved {
-		if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-			return err
-		}
-	}
-	f, err := os.OpenFile(s.filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	if !s.headerSaved {
-		hdr := s.headerEntryLocked()
-		b, err := json.Marshal(hdr)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(append(b, '\n')); err != nil {
-			return err
-		}
-		s.headerSaved = true
-	}
-
-	b, err := marshalEntryForDisk(s.filePath, s.filePath, e)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(append(b, '\n'))
-	return err
 }
 
 // LastConfig returns the most recently recorded model and thinking level without cloning history.
@@ -997,8 +930,34 @@ func buildContextFromEntries(entries []Entry, clone bool) ContextView {
 	return view
 }
 
-func newID() string {
+// NewID returns a random identifier for a session, entry, or run.
+func NewID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// CompactionEntries snapshots the active entry range and latest compaction checkpoint
+// without cloning historical attachments; inline media byte slices are shared read-only.
+func (s *Store) CompactionEntries() []Entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	start, cp := s.activeEntryIndicesLocked()
+	if cp >= 0 && start > cp {
+		start = cp
+	}
+	out := make([]Entry, 0, len(s.entries)-start)
+	for _, e := range s.entries[start:] {
+		if e.Type == EntryCompaction && cp >= 0 && e.ID != s.entries[cp].ID {
+			continue
+		}
+		c := e.Content
+		e.Content = nil
+		e.ToolDiffs = nil
+		e.ToolMeta = nil
+		cpEntry := cloneEntry(e)
+		cpEntry.Content = llm.CloneContentSharedMedia(c)
+		out = append(out, cpEntry)
+	}
+	return out
 }
