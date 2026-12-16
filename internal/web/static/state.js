@@ -38,7 +38,6 @@ export const el = {
   findClose: $('findClose'),
   viewport: $('viewport'),
   transcript: $('transcript'),
-  composerDock: $('composerDock'),
   jumpBtn: $('jumpBtn'),
   acMenu: $('acMenu'),
   composerCard: $('composerCard'),
@@ -52,7 +51,7 @@ export const el = {
   modelSelect: $('modelSelect'),
   thinkingSelect: $('thinkingSelect'),
   sendBtn: $('sendBtn'),
-  modalBackdrop: $('modalBackdrop'),
+  modalDialog: $('modalDialog'),
   modalTitle: $('modalTitle'),
   modalBody: $('modalBody'),
   modalWarn: $('modalWarn'),
@@ -85,7 +84,6 @@ export const state = {
   models: [],
   thinkingLevels: [],
   commands: [],
-  tools: [],
   showThinking: false,
   expandTools: false,
   followTail: true,
@@ -96,7 +94,6 @@ export const state = {
   ac: { open: false, items: [], selected: 0, start: 0, end: 0 },
   acTimer: null,
   acAbort: null,
-  acSeq: 0,
   dirtyAssistants: new Set(),
   dirtyTools: new Set(),
   dirtyBashes: new Set(),
@@ -106,30 +103,25 @@ export const state = {
   lastScrollTop: 0,
   runTimer: null,
   toastTimer: null,
-  wasRunning: false,
   submitting: false,
-  connProbePending: false,
+  connProbePending: null,
   serverStopped: false,
   sessions: [],
   sessionsLoaded: false,
   sessionsDirty: true,
-  lastSessionId: '',
-  sbQuery: '',
   sbSearchTimer: null,
   sbSearchAbort: null,
-  sbSearchSeq: 0,
   sbSearchResults: null,
   pendingFocusEntryId: '',
   find: { open: false, query: '', matches: [], index: -1 },
   focusedNode: null,
-  modalOpen: false,
-  lightboxOpen: false,
 };
 
 export function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  el.btnTheme.innerHTML = theme === 'dark' ? ICON_SUN : ICON_MOON;
-  el.btnTheme.title = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+  const dark = theme === 'dark';
+  el.btnTheme.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+  el.btnTheme.innerHTML = (dark ? ICON_SUN : ICON_MOON) + '<span>' + el.btnTheme.title + '</span>';
   try { localStorage.setItem('pi-go-theme', theme); } catch (_) {}
 }
 
@@ -158,6 +150,16 @@ export function showToast(msg) {
   state.toastTimer = setTimeout(() => el.toast.classList.remove('show'), 2800);
 }
 
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    showToast('Could not copy. Check clipboard permissions.');
+    return false;
+  }
+}
+
 export function fmtTokens(n) {
   n = Number(n) || 0;
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
@@ -174,7 +176,7 @@ export function shortModel(model) {
 }
 
 export function repoName(cwd) {
-  if (!cwd) return 'pi-go';
+  if (!cwd) return 'Workspace';
   const parts = cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
   return parts[parts.length - 1] || cwd;
 }
@@ -230,10 +232,11 @@ export function autoSizeComposer() {
 
 export function updateSendBtn() {
   const hasContent = Boolean(el.composer.value.trim() || state.pendingImages.length);
-  el.sendBtn.classList.toggle('muted', !hasContent);
+  el.sendBtn.disabled = !hasContent || !state.stats || state.switching || state.submitting || state.serverStopped;
   el.sendBtn.title = state.runState.running
     ? (state.runState.runningPrompt ? 'Queue steering (Enter)' : 'Queue follow-up (Enter)')
     : 'Send (Enter)';
+  el.sendBtn.setAttribute('aria-label', el.sendBtn.title);
 }
 
 export function setComposerDraft(text) {

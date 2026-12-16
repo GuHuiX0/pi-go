@@ -1,16 +1,17 @@
 // Minimalist confirm / input modal dialog.
 
-import { el, state } from './state.js';
+import { el } from './state.js';
 
-export function closeModal() {
-  state.modalOpen = false;
-  el.modalBackdrop.classList.add('is-hidden');
-  el.modalBackdrop.querySelector('.modal-input')?.remove();
-  el.modalActions.innerHTML = '';
+// Native dialogs handle focus trapping, return focus and Escape.
+function initDialog(dialog) {
+  dialog.addEventListener('keydown', (e) => e.stopPropagation());
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog && !dialog.matches(':hover')) dialog.close();
+  });
 }
 
 export function openModal({ title, body, warn, input, buttons }) {
-  el.modalBackdrop.querySelector('.modal-input')?.remove();
+  el.modalDialog.querySelector('.modal-input')?.remove();
   el.modalTitle.textContent = title || '';
   el.modalBody.textContent = body || '';
   if (warn) {
@@ -27,12 +28,13 @@ export function openModal({ title, body, warn, input, buttons }) {
     inputEl.className = 'modal-input';
     inputEl.value = input.value || '';
     inputEl.placeholder = input.placeholder || '';
+    inputEl.setAttribute('aria-labelledby', 'modalTitle');
     inputEl.autocomplete = 'off';
     inputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         const val = inputEl.value;
-        closeModal();
+        el.modalDialog.close();
         if (input.onSubmit) input.onSubmit(val);
       }
     });
@@ -47,35 +49,21 @@ export function openModal({ title, body, warn, input, buttons }) {
     btn.textContent = b.label;
     btn.addEventListener('click', () => {
       const val = inputEl ? inputEl.value : undefined;
-      closeModal();
+      el.modalDialog.close();
       if (b.onClick) b.onClick(val);
     });
     el.modalActions.appendChild(btn);
   }
-  state.modalOpen = true;
-  el.modalBackdrop.classList.remove('is-hidden');
-  if (inputEl) {
-    inputEl.focus();
-    inputEl.select();
-  }
-}
-
-let lightboxEl = null;
-
-export function closeLightbox() {
-  if (!lightboxEl) return;
-  state.lightboxOpen = false;
-  lightboxEl.remove();
-  lightboxEl = null;
+  el.modalDialog.showModal();
+  inputEl?.select();
 }
 
 export function openImageLightbox(src, caption) {
   if (!src) return;
-  closeLightbox();
-  const backdrop = document.createElement('div');
+  const backdrop = document.createElement('dialog');
   backdrop.className = 'lightbox-backdrop';
-  backdrop.setAttribute('role', 'dialog');
-  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', 'Image preview');
+  initDialog(backdrop);
 
   const frame = document.createElement('div');
   frame.className = 'lightbox-frame';
@@ -90,7 +78,7 @@ export function openImageLightbox(src, caption) {
   closeBtn.title = 'Close (Esc)';
   closeBtn.setAttribute('aria-label', 'Close image preview');
   closeBtn.textContent = '×';
-  closeBtn.addEventListener('click', closeLightbox);
+  closeBtn.addEventListener('click', () => backdrop.close());
 
   frame.append(closeBtn, img);
   if (caption) {
@@ -100,17 +88,16 @@ export function openImageLightbox(src, caption) {
     frame.appendChild(cap);
   }
   backdrop.appendChild(frame);
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) closeLightbox();
-  });
-
+  backdrop.addEventListener('close', () => backdrop.remove(), { once: true });
   document.body.appendChild(backdrop);
-  lightboxEl = backdrop;
-  state.lightboxOpen = true;
+  backdrop.showModal();
 }
 
 export function initModal() {
-  el.modalBackdrop.addEventListener('click', (e) => {
-    if (e.target === el.modalBackdrop) closeModal();
+  initDialog(el.modalDialog);
+  el.modalDialog.addEventListener('close', () => {
+    if (el.modalDialog.open) return;
+    el.modalDialog.querySelector('.modal-input')?.remove();
+    el.modalActions.replaceChildren();
   });
 }

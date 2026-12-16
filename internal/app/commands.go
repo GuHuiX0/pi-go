@@ -77,7 +77,7 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "resume", Usage: "/resume <id|index>", Description: "Switch to a saved session", HasArgs: true},
 	{Name: "rename", Usage: "/rename <title>", Description: "Set or clear custom title for current session", HasArgs: true},
 	{Name: "stats", Usage: "/stats", Description: "Show token usage and session path"},
-	{Name: "quit", Usage: "/quit", Description: "Exit pi-go (alias: /exit)"},
+	{Name: "quit", Usage: "/quit", Description: "Exit pi (alias: /exit)"},
 }
 
 // CommandAction specifies what the frontend should do after handling a slash command.
@@ -311,6 +311,8 @@ func formatHelpText() string {
 	sb.WriteString("  Up / Down (at input start/end)         Browse prompt history\n")
 	sb.WriteString("  Ctrl+F                                 Search inside current transcript\n")
 	sb.WriteString("  Ctrl+B                                 Toggle sessions sidebar\n")
+	sb.WriteString("  Ctrl+K                                 Search sessions, then use Up/Down and Enter\n")
+	sb.WriteString("  Alt+Up / Alt+Down                      Switch sessions (Shift for failed or waiting)\n")
 	sb.WriteString("  Esc                                    Abort active generation or command\n")
 	return strings.TrimRight(sb.String(), "\n")
 }

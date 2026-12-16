@@ -2,16 +2,22 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pi-go</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>pi</title>
 <link rel="stylesheet" href="/static/app.css">
 <script type="module" src="/static/app.js"></script>
 </head>
 <body>
 <div class="shell">
-  <aside id="sidebar" class="sidebar">
+  <aside id="sidebar" class="sidebar" aria-label="Sessions">
     <div class="sb-top">
-      <span class="brand"><span id="connDot" class="conn-dot"></span>pi-go</span>
+      <svg class="brand" viewBox="-1 -10 116 118" role="img" aria-label="pi">
+        <g id="wordmark" fill="currentColor">
+          <path fill-rule="evenodd" d="M0 24q17-3 24-9v12q9-11 22-11c16 0 25 13 25 31 0 21-13 35-32 35q-9 0-15-5v10q0 14 13 19v1H0v-1q10-4 10-19V40Q10 26 0 25Zm24 8v29q0 18 15 18c11 0 17-13 17-31q0-26-16-26-10 0-16 10Z"/>
+          <path d="M76 24q15-3 23-9v49q0 9 6 9 4 0 8-5l1 1q-6 13-17 13-12 0-12-16V40q0-14-9-15Z"/>
+          <circle cx="92" cy="0" r="9"/>
+        </g>
+      </svg>
       <button id="btnCollapseSb" class="icon-btn" type="button" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
       </button>
@@ -24,7 +30,8 @@
       </button>
       <div class="sb-search-wrap">
         <svg class="sb-search-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-        <input id="sbSearch" class="sb-search" type="text" placeholder="Search sessions..." autocomplete="off">
+        <input id="sbSearch" class="sb-search" aria-keyshortcuts="Control+k Meta+k" type="text" aria-label="Search sessions" placeholder="Search sessions…" autocomplete="off">
+        <kbd class="search-key" aria-hidden="true">Ctrl K</kbd>
         <button id="sbSearchClear" class="sb-search-clear is-hidden" type="button" aria-label="Clear search">×</button>
       </div>
     </div>
@@ -34,66 +41,80 @@
 
     <div class="sb-foot">
       <button type="button" id="sbCwd" class="sb-cwd" aria-label="Choose working directory"></button>
-      <div id="sbUsage" class="sb-usage">tok 0</div>
+      <div class="sb-usage">
+        <span id="connDot" class="conn-dot" role="img" aria-label="Connecting"></span>
+        <span id="sbUsage">0 tokens used</span>
+      </div>
     </div>
   </aside>
+  <div id="sbBackdrop" aria-hidden="true"></div>
 
   <main class="main">
     <header id="topbar" class="topbar">
       <div class="tb-left">
-        <button id="btnOpenSb" class="icon-btn is-hidden" type="button" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar">
+        <button id="btnOpenSb" aria-controls="sidebar" class="icon-btn is-hidden" type="button" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar">
           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
         <div class="tb-title">
           <button type="button" id="chooseCwd" class="cwd-btn" aria-label="Choose working directory" aria-haspopup="dialog">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3Z"/><path d="M3 10h18"/></svg>
-            <span id="tbRepo" class="tb-repo">pi-go</span>
+            <span id="tbRepo" class="tb-repo">Workspace</span>
             <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
-          <span id="tbSess" class="tb-sess"></span>
+          <button type="button" id="tbSess" class="tb-sess" disabled></button>
           <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
         </div>
       </div>
 
       <div class="tb-right">
-        <span id="ctxChip" class="ctx-chip" title="Context window usage">
+        <span id="ctxChip" role="meter" aria-label="Context used" aria-valuenow="0" class="ctx-chip" title="Context window usage">
           <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
           <span id="ctxPct">0%</span>
         </span>
-        <button id="btnFind" class="icon-btn" type="button" title="Find in transcript (Ctrl+F)" aria-label="Find in transcript">
+        <button id="btnFind" aria-keyshortcuts="Control+f Meta+f" aria-controls="findBar" class="icon-btn" type="button" title="Find in transcript (Ctrl+F)" aria-label="Find in transcript">
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
         </button>
-        <button id="btnThink" class="icon-btn" type="button" title="Toggle thinking blocks" aria-label="Toggle thinking">
-          <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
+        <button id="btnMore" class="icon-btn" type="button" popovertarget="sessionActions" aria-label="Session actions" title="Session actions" hidden>
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
         </button>
-        <button id="btnExpand" class="icon-btn" type="button" title="Expand or collapse tool details" aria-label="Expand tools">
-          <svg viewBox="0 0 24 24"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>
-        </button>
-        <span class="tb-sep"></span>
-        <button id="btnUndo" class="icon-btn" type="button" title="Undo last turn (/undo)" aria-label="Undo">
-          <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
-        </button>
-        <button id="btnFork" class="icon-btn" type="button" title="Fork session (/fork)" aria-label="Fork">
-          <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>
-        </button>
-        <button id="btnCompact" class="icon-btn" type="button" title="Compact context (/compact)" aria-label="Compact">
-          <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-        </button>
-        <span class="tb-sep"></span>
-        <button id="btnTheme" class="icon-btn" type="button" title="Switch light / dark theme" aria-label="Toggle theme"></button>
+        <div id="sessionActions">
+          <button id="btnThink" class="icon-btn" type="button" title="Toggle thinking blocks" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
+            <span>Show thinking</span>
+          </button>
+          <button id="btnExpand" class="icon-btn" type="button" title="Expand or collapse tool details" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>
+            <span>Expand tools</span>
+          </button>
+          <span class="tb-sep"></span>
+          <button id="btnUndo" class="icon-btn" type="button" title="Undo last turn (/undo)">
+            <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+            <span>Undo last turn</span>
+          </button>
+          <button id="btnFork" class="icon-btn" type="button" title="Fork session (/fork)">
+            <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>
+            <span>Fork session</span>
+          </button>
+          <button id="btnCompact" class="icon-btn" type="button" title="Compact context (/compact)">
+            <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+            <span>Compact context</span>
+          </button>
+          <span class="tb-sep"></span>
+          <button id="btnTheme" class="icon-btn" type="button" title="Switch light / dark theme"><span>Switch theme</span></button>
+        </div>
       </div>
     </header>
 
     <div id="connBanner" class="conn-banner">
-      <span id="connBannerText">Reconnecting...</span>
+      <span id="connBannerText" role="status">Reconnecting...</span>
       <button id="btnReconnect" type="button">Reconnect</button>
     </div>
 
-    <div id="findBar" class="find-bar is-hidden">
+    <div id="findBar" role="search" class="find-bar is-hidden">
       <div class="find-inner">
         <svg class="find-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-        <input id="findInput" type="text" placeholder="Find in conversation (includes collapsed tools & thoughts)..." autocomplete="off">
-        <span id="findCount" class="find-count"></span>
+        <input id="findInput" type="text" aria-label="Find in conversation" placeholder="Find in conversation…" autocomplete="off">
+        <span id="findCount" role="status" class="find-count"></span>
         <button id="findPrev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
           <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
         </button>
@@ -106,8 +127,11 @@
       </div>
     </div>
 
-    <div id="viewport" class="viewport empty-mode">
+    <div id="viewport" role="region" aria-label="Conversation" tabindex="0" class="viewport">
       <div id="transcript" class="transcript"></div>
+      <h1 class="hero" aria-label="pi">
+        <svg viewBox="-1 -10 116 118" aria-hidden="true"><use href="#wordmark"/></svg>
+      </h1>
     </div>
 
     <div id="composerDock" class="composer-dock">
@@ -116,7 +140,7 @@
           <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
         </button>
 
-        <div id="acMenu" class="ac-menu"></div>
+        <div id="acMenu" role="listbox" aria-label="Suggestions" class="ac-menu"></div>
 
         <div id="composerCard" class="composer-card">
           <div id="runBanner" class="run-banner">
@@ -126,7 +150,7 @@
 
           <div id="pendingImgs" class="pending-imgs"></div>
 
-          <textarea id="composer" rows="1" placeholder="Ask anything, /help, !cmd, @file..."></textarea>
+          <textarea id="composer" aria-label="Message" aria-autocomplete="list" aria-controls="acMenu" rows="1" placeholder="Ask anything, / for commands, @ for files…"></textarea>
 
           <div class="composer-bar">
             <div class="cb-left">
@@ -136,18 +160,19 @@
               <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
 
               <span class="pill-select">
-                <select id="modelSelect" title="Gemini model"></select>
+                <select id="modelSelect" aria-label="Gemini model" title="Gemini model"></select>
                 <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
               </span>
 
               <span class="pill-select">
-                <select id="thinkingSelect" title="Thinking effort"></select>
+                <svg class="effort-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18v-3m7 3V9m7 9V4"/></svg>
+                <select id="thinkingSelect" aria-label="Thinking effort" title="Thinking effort"></select>
                 <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
               </span>
             </div>
 
             <div class="cb-right">
-              <button id="sendBtn" class="send-circle muted" type="button" title="Send (Enter)" aria-label="Send">
+              <button id="sendBtn" class="send-circle" disabled type="button" title="Send (Enter)" aria-label="Send">
                 <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
               </button>
             </div>
@@ -158,7 +183,7 @@
   </main>
 </div>
 
-<dialog id="cwdDialog" aria-labelledby="cwdTitle">
+<dialog id="cwdDialog" class="modal-card" aria-labelledby="cwdTitle">
   <h3 class="modal-title" id="cwdTitle">Working directory</h3>
   <p class="modal-body">Start a new session in this folder. Other sessions keep their working directories.</p>
   <form id="cwdBrowse">
@@ -174,15 +199,13 @@
   </div>
 </dialog>
 
-<div id="modalBackdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
-  <div class="modal-card">
-    <h3 id="modalTitle" class="modal-title"></h3>
-    <p id="modalBody" class="modal-body"></p>
-    <div id="modalWarn" class="modal-warn is-hidden"></div>
-    <div id="modalActions" class="modal-actions"></div>
-  </div>
-</div>
+<dialog id="modalDialog" class="modal-card" aria-labelledby="modalTitle" aria-describedby="modalBody modalWarn">
+  <h3 id="modalTitle" class="modal-title"></h3>
+  <p id="modalBody" class="modal-body"></p>
+  <div id="modalWarn" class="modal-warn is-hidden"></div>
+  <div id="modalActions" class="modal-actions"></div>
+</dialog>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 </body>
 </html>

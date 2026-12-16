@@ -8,23 +8,29 @@ export const DIFF_INITIAL_MAX_LINES = 250;
 const HUNK_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/;
 const NUMBERED_DIFF_RE = /^([+\- ])\s*(\d+) (.*)$/;
 
-export function parseDiff(diffText) {
-  if (!diffText) return { rows: [], added: 0, removed: 0 };
-  const rawLines = String(diffText).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+// Scan the source for totals, but never allocate split strings or row objects
+// for lines hidden by the preview cap. A zero limit is a stats-only scan.
+export function parseDiff(diffText, limit = Infinity) {
+  const source = String(diffText || '');
   const rows = [];
   let added = 0;
   let removed = 0;
+  let total = 0;
   let inUnifiedHunk = false;
   let oldLine = 0;
   let newLine = 0;
 
-  for (const line of rawLines) {
-    if (
-      line.startsWith('diff --git ') ||
-      line.startsWith('index ') ||
-      line.startsWith('--- ') ||
-      line.startsWith('+++ ')
-    ) {
+  for (let start = 0, end; start < source.length; start = end + 1) {
+    end = source.indexOf('\n', start);
+    if (end === -1) end = source.length;
+    const prefix = source[start];
+    const header = source.startsWith('+++ ', start) || source.startsWith('--- ', start);
+    if (!header && prefix === '+') added++;
+    if (!header && prefix === '-') removed++;
+    if (++total > limit) continue;
+
+    const line = source.slice(start, source[end - 1] === '\r' ? end - 1 : end);
+    if (header || line.startsWith('diff --git ') || line.startsWith('index ')) {
       inUnifiedHunk = false;
       rows.push({ kind: 'file', text: line });
       continue;
@@ -39,68 +45,41 @@ export function parseDiff(diffText) {
       continue;
     }
 
-    if (/^\s*\.\.\.\s*$/.test(line)) {
+    if (!inUnifiedHunk && /^\s*\.\.\.\s*$/.test(line)) {
       rows.push({ kind: 'hunk', text: '···' });
       continue;
     }
+    if (inUnifiedHunk && prefix === '\\') {
+      rows.push({ kind: 'hunk', text: line });
+      continue;
+    }
 
+    const sign = prefix === '+' || prefix === '-' ? prefix : ' ';
+    const kind = sign === '+' ? 'add' : sign === '-' ? 'del' : 'ctx';
     if (inUnifiedHunk) {
-      if (line.startsWith('+')) {
-        added++;
-        rows.push({ kind: 'add', oldNum: '', newNum: String(newLine++), sign: '+', text: line.slice(1) });
-      } else if (line.startsWith('-')) {
-        removed++;
-        rows.push({ kind: 'del', oldNum: String(oldLine++), newNum: '', sign: '-', text: line.slice(1) });
-      } else if (line.startsWith('\\')) {
-        rows.push({ kind: 'hunk', text: line });
-      } else {
-        const body = line.startsWith(' ') ? line.slice(1) : line;
-        rows.push({ kind: 'ctx', oldNum: String(oldLine++), newNum: String(newLine++), sign: ' ', text: body });
-      }
-      continue;
-    }
-
-    const nm = line.match(NUMBERED_DIFF_RE);
-    if (nm) {
-      const sign = nm[1];
-      const num = nm[2];
-      const body = nm[3];
-      if (sign === '+') {
-        added++;
-        rows.push({ kind: 'add', oldNum: '', newNum: num, sign: '+', text: body });
-      } else if (sign === '-') {
-        removed++;
-        rows.push({ kind: 'del', oldNum: num, newNum: '', sign: '-', text: body });
-      } else {
-        rows.push({ kind: 'ctx', oldNum: num, newNum: '', sign: ' ', text: body });
-      }
-      continue;
-    }
-
-    if (line.startsWith('+')) {
-      added++;
-      rows.push({ kind: 'add', oldNum: '', newNum: '', sign: '+', text: line.slice(1) });
-    } else if (line.startsWith('-')) {
-      removed++;
-      rows.push({ kind: 'del', oldNum: '', newNum: '', sign: '-', text: line.slice(1) });
+      rows.push({
+        kind, sign,
+        oldNum: sign === '+' ? '' : String(oldLine++),
+        newNum: sign === '-' ? '' : String(newLine++),
+        text: prefix === sign ? line.slice(1) : line,
+      });
     } else {
-      rows.push({ kind: 'ctx', oldNum: '', newNum: '', sign: ' ', text: line });
+      const numbered = line.match(NUMBERED_DIFF_RE);
+      const num = numbered ? numbered[2] : '';
+      rows.push({
+        kind, sign,
+        oldNum: sign === '+' ? '' : num,
+        newNum: sign === '+' ? num : '',
+        text: numbered ? numbered[3] : sign === ' ' ? line : line.slice(1),
+      });
     }
   }
 
-  return { rows, added, removed };
+  return { rows, added, removed, total };
 }
 
 export function countDiffStats(diffText) {
-  if (!diffText) return { added: 0, removed: 0 };
-  const rawLines = String(diffText).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
-  let added = 0;
-  let removed = 0;
-  for (const line of rawLines) {
-    if (line.startsWith('+++ ') || line.startsWith('--- ') || line.startsWith('@@ ')) continue;
-    if (line.startsWith('+')) added++;
-    else if (line.startsWith('-')) removed++;
-  }
+  const { added, removed } = parseDiff(diffText, 0);
   return { added, removed };
 }
 
@@ -127,22 +106,20 @@ export function renderDiffRowsHtml(rows, startIdx = 0, endIdx = rows.length) {
 }
 
 export function mountDiffViewer(container, diffText, maxInitial = DIFF_INITIAL_MAX_LINES) {
-  const { rows } = parseDiff(diffText);
-  if (rows.length <= maxInitial) {
-    container.innerHTML = renderDiffRowsHtml(rows, 0, rows.length);
-    return;
-  }
+  const { rows, total } = parseDiff(diffText, maxInitial);
+  container.innerHTML = renderDiffRowsHtml(rows);
+  const remaining = total - rows.length;
+  if (!remaining) return;
 
-  container.innerHTML = renderDiffRowsHtml(rows, 0, maxInitial);
-  const remaining = rows.length - maxInitial;
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'diff-more-btn';
   btn.dataset.diffMore = '1';
-  btn.textContent = `Show remaining ${remaining} lines`;
+  btn.textContent = `Show remaining ${remaining} ${remaining === 1 ? 'line' : 'lines'}`;
   btn.addEventListener('click', () => {
+    if (document.activeElement === btn) container.closest('.box-body')?.focus({ preventScroll: true });
     btn.remove();
-    container.insertAdjacentHTML('beforeend', renderDiffRowsHtml(rows, maxInitial, rows.length));
+    container.insertAdjacentHTML('beforeend', renderDiffRowsHtml(parseDiff(diffText).rows, maxInitial));
   });
   container.appendChild(btn);
 }

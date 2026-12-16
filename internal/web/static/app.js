@@ -4,6 +4,7 @@ import {
   el,
   state,
   apiPost,
+  copyText,
   scoped,
   autoSizeComposer,
   fmtTokens,
@@ -16,7 +17,7 @@ import {
 } from './state.js';
 import { initDirectoryPicker } from './directories.js';
 import { escHtml, flushIncrementalMarkdown } from './markdown.js';
-import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
+import { initModal, openModal } from './modal.js';
 import {
   addItem,
   attachCardActions,
@@ -34,14 +35,16 @@ import {
   updateToolCardInPlace,
 } from './transcript.js';
 import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
-import { initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
+import { clearSidebarSearch, closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
 import {
+  closeAC,
   initComposerEvents,
-  initComposerResizeObserver,
   loadDraft,
   saveDraft,
   submitInput,
 } from './composer.js';
+
+const appName = document.title;
 
 // --- Stats, RunState & Snapshot ---
 
@@ -62,11 +65,11 @@ function syncThinkingOptions(st) {
     opt.disabled = false;
     if (opt.value === 'off' && !allowDisable && !noThinking) {
       opt.disabled = true;
-      opt.textContent = 'think:off (n/a)';
+      opt.textContent = 'Off (unavailable)';
     } else if (opt.value === 'minimal' && thinkingStyle === 'level' && !allowDisable) {
-      opt.textContent = 'think:minimal (→low)';
+      opt.textContent = 'Minimal (low)';
     } else {
-      opt.textContent = `think:${opt.value}`;
+      opt.textContent = opt.value[0].toUpperCase() + opt.value.slice(1);
     }
   }
   el.thinkingSelect.disabled = Boolean(state.runState.running) || noThinking;
@@ -78,19 +81,16 @@ function syncThinkingOptions(st) {
 function applyStats(st) {
   if (!st) return;
   state.stats = st;
-  el.tbRepo.textContent = st.title || repoName(st.cwd);
+  const repo = repoName(st.cwd);
+  el.tbRepo.textContent = repo;
+  const name = st.title || repo;
+  document.title = name === appName ? name : name + ' · ' + appName;
   document.getElementById('chooseCwd').title = 'Choose working directory · ' + st.cwd;
-  el.tbRepo.title = st.title ? `${st.title} · ${st.cwd}` : (st.cwd || '');
-  el.tbSess.textContent = st.ephemeral
-    ? 'ephemeral'
-    : (st.sessionId ? `#${st.sessionId}` : '');
-  if (!st.ephemeral && st.sessionPath) {
-    el.tbSess.classList.add('copyable');
-    el.tbSess.title = `${st.sessionPath} (${st.entryCount || 0} entries) — click to copy path`;
-  } else {
-    el.tbSess.classList.remove('copyable');
-    el.tbSess.title = st.ephemeral ? 'Ephemeral session (not saved to disk)' : '';
-  }
+  el.tbSess.textContent = st.title || (st.ephemeral ? 'Ephemeral' : '#' + st.sessionId);
+  el.tbSess.disabled = st.ephemeral || !st.sessionPath;
+  el.tbSess.title = st.ephemeral
+    ? 'Ephemeral session (not saved to disk)'
+    : `${st.sessionPath} (${st.entryCount || 0} entries) — click to copy path`;
   if (st.parentId) {
     el.tbParent.textContent = `↳ #${st.parentId}`;
     el.tbParent.title = `Branched from session ${st.parentId} — click to open parent`;
@@ -105,6 +105,7 @@ function applyStats(st) {
   el.ctxPct.textContent = pctNum < 10 ? pctNum.toFixed(1) + '%' : Math.round(pctNum) + '%';
   el.ctxFill.style.width = pctNum.toFixed(1) + '%';
   el.ctxFill.className = 'ctx-fill' + (pctNum >= 80 ? ' high' : pctNum >= 60 ? ' warn' : '');
+  el.ctxChip.setAttribute('aria-valuenow', pctNum.toFixed(1));
   el.ctxChip.title = `Context: ${fmtTokens(st.contextTokens)} / ${fmtTokens(st.contextWindow)} (${pctNum.toFixed(1)}%)`;
 
   const u = st.totalUsage || {};
@@ -118,7 +119,7 @@ function applyStats(st) {
     const cachePct = u.inputTokens > 0 ? Math.round((u.cachedTokens * 100) / u.inputTokens) : 0;
     usageParts.push(cachePct > 0 ? `cache ${cachePct}%` : `cache ${fmtTokens(u.cachedTokens)}`);
   }
-  el.sbUsage.textContent = usageParts.join(' · ');
+  el.sbUsage.textContent = u.totalTokens ? usageParts.join(' · ') : '0 tokens used';
   el.sbUsage.title =
     `Total: ${(u.totalTokens || 0).toLocaleString()}\n` +
     `Input: ${(u.inputTokens || 0).toLocaleString()}` +
@@ -136,55 +137,49 @@ function renderRunBannerText() {
   const secs = state.runState.startedAtMs
     ? Math.max(0, Math.floor((Date.now() - state.runState.startedAtMs) / 1000))
     : 0;
-  let extra = '';
-  if (state.runState.queuedCount > 0) {
-    const preview = (state.runState.queuedPreview || '').replace(/\s+/g, ' ').slice(0, 34);
-    extra = ` · queued(${state.runState.queuedCount}): "${preview}"`;
-  }
-  el.runBannerMsg.textContent = `${state.runState.runLabel || 'Working...'} · ${secs}s${extra}`;
+  const elapsed = secs < 60 ? secs + 's' : Math.floor(secs / 60) + 'm ' + (secs % 60) + 's';
+  const { queuedCount, queuedPreview, runLabel } = state.runState;
+  const preview = (queuedPreview || '').replace(/\s+/g, ' ').trim();
+  const queued = queuedCount ? ` · ${queuedCount} queued${preview ? ' · ' + preview : ''}` : '';
+  el.runBannerMsg.textContent = `${runLabel || 'Working…'} · ${elapsed}${queued}`;
 }
 
-function syncRunTimer(running) {
-  if (running && !state.runTimer) {
-    state.runTimer = setInterval(renderRunBannerText, 1000);
-  } else if (!running && state.runTimer) {
+function syncRunTimer() {
+  if (state.runState.running && !state.serverStopped && !document.hidden) {
+    renderRunBannerText();
+    state.runTimer ??= setInterval(renderRunBannerText, 1000);
+  } else {
     clearInterval(state.runTimer);
     state.runTimer = null;
   }
 }
 
 function applyRunState(rs) {
-  const prevRunning = state.wasRunning;
+  const prevRunning = state.runState.running;
   state.runState = rs || { running: false };
   const busy = Boolean(state.runState.running);
-  state.wasRunning = busy;
   document.body.classList.toggle('is-running', busy);
 
   el.runBanner.classList.toggle('show', busy);
   el.modelSelect.disabled = busy;
   el.thinkingSelect.disabled = busy || state.stats?.thinkingStyle === 'none';
-  el.btnUndo.disabled = busy;
+  el.btnUndo.disabled = busy || !state.total;
   el.btnFork.disabled = busy;
-  el.btnCompact.disabled = busy;
-  el.btnNew.disabled = false;
+  el.btnCompact.disabled = busy || !state.total;
+  el.stopBtn.disabled = !busy;
   el.composer.placeholder = busy
     ? (state.runState.runningPrompt
-      ? 'Steer while running (Enter to steer, Esc to stop)...'
-      : 'Queue follow-up message (runs after current task)...')
-    : 'Ask anything, /help, !cmd, @file...';
-  renderRunBannerText();
-  syncRunTimer(busy);
+      ? 'Steer this run…'
+      : 'Queue a follow-up…')
+    : 'Ask anything, / for commands, @ for files…';
+  el.runBannerMsg.title = state.runState.queuedPreview || '';
+  syncRunTimer();
   updateSendBtn();
 
-  // Only refresh the sidebar sessions list on run end if the current session is not
-  // already pinned at the top with a preview (e.g. first turn or resumed older session).
+  // A first turn can turn a hidden blank session into a saved chat.
   if (prevRunning && !busy) {
     const top = state.sessions[0];
-    const alreadyPinned = Boolean(top && top.current && top.preview);
-    if (!alreadyPinned) {
-      state.sessionsDirty = true;
-      maybeLoadSessions();
-    }
+    if (!top?.current || !top.preview) maybeLoadSessions();
   }
 }
 
@@ -192,9 +187,12 @@ let nextDraft = '';
 
 function applySnapshot(snap) {
   rememberPosition();
+  const previous = state.stats?.sessionId;
+  const switching = state.switching;
   state.sid = snap.stats?.sessionId || '';
   state.switching = false;
-  el.composer.disabled = false;
+  el.composerCard.inert = el.viewport.inert = el.topbar.inert = false;
+  el.btnNew.disabled = false;
   try {
     sessionStorage.setItem('selected', state.sid);
   } catch (_) {}
@@ -202,7 +200,6 @@ function applySnapshot(snap) {
   state.models = snap.models || [];
   state.thinkingLevels = snap.thinkingLevels || [];
   state.commands = snap.commands || [];
-  state.tools = snap.tools || [];
 
   el.modelSelect.innerHTML =
     state.models
@@ -213,27 +210,28 @@ function applySnapshot(snap) {
       .join('') +
     `<option value="__custom__">Custom model ID...</option>`;
   el.thinkingSelect.innerHTML = state.thinkingLevels
-    .map((l) => `<option value="${escHtml(l)}">think:${escHtml(l)}</option>`)
+    .map((l) => `<option value="${escHtml(l)}">${escHtml(l)}</option>`)
     .join('');
 
-  const sessionChanged = state.sid !== state.lastSessionId;
-  state.lastSessionId = state.sid;
+  const sessionChanged = previous !== state.sid || switching;
   applyStats(snap.stats);
   if (sessionChanged) {
-    loadDraft(state.sid, nextDraft);
+    // The first snapshot may arrive after the user has started typing.
+    if (previous || switching) {
+      loadDraft(state.sid, nextDraft);
+      clearSidebarSearch();
+    }
     nextDraft = '';
     state.followTail = true;
     state.sessionsLoaded = false;
-    state.sbSearchSeq++;
-    clearTimeout(state.sbSearchTimer);
-    state.sbSearchAbort?.abort();
-    state.sbSearchResults = null;
-    state.sbQuery = el.sbSearch.value = '';
     if (state.find.open) closeFindBar();
   }
 
   mountSnapshot(snap);
   applyRunState(snap.runState);
+  if (switching && !state.pendingFocusEntryId && matchMedia('(pointer: fine)').matches) {
+    el.composer.focus({ preventScroll: true });
+  }
   if (state.pendingFocusEntryId) {
     const target = state.pendingFocusEntryId;
     state.pendingFocusEntryId = '';
@@ -242,10 +240,7 @@ function applySnapshot(snap) {
   if (state.find.open && state.find.query) {
     runFind(false);
   }
-  if (!state.sessionsLoaded || sessionChanged) {
-    state.sessionsDirty = true;
-    maybeLoadSessions();
-  }
+  if (!state.sessionsLoaded) maybeLoadSessions();
 }
 
 // --- SSE Connection ---
@@ -258,14 +253,16 @@ function setConnBanner(show, msg, isErr, showBtn) {
 }
 
 async function diagnoseDisconnect() {
-  if (state.connProbePending || state.serverStopped) return;
-  state.connProbePending = true;
+  if (state.connProbePending === es || state.serverStopped) return;
+  const source = es;
+  state.connProbePending = source;
   const active = state.sid;
   try {
     const res = await fetch('/api/ping', { credentials: 'same-origin' });
+    if (source !== es || state.serverStopped) return;
     if (active && active === state.sid && res.ok) {
       const scopedRes = await fetch(scoped('/api/ping'), { credentials: 'same-origin' });
-      if (scopedRes.status === 404 && active === state.sid) {
+      if (scopedRes.status === 404 && source === es && active === state.sid) {
         state.selectSession('');
         return;
       }
@@ -276,34 +273,41 @@ async function diagnoseDisconnect() {
       return;
     }
   } catch (_) {
-    setConnBanner(true, 'Connection lost — waiting for pi server to come back...', false, true);
+    if (source === es && es.readyState !== EventSource.OPEN && !state.serverStopped) {
+      setConnBanner(true, 'Connection lost. Waiting for pi to reconnect…', false, true);
+    }
   } finally {
-    state.connProbePending = false;
+    if (state.connProbePending === source) state.connProbePending = null;
   }
+}
+
+function setConnection(status) {
+  el.connDot.className = 'conn-dot ' + status;
+  const label = status === 'live' ? 'Connected' : status === 'error' ? 'Disconnected' : 'Connecting';
+  el.connDot.title = label;
+  el.connDot.setAttribute('aria-label', label);
 }
 
 let es = null;
 function connectSSE() {
   if (es) es.close();
   state.serverStopped = false;
-  el.connDot.className = 'conn-dot';
+  setConnection('');
   es = new EventSource(scoped('/api/events'));
-  es.addEventListener('jobs', () => {
-    state.sessionsDirty = true;
-    maybeLoadSessions();
-  });
+  es.addEventListener('jobs', maybeLoadSessions);
 
   es.onopen = () => {
-    el.connDot.className = 'conn-dot live';
+    setConnection('live');
     setConnBanner(false);
   };
   es.onerror = () => {
-    el.connDot.className = 'conn-dot error';
+    setConnection('error');
+    setConnBanner(true, 'Reconnecting…', false, true);
     diagnoseDisconnect();
   };
 
   es.addEventListener('snapshot', (e) => {
-    el.connDot.className = 'conn-dot live';
+    setConnection('live');
     setConnBanner(false);
     applySnapshot(JSON.parse(e.data));
   });
@@ -315,10 +319,7 @@ function connectSSE() {
     const { item } = JSON.parse(e.data);
     if (item) addItem(item);
   });
-  es.addEventListener('sessions_changed', () => {
-    state.sessionsDirty = true;
-    maybeLoadSessions();
-  });
+  es.addEventListener('sessions_changed', maybeLoadSessions);
   es.addEventListener('assistant_delta', (e) => {
     const { id, kind, delta } = JSON.parse(e.data);
     const rec = state.items.get(id);
@@ -388,6 +389,7 @@ function connectSSE() {
   es.addEventListener('restore_draft', (e) => {
     const { text, droppedImages } = JSON.parse(e.data);
     if (text) {
+      closeAC();
       const cur = el.composer.value;
       el.composer.value = cur.trim() ? `${text}\n${cur}` : text;
       autoSizeComposer();
@@ -400,8 +402,9 @@ function connectSSE() {
   es.addEventListener('shutdown', (e) => {
     const { reason } = JSON.parse(e.data);
     state.serverStopped = true;
-    syncRunTimer(false);
-    el.connDot.className = 'conn-dot error';
+    updateSendBtn();
+    syncRunTimer();
+    setConnection('error');
     setConnBanner(true, reason || 'pi server stopped.', false, false);
     es.close();
   });
@@ -424,13 +427,25 @@ async function switchToModel(modelId, prev) {
   }
 }
 
+// Reuse the desktop controls in a native, light-dismissible popover on small screens.
 function initControls() {
-  el.btnReconnect.addEventListener('click', () => connectSSE());
+  const actions = document.getElementById('sessionActions');
+  const compact = matchMedia('(max-width: 960px)');
+  const syncActions = () => {
+    actions.toggleAttribute('popover', compact.matches);
+    document.getElementById('btnMore').hidden = !compact.matches;
+  };
+  compact.addEventListener('change', syncActions);
+  syncActions();
+  actions.addEventListener('click', (e) => {
+    if (e.target.closest('button') && compact.matches) actions.hidePopover();
+  });
 
-  el.tbSess.addEventListener('click', () => {
-    const p = state.stats?.sessionPath;
-    if (!p || state.stats?.ephemeral) return;
-    navigator.clipboard?.writeText(p).then(() => showToast('Copied session path'));
+  document.addEventListener('visibilitychange', syncRunTimer);
+  el.btnReconnect.addEventListener('click', connectSSE);
+
+  el.tbSess.addEventListener('click', async () => {
+    if (await copyText(state.stats.sessionPath)) showToast('Copied session path');
   });
 
   el.tbParent.addEventListener('click', async () => {
@@ -479,44 +494,59 @@ function initControls() {
 
   el.btnThink.addEventListener('click', () => {
     state.showThinking = !state.showThinking;
-    el.btnThink.classList.toggle('active', state.showThinking);
+    el.btnThink.setAttribute('aria-pressed', String(state.showThinking));
     el.transcript.querySelectorAll('details.thought').forEach((d) => { d.open = state.showThinking; });
   });
 
   el.btnExpand.addEventListener('click', () => {
     state.expandTools = !state.expandTools;
-    el.btnExpand.classList.toggle('active', state.expandTools);
+    el.btnExpand.setAttribute('aria-pressed', String(state.expandTools));
     setExpandAllTools(state.expandTools);
   });
 
-  el.btnUndo.addEventListener('click', () => submitInput('/undo'));
+  el.btnUndo.addEventListener('click', () => openModal({
+    title: 'Undo last turn?',
+    body: 'This removes the last turn from the conversation. File changes stay on disk.',
+    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'danger', onClick: () => submitInput('/undo') }],
+  }));
   el.btnFork.addEventListener('click', () => submitInput('/fork'));
   el.btnCompact.addEventListener('click', () => submitInput('/compact'));
-  el.btnNew.addEventListener('click', () => {
-    apiPost('/api/activate', { action: 'new' }).catch((err) => showToast(err.message));
+  el.btnNew.addEventListener('click', async () => {
+    el.btnNew.disabled = true;
+    try {
+      await apiPost('/api/activate', { action: 'new' });
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      el.btnNew.disabled = state.switching;
+    }
   });
-  el.stopBtn.addEventListener('click', () => apiPost('/api/cancel', {}).catch(() => {}));
+  el.stopBtn.addEventListener('click', () => {
+    apiPost('/api/cancel').catch((err) => showToast(err.message));
+  });
 
+  if (navigator.platform?.startsWith('Mac')) document.querySelector('.search-key').textContent = '⌘ K';
   document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented) return;
-    if (state.lightboxOpen && e.key === 'Escape') {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || state.switching) return;
+    // Leave Escape to a native select or open popover before cancelling a run.
+    if (e.key === 'Escape' && (e.repeat || e.target.tagName === 'SELECT' || actions.matches(':popover-open'))) return;
+    const shortcut = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase();
+    if (shortcut === 'k') {
       e.preventDefault();
-      closeLightbox();
+      if (isSidebarCollapsed()) setSidebarCollapsed(false);
+      el.sbSearch.focus();
+      el.sbSearch.select();
       return;
     }
-    if (state.modalOpen && e.key === 'Escape') {
+    if (shortcut === 'f') {
       e.preventDefault();
-      closeModal();
-      return;
-    }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-      e.preventDefault();
+      closeSidebarDrawer();
       openFindBar();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+    if (shortcut === 'b') {
       e.preventDefault();
-      setSidebarCollapsed(!isSidebarCollapsed());
+      if (!e.repeat) setSidebarCollapsed(!isSidebarCollapsed());
       return;
     }
     if (e.key === 'Escape' && state.find.open) {
@@ -524,8 +554,11 @@ function initControls() {
       closeFindBar();
       return;
     }
-    if (e.key === 'Escape' && state.runState.running && document.activeElement !== el.composer) {
-      apiPost('/api/cancel', {}).catch(() => {});
+    if (e.key === 'Escape' && state.runState.running) {
+      e.preventDefault();
+      el.stopBtn.click();
+    } else if (e.key === 'Escape' && matchMedia('(pointer: fine)').matches) {
+      el.composer.focus({ preventScroll: true });
     }
   });
 }
@@ -538,7 +571,6 @@ initSidebar();
 initTranscriptEvents();
 initFind();
 initComposerEvents();
-initComposerResizeObserver();
 initControls();
 initDirectoryPicker();
 
@@ -546,14 +578,20 @@ state.reconnect = connectSSE;
 state.selectSession = (id, extra = '') => {
   rememberPosition();
   saveDraft();
+  closeAC();
+  closeSidebarDrawer();
   state.switching = true;
-  el.composer.disabled = true;
+  // Keep old controls from acting on the next session while its snapshot loads.
+  el.composerCard.inert = el.viewport.inert = el.topbar.inert = true;
+  el.btnNew.disabled = true;
+  updateSendBtn();
   state.sid = id;
   nextDraft = extra;
   connectSSE();
 };
 
 async function start() {
+  if (matchMedia('(pointer: fine)').matches) el.composer.focus();
   let id = '';
   try {
     id = sessionStorage.getItem('selected') || '';
@@ -570,7 +608,6 @@ async function start() {
     } catch (_) {}
   }
   connectSSE();
-  el.composer.focus();
 }
 
 start();

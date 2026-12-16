@@ -71,7 +71,7 @@ func run(args []string) error {
 	fs.BoolVar(&versionFlag, "v", false, "Shorthand for --version")
 
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "pi-go %s — minimal Go coding agent for Gemini (WebUI)\n\n", version)
+		fmt.Fprintf(os.Stderr, "pi %s — minimal Go coding agent for Gemini (WebUI)\n\n", version)
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  pi [flags] [initial prompt...]")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
@@ -92,7 +92,7 @@ func run(args []string) error {
 	}
 
 	if versionFlag {
-		fmt.Printf("pi-go %s\n", version)
+		fmt.Printf("pi %s\n", version)
 		return nil
 	}
 	if listModelsFlag {

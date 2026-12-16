@@ -1,4 +1,4 @@
-# pi-go
+# pi
 
 An ultra-clean, all-in-one Go coding agent refactored from `pi-coding-agent` for Gemini models.
 
@@ -41,7 +41,7 @@ internal/
     ├── transcript.go        Atomic live/replay snapshot builder with interrupted-tool detection
     ├── browser.go           Cross-platform default browser launcher
     ├── embed.go             go:embed static/*
-    └── static/              Zero-build frontend (index.html, app.css, app.js: O(1) streaming MD, lazy DOM, windowed history)
+    └── static/              Zero-build ES modules, incremental Markdown, lazy DOM and windowed history
 ```
 
 ## Quick Start
@@ -90,19 +90,27 @@ go build -o pi.exe ./cmd/pi
 
 - Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
 - The sidebar hides unused sessions. A draft remains accessible in the tab where you entered it. Bash cards start collapsed.
-- Fenced code has local syntax highlighting. Click the language to fold a block or **Copy** to copy the original source.
+- Fenced code has local syntax highlighting. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
 
 - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
 - `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
-- `Ctrl+B` — toggle sessions sidebar (search, rename, pin, delete); top-right sun/moon icon switches Light / Dark theme
+- `Ctrl+B` — toggle the sessions sidebar. Use the sun/moon button to switch themes. Narrow windows group secondary controls under **Session actions**.
+- `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
+- `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
+- At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
 - Hover any user, assistant, bash, or compaction card to **Edit & Rewind** or **Branch** a new independent session from that turn
-- `Esc` — cancel active generation or shell command
+- `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
 ## Customizing
 
 - **Add a tool**: implement `tool.Tool` (plus optional `tool.ReadOnlyTool`, `tool.FileTool`, and `tool.ArgSummarizer`) and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
+
+## WebUI checks
+
+- Run `go test ./...` and `node --test scripts/markdown.test.mjs` (Node 22.7+).
+- For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.

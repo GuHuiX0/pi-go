@@ -15,54 +15,114 @@ import {
   showToast,
 } from './state.js';
 import { escHtml } from './markdown.js';
-import { draftPreview } from './composer.js';
+import { discardDraft, draftPreview } from './composer.js';
 import { openModal } from './modal.js';
 import { focusEntryById } from './find.js';
 
-export function setSidebarCollapsed(collapsed) {
+const drawer = window.matchMedia('(max-width: 760px)');
+
+function applySidebarPreference() {
+  let collapsed = window.innerWidth < 860;
+  try {
+    const saved = localStorage.getItem('pi-go-sb');
+    if (saved !== null) collapsed = saved === '1';
+  } catch (_) {}
+  setSidebarCollapsed(drawer.matches || collapsed, false);
+}
+
+export function setSidebarCollapsed(collapsed, user = true) {
+  const hadFocus = el.sidebar.contains(document.activeElement);
   el.sidebar.classList.toggle('collapsed', collapsed);
+  el.sidebar.inert = collapsed;
+  document.querySelector('.main').inert = drawer.matches && !collapsed;
   el.btnOpenSb.classList.toggle('is-hidden', !collapsed);
-  try { localStorage.setItem('pi-go-sb', collapsed ? '1' : '0'); } catch (_) {}
-  if (!collapsed && (!state.sessionsLoaded || state.sessionsDirty)) {
-    maybeLoadSessions();
+  el.btnOpenSb.setAttribute('aria-expanded', String(!collapsed));
+  if (user && !drawer.matches) {
+    try { localStorage.setItem('pi-go-sb', collapsed ? '1' : '0'); } catch (_) {}
+  }
+  if (collapsed && hadFocus) el.btnOpenSb.focus();
+  if (!collapsed && user) (drawer.matches ? el.btnCollapseSb : el.sbSearch).focus();
+  syncJobTimer();
+  if (!collapsed && state.stats && (!state.sessionsLoaded || state.sessionsDirty)) {
+    return maybeLoadSessions();
+  }
+}
+
+export function closeSidebarDrawer() {
+  if (drawer.matches && !isSidebarCollapsed()) setSidebarCollapsed(true);
+}
+
+let activating = false;
+
+async function openSession(id, entryId = '') {
+  if (activating || state.switching) return;
+  if (id === state.sid) {
+    closeSidebarDrawer();
+    if (entryId) focusEntryById(entryId);
+    return;
+  }
+  activating = true;
+  try {
+    await apiPost('/api/activate', { action: 'open', ref: id });
+    if (state.sid === id) state.pendingFocusEntryId = entryId;
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    activating = false;
   }
 }
 
 export function initSidebar() {
-  let collapsed = window.innerWidth < 860;
-  try {
-    const saved = localStorage.getItem('pi-go-sb');
-    if (saved === '1') collapsed = true;
-    else if (saved === '0' && window.innerWidth >= 760) collapsed = false;
-  } catch (_) {}
-  el.sidebar.classList.toggle('collapsed', collapsed);
-  el.btnOpenSb.classList.toggle('is-hidden', !collapsed);
-
+  applySidebarPreference();
+  drawer.addEventListener('change', applySidebarPreference);
+  document.getElementById('sbBackdrop').addEventListener('click', closeSidebarDrawer);
+  document.addEventListener('visibilitychange', syncJobTimer);
   el.btnCollapseSb.addEventListener('click', () => setSidebarCollapsed(true));
   el.btnOpenSb.addEventListener('click', () => setSidebarCollapsed(false));
 
   document.addEventListener('keydown', async (e) => {
-    if (!e.altKey || !['ArrowDown', 'ArrowUp'].includes(e.key) || state.modalOpen) return;
-    e.preventDefault();
-    if (isSidebarCollapsed()) {
-      setSidebarCollapsed(false);
-      await maybeLoadSessions();
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape' && !isSidebarCollapsed() && (drawer.matches || el.sidebar.contains(e.target))) {
+      e.preventDefault();
+      if (el.sbSearch.value) el.sbSearchClear.click();
+      else if (drawer.matches) closeSidebarDrawer();
+      else el.composer.focus();
+      return;
     }
+    if (!e.altKey || !['ArrowDown', 'ArrowUp'].includes(e.key) || e.target.tagName === 'SELECT') return;
+    e.preventDefault();
+    if (isSidebarCollapsed()) await setSidebarCollapsed(false);
     const list = e.shiftKey
       ? state.sessions.filter((s) => s.id === state.sid || ['Needs input', 'Failed'].includes(s.status))
       : state.sessions;
-    if (list.length < 2) return;
+    if (!list.length) return;
     const index = list.findIndex((s) => s.id === state.sid);
-    const base = index >= 0 ? index : 0;
-    const next = list[(base + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length];
-    apiPost('/api/activate', { action: 'open', ref: next.id }).catch((err) => showToast(err.message));
+    const next = e.key === 'ArrowDown' ? index + 1 : (index <= 0 ? list.length - 1 : index - 1);
+    openSession(list[next % list.length].id);
   });
 
+  el.sessionsList.addEventListener('click', onSessionClick);
   el.sbSearch.addEventListener('input', triggerSidebarSearch);
   el.sbSearchClear.addEventListener('click', () => {
-    el.sbSearch.value = '';
-    triggerSidebarSearch();
+    clearSidebarSearch();
+    renderSidebarList();
     el.sbSearch.focus();
+  });
+  el.sidebar.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target === el.sbSearch && e.key === 'Enter') {
+      e.preventDefault();
+      el.sessionsList.querySelector('button')?.click();
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    if (e.target !== el.sbSearch && !el.sessionsList.contains(e.target)) return;
+    e.preventDefault();
+    const buttons = el.sessionsList.querySelectorAll('.sess-title, .search-group-head, .search-snippet');
+    const current = e.target.closest('.sess-row')?.querySelector('.sess-title') || e.target;
+    const index = Array.prototype.indexOf.call(buttons, current);
+    const delta = e.key === 'ArrowDown' ? 1 : -1;
+    (buttons[index + delta] || el.sbSearch).focus();
   });
 }
 
@@ -71,6 +131,7 @@ function startInlineRename(row, sessionItem) {
   if (!titleEl) return;
   const input = document.createElement('input');
   input.type = 'text';
+  input.setAttribute('aria-label', 'Session title');
   input.className = 'sess-rename-input';
   input.value = sessionItem.title || '';
   input.placeholder = sessionItem.preview || 'Session title...';
@@ -82,24 +143,23 @@ function startInlineRename(row, sessionItem) {
   const commit = async (save) => {
     if (finished) return;
     finished = true;
-    if (save) {
-      const nextTitle = input.value.trim();
+    const focused = document.activeElement === input;
+    input.replaceWith(titleEl);
+    if (focused) titleEl.focus();
+    const nextTitle = input.value.trim();
+    if (save && nextTitle !== (sessionItem.title || '')) {
       try {
         await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(sessionItem.id), { title: nextTitle });
-        sessionItem.title = nextTitle;
         showToast(nextTitle ? 'Session renamed.' : 'Custom title cleared.');
-        renderSidebarList();
-        await maybeLoadSessions();
-        return;
       } catch (err) {
         showToast(err.message);
       }
     }
     renderSidebarList();
   };
-  input.addEventListener('click', (e) => e.stopPropagation());
   input.addEventListener('keydown', (e) => {
     e.stopPropagation();
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); commit(true); }
     else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
   });
@@ -110,7 +170,7 @@ function confirmDeleteSession(s) {
   const label = s.title || s.preview || s.id;
   openModal({
     title: 'Delete session?',
-    body: `Permanently delete "${label}" (#${s.id})?${s.current ? ' A fresh empty session will be started.' : ''}`,
+    body: `Permanently delete "${label}" (#${s.id})?${s.current ? ' This is the current session.' : ''}`,
     buttons: [
       { label: 'Cancel' },
       {
@@ -119,6 +179,7 @@ function confirmDeleteSession(s) {
         onClick: async () => {
           try {
             await apiMethod('DELETE', '/api/sessions/' + encodeURIComponent(s.id));
+            discardDraft(s.id);
           } catch (err) {
             showToast(err.message);
           }
@@ -128,87 +189,60 @@ function confirmDeleteSession(s) {
   });
 }
 
+async function onSessionClick(e) {
+  const row = e.target.closest('[data-session]');
+  if (!row || e.target.tagName === 'INPUT' || state.switching) return;
+  const { session } = rendered.get(row.dataset.session);
+  const btn = e.target.closest('button');
+  switch (btn?.dataset.action) {
+    case 'rename': return startInlineRename(row, session);
+    case 'delete': return confirmDeleteSession(session);
+    case 'pin':
+      try {
+        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(session.id), { pinned: !session.pinned });
+      } catch (err) { showToast(err.message); }
+      return;
+    default: openSession(session.id, btn?.dataset.entry);
+  }
+}
+
+let shortDate;
+function sessionDate(updatedAt) {
+  if (!updatedAt) return '';
+  shortDate ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+  // Keep the calendar date from the server's local 'YYYY-MM-DD HH:mm' string.
+  return shortDate.format(new Date(updatedAt.slice(0, 10) + 'T00:00:00'));
+}
+
 function renderSessionRow(s) {
   const row = document.createElement('div');
   row.className = 'sess-row' + (s.current ? ' current' : '');
-  row.dataset.session = s.id;
-
-  const head = document.createElement('div');
-  head.className = 'sess-head';
-  if (s.pinned) {
-    const g = document.createElement('span');
-    g.className = 'sess-glyph pin';
-    g.textContent = '★';
-    g.title = 'Pinned';
-    head.appendChild(g);
-  }
-  if (s.parentId) {
-    const g = document.createElement('span');
-    g.className = 'sess-glyph';
-    g.textContent = '↳';
-    g.title = `Branched from #${s.parentId}`;
-    head.appendChild(g);
-  }
-
-  const title = document.createElement('button');
-  title.type = 'button';
-  title.className = 'sess-title';
-  title.textContent = s.title || s.preview || 'New session';
-  title.setAttribute('aria-current', s.current ? 'true' : 'false');
-  title.setAttribute('aria-label', [s.title || s.preview || s.id, s.status].filter(Boolean).join(', '));
-  head.appendChild(title);
-
-  const acts = document.createElement('div');
-  acts.className = 'sess-actions';
-
-  const btnPin = document.createElement('button');
-  btnPin.type = 'button';
-  btnPin.className = 'sess-act-btn' + (s.pinned ? ' pinned' : '');
-  btnPin.title = s.pinned ? 'Unpin' : 'Pin';
-  btnPin.innerHTML = ICON_PIN;
-  btnPin.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    try {
-      await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(s.id), { pinned: !s.pinned });
-    } catch (err) { showToast(err.message); }
-  });
-
-  const btnRen = document.createElement('button');
-  btnRen.type = 'button';
-  btnRen.className = 'sess-act-btn';
-  btnRen.title = 'Rename';
-  btnRen.innerHTML = ICON_EDIT;
-  btnRen.addEventListener('click', (e) => {
-    e.stopPropagation();
-    startInlineRename(row, s);
-  });
-
-  const btnDel = document.createElement('button');
-  btnDel.type = 'button';
-  btnDel.className = 'sess-act-btn del';
-  btnDel.title = 'Delete';
-  btnDel.innerHTML = ICON_TRASH;
-  btnDel.addEventListener('click', (e) => {
-    e.stopPropagation();
-    confirmDeleteSession(s);
-  });
-
-  if (!s.ephemeral && s.path) acts.append(btnPin, btnRen);
-  acts.append(btnDel);
-  head.appendChild(acts);
+  const pin = s.pinned ? 'Unpin' : 'Pin';
+  row.innerHTML = `<div class="sess-head">
+    ${s.pinned ? '<span class="sess-glyph pin" title="Pinned">★</span>' : ''}
+    ${s.parentId ? `<span class="sess-glyph" title="Branched from #${escHtml(s.parentId)}">↳</span>` : ''}
+    <button type="button" class="sess-title" aria-current="${!!s.current}"
+      aria-label="${escHtml([s.title || s.preview || s.id, s.status].filter(Boolean).join(', '))}">${escHtml(s.title || s.preview || 'New session')}</button>
+    <div class="sess-actions">
+      ${!s.ephemeral && s.path ? `
+        <button type="button" class="sess-act-btn${s.pinned ? ' pinned' : ''}" data-action="pin" title="${pin}" aria-label="${pin}">${ICON_PIN}</button>
+        <button type="button" class="sess-act-btn" data-action="rename" title="Rename" aria-label="Rename">${ICON_EDIT}</button>` : ''}
+      <button type="button" class="sess-act-btn del" data-action="delete" title="Delete" aria-label="Delete">${ICON_TRASH}</button>
+    </div>
+  </div>`;
 
   const sub = document.createElement('div');
   sub.className = 'sess-sub';
-  const count = !s.fileSize ? '' : (s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`);
-  const dateShort = (s.updatedAt || '').slice(5);
-  const modelTag = shortModel(s.model);
+  const count = s.messageCount ? `${s.messageCount} msg${s.messageCount === 1 ? '' : 's'}`
+    : s.fileSize ? `${Math.max(1, Math.round(s.fileSize / 1024))} KB` : '';
+  const details = [sessionDate(s.updatedAt), count].filter(Boolean).join(' · ');
   const workspace = s.cwd && s.cwd !== state.stats?.cwd ? repoName(s.cwd) : '';
-  const leftText = [workspace, s.id, modelTag].filter(Boolean).join(' · ');
+  const label = workspace || shortModel(s.model) || s.id;
   sub.innerHTML =
-    `<span class="sess-sub-left">${escHtml(leftText)}</span>` +
-    `<span class="sess-sub-right">${[escHtml(dateShort), count].filter(Boolean).join(' · ')}</span>`;
+    `<span class="sess-sub-left">${escHtml(label)}</span>` +
+    `<span class="sess-sub-right">${escHtml(details)}</span>`;
 
-  const tipLines = [s.title || s.preview || s.id];
+  const tipLines = [s.title || s.preview || 'New session', '#' + s.id];
   if (s.model) tipLines.push(`Model: ${s.model}`);
   if (s.createdAt) tipLines.push(`Created: ${s.createdAt}`);
   if (s.updatedAt) tipLines.push(`Updated: ${s.updatedAt}`);
@@ -216,7 +250,7 @@ function renderSessionRow(s) {
   if (s.path) tipLines.push(s.path);
   row.title = tipLines.join('\n');
 
-  row.append(head, sub);
+  row.appendChild(sub);
   if (s.status) {
     const job = document.createElement('div');
     job.className = 'job-status';
@@ -226,123 +260,155 @@ function renderSessionRow(s) {
     updateStatus(job);
     row.append(job);
   }
-  row.addEventListener('click', async () => {
-    if (s.current) return;
-    try {
-      await apiPost('/api/activate', { action: 'open', ref: s.id });
-      if (window.innerWidth < 760) setSidebarCollapsed(true);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
   return row;
 }
 
-export function renderSidebarList() {
-  const q = state.sbQuery.trim().toLowerCase();
-  if (q && state.sbSearchResults !== null) {
-    if (!state.sbSearchResults.length) {
-      el.sessionsList.innerHTML = '<div class="sb-empty">No matching sessions</div>';
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    for (const hit of state.sbSearchResults) {
-      const s = hit.session;
-      const grp = document.createElement('div');
-      grp.className = 'search-group';
-      const head = document.createElement('button');
-      head.type = 'button';
-      head.className = 'search-group-head';
-      head.innerHTML =
-        `<span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>` +
-        `<span class="sess-glyph">${hit.hitCount}</span>`;
-      head.addEventListener('click', async () => {
-        if (!s.current) {
-          try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
-          catch (err) { showToast(err.message); }
-        }
-        if (window.innerWidth < 760) setSidebarCollapsed(true);
-      });
-      grp.appendChild(head);
-
-      for (const m of hit.matches || []) {
-        const snip = document.createElement('button');
-        snip.type = 'button';
-        snip.className = 'search-snippet';
-        snip.innerHTML = `<span class="search-role">${escHtml(m.role || 'msg')}</span>${escHtml(m.text)}`;
-        snip.addEventListener('click', async () => {
-          if (s.current) {
-            if (m.entryId) focusEntryById(m.entryId);
-          } else {
-            state.pendingFocusEntryId = m.entryId || '';
-            try { await apiPost('/api/activate', { action: 'open', ref: s.id }); }
-            catch (err) { state.pendingFocusEntryId = ''; showToast(err.message); }
-          }
-          if (window.innerWidth < 760) setSidebarCollapsed(true);
-        });
-        grp.appendChild(snip);
-      }
-      frag.appendChild(grp);
-    }
-    el.sessionsList.innerHTML = '';
-    el.sessionsList.appendChild(frag);
-    return;
+function renderSearchGroup(s, hit) {
+  const grp = document.createElement('div');
+  grp.className = 'search-group';
+  grp.innerHTML = `<button type="button" class="search-group-head" aria-current="${!!s.current}">
+    <span class="search-group-title">${s.pinned ? '★ ' : ''}${escHtml(s.title || s.preview || s.id)}</span>
+    <span class="sess-glyph">${escHtml(hit.hitCount)}</span>
+  </button>`;
+  for (const m of hit.matches || []) {
+    if (m.role === 'title') continue;
+    const snip = document.createElement('button');
+    snip.type = 'button';
+    snip.className = 'search-snippet';
+    snip.dataset.entry = m.entryId || '';
+    snip.innerHTML = `<span class="search-role">${escHtml(m.role || 'msg')}</span>${escHtml(m.text)}`;
+    grp.appendChild(snip);
   }
-
-  let list = state.sessions;
-  if (q) {
-    list = list.filter((s) =>
-      (s.title || '').toLowerCase().includes(q) ||
-      (s.preview || '').toLowerCase().includes(q) ||
-      (s.model || '').toLowerCase().includes(q) ||
-      (s.id || '').toLowerCase().includes(q)
-    );
-  }
-  if (!list.length) {
-    const emptyMsg = q ? 'Searching...' : (state.stats?.ephemeral ? 'Ephemeral (--no-session)' : 'No saved sessions');
-    el.sessionsList.innerHTML = `<div class="sb-empty">${emptyMsg}</div>`;
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  for (const s of list) {
-    frag.appendChild(renderSessionRow(s));
-  }
-  el.sessionsList.innerHTML = '';
-  el.sessionsList.appendChild(frag);
+  return grp;
 }
 
-export function triggerSidebarSearch() {
-  state.sbSearchSeq++;
-  clearTimeout(state.sbSearchTimer);
-  if (state.sbSearchAbort) {
-    state.sbSearchAbort.abort();
-    state.sbSearchAbort = null;
+// Start with a few screens of rows. Extend the list near the edge, retaining
+// unchanged buttons (and their focus) across job updates and filter changes.
+const pageSize = 48;
+let limit = pageSize;
+let rendered = new Map();
+const moreRows = new IntersectionObserver(([entry]) => {
+  if (entry.isIntersecting && entry.target === el.sessionsList.lastElementChild) {
+    limit += pageSize;
+    renderSidebarList();
   }
-  const q = el.sbSearch.value;
-  state.sbQuery = q;
-  el.sbSearchClear.classList.toggle('is-hidden', !q);
+}, { root: el.sessionsList, rootMargin: '320px' });
+
+function sameSession(a, b) {
+  if (a === b) return true;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+}
+
+function renderSidebarList() {
+  if (el.sessionsList.querySelector('.sess-rename-input')) return;
+  moreRows.disconnect();
+  const q = el.sbSearch.value.trim().toLowerCase();
+  // Full-text search can find sessions saved by a second pi instance
+  // after our list was fetched. Keep local-only drafts and model matches too.
+  const hits = new Map();
+  for (const hit of state.sbSearchResults || []) {
+    if (!hit.session.empty) hits.set(hit.session.id, hit);
+  }
+  const list = !q ? state.sessions : state.sessions.filter((s) =>
+    hits.has(s.id) || [s.title, s.preview, s.model, s.id].some((v) => v?.toLowerCase().includes(q))
+  );
+  if (hits.size) {
+    const found = new Set(list.map((s) => s.id));
+    for (const [id, hit] of hits) {
+      if (!found.has(id)) list.push({ ...hit.session, current: id === state.sid });
+    }
+  }
+  const visible = list.slice(0, limit);
+  const active = list.find((s) => s.current);
+  if (active && !visible.includes(active)) visible.unshift(active);
+
+  const next = new Map();
+  const focused = document.activeElement;
+  const focusId = focused.closest('[data-session]')?.dataset.session;
+  for (const session of visible) {
+    const { id } = session;
+    const prev = rendered.get(id);
+    const hit = hits.get(id);
+    if (prev && prev.hit === hit && prev.cwd === state.stats?.cwd && sameSession(session, prev.session)) {
+      next.set(id, prev);
+    } else {
+      const row = hit ? renderSearchGroup(session, hit) : renderSessionRow(session);
+      row.dataset.session = id;
+      next.set(id, { row, session, hit, cwd: state.stats?.cwd });
+    }
+  }
+  for (const [id, rec] of rendered) {
+    if (rec !== next.get(id)) rec.row.remove();
+  }
+  if (!rendered.size) el.sessionsList.replaceChildren();
+  let cursor = el.sessionsList.firstElementChild;
+  for (const { row } of next.values()) {
+    if (row === cursor) cursor = cursor.nextElementSibling;
+    else el.sessionsList.insertBefore(row, cursor);
+  }
+  rendered = next;
+  if (focusId && document.activeElement !== focused) {
+    // Reveal focus-within actions before restoring a pin or rename button.
+    const row = next.get(focusId)?.row;
+    (row?.querySelector('button') || el.sbSearch).focus({ preventScroll: true });
+    const action = focused.dataset.action;
+    if (action) row?.querySelector(`[data-action="${action}"]`)?.focus({ preventScroll: true });
+  }
+  if (!list.length) {
+    const waiting = state.sbSearchAbort || state.sbSearchTimer;
+    const empty = q ? (waiting ? 'Searching…' : 'No matching sessions')
+      : (state.stats?.ephemeral ? 'Ephemeral (--no-session)' : 'No saved sessions');
+    el.sessionsList.innerHTML = `<div class="sb-empty" role="status">${empty}</div>`;
+  } else if (list.length > limit) {
+    moreRows.observe(el.sessionsList.lastElementChild);
+  }
+  syncJobTimer();
+}
+
+export function clearSidebarSearch() {
+  el.sbSearch.value = '';
+  resetResults();
+}
+
+function resetResults() {
+  clearTimeout(state.sbSearchTimer);
+  state.sbSearchTimer = null;
+  state.sbSearchAbort?.abort();
+  state.sbSearchAbort = null;
+  el.sbSearchClear.classList.toggle('is-hidden', !el.sbSearch.value);
   state.sbSearchResults = null;
+  limit = pageSize;
+  el.sessionsList.scrollTop = 0;
+}
+
+function triggerSidebarSearch() {
+  resetResults();
+  const q = el.sbSearch.value.trim();
+  if (q.length >= 2 && !state.stats?.ephemeral) {
+    state.sbSearchTimer = setTimeout(async () => {
+      state.sbSearchTimer = null;
+      const ctrl = new AbortController();
+      state.sbSearchAbort = ctrl;
+      try {
+        const res = await fetch(scoped('/api/sessions/search?q=' + encodeURIComponent(q) + '&limit=30'), {
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+        });
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (!ctrl.signal.aborted) state.sbSearchResults = data.results || [];
+      } catch (_) {
+        if (!ctrl.signal.aborted) showToast('Full-text search unavailable. Showing local matches.');
+      } finally {
+        if (!ctrl.signal.aborted) {
+          state.sbSearchAbort = null;
+          renderSidebarList();
+        }
+      }
+    }, 220);
+  }
   renderSidebarList();
-
-  const trimmed = q.trim();
-  if (trimmed.length < 2 || state.stats?.ephemeral) return;
-
-  const seq = state.sbSearchSeq;
-  state.sbSearchTimer = setTimeout(async () => {
-    const ctrl = new AbortController();
-    state.sbSearchAbort = ctrl;
-    try {
-      const res = await fetch(scoped('/api/sessions/search?q=' + encodeURIComponent(trimmed) + '&limit=30'), {
-        credentials: 'same-origin',
-        signal: ctrl.signal,
-      });
-      if (!res.ok || seq !== state.sbSearchSeq) return;
-      const data = await res.json();
-      if (seq !== state.sbSearchSeq) return;
-      state.sbSearchResults = (data.results || []).filter((hit) => !hit.session.empty);
-      renderSidebarList();
-    } catch (_) {}
-  }, 220);
 }
 
 function updateStatus(node) {
@@ -355,29 +421,49 @@ function updateStatus(node) {
   }
 }
 
-setInterval(() => {
-  el.sessionsList.querySelectorAll('.job-status[data-status="Running"]').forEach(updateStatus);
-}, 1000);
+let jobTimer;
+function syncJobTimer() {
+  clearInterval(jobTimer);
+  if (document.hidden || isSidebarCollapsed()) return;
+  const running = el.sessionsList.querySelectorAll('.job-status[data-status="Running"]');
+  if (!running.length) return;
+  running.forEach(updateStatus);
+  jobTimer = setInterval(() => running.forEach(updateStatus), 1000);
+}
 
-let listSeq = 0;
+// A single action can emit jobs, sessions_changed and run_state together.
+// Merge these notifications while retaining changes arriving during the fetch.
+let refresh;
+export function maybeLoadSessions() {
+  state.sessionsDirty = true;
+  if (isSidebarCollapsed() || state.switching) return;
+  if (!refresh) refresh = new Promise(requestAnimationFrame).then(loadSessions);
+  return refresh;
+}
 
-export async function maybeLoadSessions() {
-  if (isSidebarCollapsed()) {
-    state.sessionsDirty = true;
+async function loadSessions() {
+  if (isSidebarCollapsed() || state.switching) {
+    refresh = null;
     return;
   }
-  const seq = ++listSeq;
+  state.sessionsDirty = false;
   const sid = state.sid;
   try {
     const [sessionsRes, jobsRes] = await Promise.all([
-      state.stats?.ephemeral
-        ? Promise.resolve({})
-        : fetch(scoped('/api/sessions'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : {})),
-      fetch(scoped('/api/jobs'), { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)),
+      state.stats?.ephemeral ? {} : apiMethod('GET', '/api/sessions'),
+      apiMethod('GET', '/api/jobs'),
     ]);
-    if (seq !== listSeq || sid !== state.sid || !Array.isArray(jobsRes)) return;
+    if (sid !== state.sid) return;
+    if (isSidebarCollapsed()) {
+      state.sessionsDirty = true;
+      return;
+    }
 
-    const rows = new Map((sessionsRes.sessions || []).map((s) => [s.id, { ...s, current: s.id === sid }]));
+    const rows = new Map();
+    for (const s of sessionsRes.sessions || []) {
+      s.current = s.id === sid;
+      rows.set(s.id, s);
+    }
     for (const j of jobsRes) {
       const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
       // Keep unsent drafts reachable when switching away from a blank chat.
@@ -395,9 +481,14 @@ export async function maybeLoadSessions() {
       (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
     );
     state.sessionsLoaded = true;
-    state.sessionsDirty = false;
-    if (!el.sessionsList.querySelector('.sess-rename-input')) {
-      renderSidebarList();
+    renderSidebarList();
+  } catch (_) {
+    if (sid === state.sid) {
+      state.sessionsLoaded = false;
+      showToast('Could not refresh sessions.');
     }
-  } catch (_) {}
+  } finally {
+    refresh = null;
+    if (state.sessionsDirty) return maybeLoadSessions();
+  }
 }

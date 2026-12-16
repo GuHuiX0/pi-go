@@ -42,7 +42,7 @@ func validateLoopbackAddr(addr string) error {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("refusing non-loopback --addr %q: pi-go grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
+		return fmt.Errorf("refusing non-loopback --addr %q: pi grants shell/file access and must bind locally (127.0.0.1 or ::1)", addr)
 	}
 	return nil
 }

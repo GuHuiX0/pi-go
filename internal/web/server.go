@@ -254,7 +254,7 @@ func (s *Server) CookieName() string {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			fmt.Fprintf(os.Stderr, "pi-go web panic on %s %s: %v\n%s\n", r.Method, r.URL.Path, rec, debug.Stack())
+			fmt.Fprintf(os.Stderr, "pi web panic on %s %s: %v\n%s\n", r.Method, r.URL.Path, rec, debug.Stack())
 			writeJSONError(w, http.StatusInternalServerError, "internal server error")
 		}
 	}()
@@ -369,7 +369,7 @@ func Run(ctx context.Context, rt *agent.Runtime, opts Options) error {
 	}
 
 	url := fmt.Sprintf("http://%s/?token=%s", boundHost, token)
-	fmt.Printf("pi-go listening on http://%s\n", boundHost)
+	fmt.Printf("pi listening on http://%s\n", boundHost)
 	fmt.Printf("Open: %s\n", url)
 	fmt.Printf("Workspace: %s  (session: %s)\n", filepath.ToSlash(rt.CWD()), rt.Store().ID())
 	fmt.Println("Press Ctrl+C to stop.")

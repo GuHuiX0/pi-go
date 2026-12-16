@@ -2,23 +2,20 @@
 // compaction dimming, and top-level transcript events.
 
 import {
+  copyText,
   el,
   state,
   scoped,
   showToast,
-  setComposerDraft,
 } from './state.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { openImageLightbox } from './modal.js';
 import {
   attachCardActions,
-  clearHero,
   createCard,
+  flushBoxOutput,
   groupTailReadOnlyCard,
-  hydrateBashBody,
-  hydrateToolBody,
   pinBoxBodyToBottom,
-  renderHero,
   syncAssistantThought,
   syncAssistantTruncBadge,
   syncReadOnlyGroups,
@@ -29,9 +26,7 @@ import {
 
 export {
   attachCardActions,
-  clearHero,
   createCard,
-  renderHero,
   syncAssistantThought,
   syncAssistantTruncBadge,
   syncReadOnlyGroups,
@@ -41,55 +36,35 @@ export {
 
 // --- Scroll & rAF Frame Scheduler ---
 
+const observesLayout = typeof ResizeObserver !== 'undefined';
+
 export function isNearBottom() {
   const w = el.viewport;
-  return w.scrollHeight - w.scrollTop - w.clientHeight < 64;
+  return w.scrollHeight - w.scrollTop - w.clientHeight < 16;
+}
+
+function setScrollTop(top) {
+  state.programmaticScroll = true;
+  el.viewport.scrollTop = top;
+  state.lastScrollTop = el.viewport.scrollTop;
 }
 
 export function scrollToBottom(force) {
   if (!force && !state.followTail) return;
-  const prevTop = el.viewport.scrollTop;
-  const targetTop = el.viewport.scrollHeight - el.viewport.clientHeight;
-  if (Math.abs(targetTop - prevTop) >= 1) {
-    state.programmaticScroll = true;
-    el.viewport.scrollTop = el.viewport.scrollHeight;
-  }
-  state.lastScrollTop = el.viewport.scrollTop;
+  const w = el.viewport;
+  const target = w.scrollHeight - w.clientHeight;
+  if (Math.abs(target - w.scrollTop) >= 1) setScrollTop(target);
   el.jumpBtn.classList.remove('show');
 }
 
-function flushBoxOutput(rec) {
-  const item = rec.item;
-  const refs = rec.refs;
-  const isBash = item.kind === 'bash';
-  const output = (isBash ? item.bashOutput : item.toolOutput) || '';
-  if (!isBash && item.toolName !== 'bash' && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
-    refs.autoOpened = true;
-    refs.details.open = true;
-  }
-  if (refs.details?.open) {
-    refs.body.classList.remove('is-hidden');
-    if (!refs.bodyHydrated) {
-      if (isBash) hydrateBashBody(item, refs);
-      else hydrateToolBody(item, refs);
-    }
-    if (!refs.outputPre && output) {
-      const pre = document.createElement('pre');
-      pre.className = 'box-pre' + (!isBash && item.isError ? ' err-text' : '');
-      refs.body.appendChild(pre);
-      refs.outputPre = pre;
-      if (!isBash) refs.bodyKind = 'text';
-    }
-    if (refs.outputPre) {
-      refs.outputPre.textContent = output;
-      pinBoxBodyToBottom(refs);
-    }
-  }
-}
-
 export function scheduleFrameFlush(wantScroll = true) {
-  if (wantScroll) state.pendingScroll = true;
+  // ResizeObserver follows layout changes without forcing layout per token.
+  // A fresh submit can also resume following before the next size change.
+  if (wantScroll && state.followTail && (!observesLayout || el.jumpBtn.classList.contains('show'))) {
+    state.pendingScroll = true;
+  }
   if (state.rafScheduled) return;
+  if (!state.pendingScroll && !state.dirtyAssistants.size && !state.dirtyTools.size && !state.dirtyBashes.size) return;
   state.rafScheduled = true;
   requestAnimationFrame(() => {
     state.rafScheduled = false;
@@ -107,17 +82,19 @@ export function scheduleFrameFlush(wantScroll = true) {
     }
     state.dirtyAssistants.clear();
 
-    for (const toolId of state.dirtyTools) {
-      const rec = state.items.get(toolId);
-      if (rec) flushBoxOutput(rec);
+    // Apply every output patch before measuring the first scroll height.
+    if (state.dirtyTools.size || state.dirtyBashes.size) {
+      const pins = [];
+      for (const pending of [state.dirtyTools, state.dirtyBashes]) {
+        for (const id of pending) {
+          const rec = state.items.get(id);
+          const refs = rec && flushBoxOutput(rec);
+          if (refs) pins.push(refs);
+        }
+        pending.clear();
+      }
+      for (const refs of pins) pinBoxBodyToBottom(refs);
     }
-    state.dirtyTools.clear();
-
-    for (const bashId of state.dirtyBashes) {
-      const rec = state.items.get(bashId);
-      if (rec) flushBoxOutput(rec);
-    }
-    state.dirtyBashes.clear();
 
     if (state.pendingScroll) {
       state.pendingScroll = false;
@@ -141,22 +118,49 @@ export function scheduleBashFlush(id) {
   scheduleFrameFlush(true);
 }
 
+// Match the server snapshot size. Keep up to two pages while streaming.
+const PAGE_SIZE = 120;
+
+function trimHistory() {
+  // Map insertion order is transcript order. Drop only the old prefix, leaving
+  // the live tail's DOM, folds, partial Markdown and in-flight bodies intact.
+  let group;
+  for (const [id, rec] of state.items) {
+    if (state.items.size < PAGE_SIZE) break;
+    if (expandObserver) {
+      const details = rec.refs.details || rec.node.querySelector('details');
+      if (details) expandObserver.unobserve(details);
+    }
+    if (rec.node === state.focusedNode) state.clearSearchFocus?.();
+    group = rec.node.parentElement === el.transcript ? null : rec.node.closest('details.ro-group');
+    rec.node.remove();
+    state.items.delete(id);
+    if (group && !group._refs.body.childElementCount) group.remove();
+  }
+  // Only the group straddling the cut can still be mounted.
+  if (group?.isConnected) {
+    const body = group._refs.body;
+    if (body.childElementCount === 1) group.replaceWith(body.firstElementChild);
+    else updateReadOnlyGroupSummary(group);
+  }
+  if (state.start) el.transcript.firstElementChild.remove();
+  state.start = state.total - PAGE_SIZE;
+  el.transcript.prepend(earlierButton());
+}
+
 export function addItem(item) {
   if (state.items.has(item.id)) return;
   state.total++;
-  if (state.detached || (!state.followTail && state.items.size >= 240)) {
+  if (state.detached || (!state.followTail && state.items.size >= 2 * PAGE_SIZE)) {
+    const end = state.start + state.items.size;
+    if (!state.detached) el.transcript.appendChild(newerButton(end));
+    else el.transcript.lastElementChild.firstElementChild.textContent = newerLabel(end);
     state.detached = true;
     el.jumpBtn.classList.add('show');
     return;
   }
-  if (state.items.size >= 240) {
-    const tail = allTranscriptItems().slice(-119);
-    tail.push(item);
-    mountRange(tail, state.total - tail.length, state.total);
-    scheduleFrameFlush(true);
-    return;
-  }
-  clearHero();
+  if (state.items.size >= 2 * PAGE_SIZE) trimHistory();
+  if (!state.items.size) el.viewport.classList.remove('empty-mode');
   const rec = createCard(item);
   state.items.set(item.id, rec);
   el.transcript.appendChild(rec.node);
@@ -199,11 +203,12 @@ export function setExpandAllTools(expand) {
 
   if (typeof IntersectionObserver !== 'undefined') {
     expandObserver = new IntersectionObserver(
-      (entries) => {
+      (entries, observer) => {
+        if (observer !== expandObserver) return;
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
+          if (!entry.isIntersecting || !entry.target.isConnected) continue;
           entry.target.open = true;
-          expandObserver?.unobserve(entry.target);
+          observer.unobserve(entry.target);
         }
       },
       { root: el.viewport, rootMargin: '400px 0px' }
@@ -219,7 +224,9 @@ export function setExpandAllTools(expand) {
   let idx = 0;
   const step = () => {
     const end = Math.min(idx + 8, queue.length);
-    for (; idx < end; idx++) queue[idx].open = true;
+    for (; idx < end; idx++) {
+      if (queue[idx].isConnected) queue[idx].open = true;
+    }
     if (idx < queue.length) {
       expandRafId = requestAnimationFrame(step);
     } else {
@@ -232,24 +239,7 @@ export function setExpandAllTools(expand) {
 // --- Windowed History & Compaction Styling ---
 
 export function allTranscriptItems() {
-  const out = [];
-  for (const child of el.transcript.children) {
-    if (child.classList?.contains('ro-group')) {
-      const body = child._refs?.body || child.querySelector(':scope > .ro-group-body');
-      if (body) {
-        for (const inner of body.children) {
-          const rec = state.items.get(inner.dataset?.id);
-          if (rec) out.push(rec.item);
-        }
-      }
-      continue;
-    }
-    const id = child.dataset?.id;
-    if (!id) continue;
-    const rec = state.items.get(id);
-    if (rec) out.push(rec.item);
-  }
-  return out;
+  return Array.from(state.items.values(), (rec) => rec.item);
 }
 
 export function applyCompactedStyling() {
@@ -261,13 +251,7 @@ export function applyCompactedStyling() {
       break;
     }
   }
-  if (lastCompactIdx < 0) {
-    for (const rec of state.items.values()) {
-      rec.node.classList.remove('is-compacted');
-    }
-    el.transcript.querySelectorAll('details.ro-group').forEach((g) => g.classList.remove('is-compacted'));
-    return;
-  }
+  if (lastCompactIdx < 0) return;
   const comp = all[lastCompactIdx];
   let boundaryIdx = lastCompactIdx;
   if (comp.compactFirstKeptId) {
@@ -278,39 +262,44 @@ export function applyCompactedStyling() {
       boundaryIdx = keptIdx;
     }
   }
-  const compactedIds = new Set();
-  for (let i = 0; i < boundaryIdx; i++) {
-    compactedIds.add(all[i].id);
-  }
-  for (const [id, rec] of state.items) {
-    rec.node.classList.toggle('is-compacted', compactedIds.has(id));
+  for (let i = 0; i < all.length; i++) {
+    state.items.get(all[i].id).node.classList.toggle('is-compacted', i < boundaryIdx);
   }
   el.transcript.querySelectorAll('details.ro-group').forEach((g) => updateReadOnlyGroupSummary(g));
 }
 
-let pageRequest = 0;
+let pageRequest;
+let alignAnchor;
 const positions = new Map();
+
+function captureAnchor(fromEnd = false) {
+  const top = el.viewport.getBoundingClientRect().top;
+  // Measure only top-level cards. A collapsed exploration group occupies a
+  // single row even when its individual tool cards have no layout boxes.
+  let node = fromEnd ? el.transcript.lastElementChild : el.transcript.firstElementChild;
+  for (; node; node = fromEnd ? node.previousElementSibling : node.nextElementSibling) {
+    const body = node._refs?.body;
+    const card = body ? (fromEnd ? body.lastElementChild : body.firstElementChild) : node;
+    const rec = state.items.get(card.dataset.id);
+    if (!rec) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.height && rect.bottom > top) {
+      return {
+        scroll: el.viewport.scrollTop,
+        id: rec.item.id,
+        entry: rec.item.entryId,
+        delta: rect.top - top,
+        start: state.start,
+      };
+    }
+  }
+}
 
 export function rememberPosition() {
   if (!state.sid || state.switching) return;
-  if (state.followTail && !state.detached) {
-    positions.delete(state.sid);
-    return;
-  }
-  const top = el.viewport.getBoundingClientRect().top;
-  for (const [id, { node, item }] of state.items) {
-    const rect = node.getBoundingClientRect();
-    if (rect.height && rect.bottom > top) {
-      positions.set(state.sid, {
-        scroll: el.viewport.scrollTop,
-        id,
-        entry: item.entryId,
-        delta: rect.top - top,
-        start: state.start,
-      });
-      break;
-    }
-  }
+  const pos = (!state.followTail || state.detached) && captureAnchor();
+  if (pos) positions.set(state.sid, pos);
+  else positions.delete(state.sid);
 }
 
 function restoreAnchor(pos) {
@@ -319,39 +308,52 @@ function restoreAnchor(pos) {
     [...state.items.values()].find((r) => pos.entry && r.item.entryId === pos.entry);
   if (!rec) return false;
   state.followTail = false;
-  state.programmaticScroll = true;
-  const align = () => {
-    if (!rec.node.isConnected || state.followTail) return;
-    state.programmaticScroll = true;
-    el.viewport.scrollTop =
-      pos.scroll < 2 && pos.start === state.start
-        ? 0
-        : el.viewport.scrollTop +
-          rec.node.getBoundingClientRect().top -
-          el.viewport.getBoundingClientRect().top -
-          pos.delta;
+  const node = rec.node.closest('details.ro-group') || rec.node;
+  // content-visibility reveals nearby rows over several layouts. Hold the
+  // anchor through these changes, releasing it on the next user scroll.
+  alignAnchor = () => {
+    if (!node.isConnected || state.followTail) {
+      alignAnchor = null;
+      return;
+    }
+    setScrollTop(pos.scroll < 2 && pos.start === state.start
+      ? 0
+      : el.viewport.scrollTop + node.getBoundingClientRect().top -
+        el.viewport.getBoundingClientRect().top - pos.delta);
   };
-  align();
-  requestAnimationFrame(align);
-  state.lastScrollTop = el.viewport.scrollTop;
+  alignAnchor();
   el.jumpBtn.classList.add('show');
   return true;
 }
 
-function pageButton(text, start) {
+function pageButton(text, start, newer = false) {
   const wrap = document.createElement('div');
   wrap.className = 'load-older-wrap';
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'load-older-btn';
   btn.textContent = text;
-  btn.addEventListener('click', () => loadRange({ start }));
+  btn.addEventListener('click', () => loadRange({ start }, captureAnchor(newer)));
   wrap.appendChild(btn);
   return wrap;
 }
 
+function earlierButton() {
+  return pageButton('↑ Earlier · ' + state.start, Math.max(0, state.start - PAGE_SIZE + 20));
+}
+
+function newerLabel(end) {
+  return '↓ Newer · ' + (state.total - end);
+}
+
+function newerButton(end) {
+  return pageButton(newerLabel(end), Math.max(0, end - 10), true);
+}
+
 export function mountRange(items, start, total) {
-  pageRequest++;
+  pageRequest?.abort();
+  alignAnchor = null;
+  state.clearSearchFocus?.();
   stopLazyExpand();
   state.start = start;
   state.total = total;
@@ -363,24 +365,20 @@ export function mountRange(items, start, total) {
   state.pendingScroll = false;
 
   const frag = document.createDocumentFragment();
-  if (start > 0) {
-    frag.appendChild(pageButton('↑ Earlier · ' + start, Math.max(0, start - 100)));
-  }
+  if (start > 0) frag.appendChild(earlierButton());
   for (const item of items) {
-    const rec = createCard(item);
+    // Expand only nearby bodies after mounting, even when expand-all is on.
+    const rec = createCard(item, false);
     state.items.set(item.id, rec);
     frag.appendChild(rec.node);
   }
-  if (state.detached) {
-    frag.appendChild(pageButton('↓ Newer · ' + (total - start - items.length), start + items.length - 10));
-  }
+  if (state.detached) frag.appendChild(newerButton(start + items.length));
   el.transcript.replaceChildren(frag);
   el.viewport.classList.toggle('empty-mode', items.length === 0);
-  if (!items.length) {
-    renderHero();
-  } else {
+  if (items.length) {
     syncReadOnlyGroups();
     applyCompactedStyling();
+    if (state.expandTools) setExpandAllTools(true);
   }
 }
 
@@ -400,60 +398,71 @@ export function mountSnapshot(snap) {
   scrollToBottom(true);
 }
 
-export async function loadRange(params, pos = null) {
-  const seq = ++pageRequest;
+export async function loadRange(params, pos = null, signal) {
+  if (signal?.aborted || state.switching) return;
+  pageRequest?.abort();
+  const request = pageRequest = new AbortController();
+  const abort = () => request.abort();
+  signal?.addEventListener('abort', abort);
   const sid = state.sid;
   try {
     const res = await fetch(scoped('/api/history?' + new URLSearchParams(params)), {
       credentials: 'same-origin',
+      signal: request.signal,
     });
     if (!res.ok) throw new Error('History moved. Try again.');
     const page = await res.json();
-    if (seq !== pageRequest || sid !== state.sid) return;
+    if (request.signal.aborted || sid !== state.sid) return;
+    pageRequest = null;
     // Live appends won the race; retain total and any actively streamed cards.
     if (page.total < state.total) page.total = state.total;
     page.items = page.items.map((item) => state.items.get(item.id)?.item || item);
     state.followTail = false;
     mountRange(page.items, page.start, page.total);
     if (!pos || !restoreAnchor(pos)) {
-      state.programmaticScroll = true;
-      el.viewport.scrollTop = 0;
-      state.lastScrollTop = 0;
+      setScrollTop(0);
     }
     el.jumpBtn.classList.add('show');
   } catch (err) {
-    if (seq === pageRequest) showToast(err.message);
+    if (!request.signal.aborted && sid === state.sid) showToast(err.message);
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    if (pageRequest === request) pageRequest = null;
   }
 }
 
-export async function revealItemById(id, index) {
+export async function revealItemById(id, index, signal) {
   if (!state.items.has(id)) {
-    await loadRange({ around: index });
+    await loadRange({ around: index }, null, signal);
   }
   return state.items.get(id) || null;
 }
 
 export function initTranscriptEvents() {
+  if (observesLayout) {
+    // Covers streamed text, late math/images and composer or window resizing.
+    const observer = new ResizeObserver(() => {
+      alignAnchor?.();
+      scrollToBottom(false);
+    });
+    observer.observe(el.transcript);
+    observer.observe(el.viewport);
+  }
   el.viewport.addEventListener('scroll', () => {
     const curTop = el.viewport.scrollTop;
-    el.topbar.classList.toggle('scrolled', curTop > 8);
-    const near = isNearBottom();
-    if (state.programmaticScroll) {
-      state.programmaticScroll = false;
-      state.lastScrollTop = curTop;
-      el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);
-      return;
+    // No-op and coalesced programmatic scrolls must not swallow a user's scroll.
+    if (!state.programmaticScroll || Math.abs(curTop - state.lastScrollTop) >= 1) {
+      alignAnchor = null;
+      if (!state.detached && isNearBottom()) state.followTail = true;
+      else if (curTop < state.lastScrollTop - 2) state.followTail = false;
     }
-    if (near && !state.detached) {
-      state.followTail = true;
-    } else if (curTop < state.lastScrollTop - 2) {
-      state.followTail = false;
-    }
+    state.programmaticScroll = false;
     state.lastScrollTop = curTop;
     el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);
   }, { passive: true });
 
   el.jumpBtn.addEventListener('click', () => {
+    pageRequest?.abort();
     if (state.detached) {
       positions.delete(state.sid);
       state.detached = false;
@@ -465,7 +474,25 @@ export function initTranscriptEvents() {
     scrollToBottom(true);
   });
 
-  el.transcript.addEventListener('click', (e) => {
+  el.transcript.addEventListener('click', async (e) => {
+    // A deliberate disclosure is reading intent. Don't let the resize
+    // observer move the clicked heading above the screen as its body opens.
+    const summary = e.target.closest('summary');
+    if (summary || e.target.closest('button[data-fold]')) {
+      alignAnchor = null;
+      state.followTail = false;
+      const sync = async () => {
+        const id = summary?.closest('[data-id]')?.dataset.id;
+        const loading = state.items.get(id)?.refs.loading;
+        if (loading) await loading;
+        if (!e.target.isConnected) return;
+        state.followTail = !state.detached && isNearBottom();
+        el.jumpBtn.classList.toggle('show', !state.followTail);
+      };
+      // The native toggle event hydrates the body, sometimes after the next frame.
+      if (summary) summary.parentElement.addEventListener('toggle', sync, { once: true });
+      else requestAnimationFrame(sync);
+    }
     const thumb = e.target.closest('button.img-thumb[data-lightbox-src]');
     if (thumb) {
       openImageLightbox(thumb.dataset.lightboxSrc, thumb.dataset.lightboxCap || '');
@@ -478,27 +505,15 @@ export function initTranscriptEvents() {
       fold.setAttribute('aria-expanded', String(!pre.hidden));
       return;
     }
-    const copyBtn = e.target.closest('button[data-copy]');
+    const copyBtn = e.target.closest('button[data-copy], button[data-copy-cmd]');
     if (copyBtn) {
-      const code = copyBtn.closest('.code-wrap')?.querySelector('pre code')?.textContent || '';
-      navigator.clipboard?.writeText(code).then(() => {
+      const source = copyBtn.hasAttribute('data-copy')
+        ? copyBtn.closest('.code-wrap')?.querySelector('pre code')
+        : copyBtn.closest('.cmd-block')?.querySelector('.cmd-pre');
+      if (source && await copyText(source.textContent)) {
         copyBtn.textContent = 'Copied';
         setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-      });
-      return;
-    }
-    const copyCmdBtn = e.target.closest('button[data-copy-cmd]');
-    if (copyCmdBtn) {
-      const cmd = copyCmdBtn.closest('.cmd-block')?.querySelector('.cmd-pre')?.textContent || '';
-      navigator.clipboard?.writeText(cmd).then(() => {
-        copyCmdBtn.textContent = 'Copied';
-        setTimeout(() => { copyCmdBtn.textContent = 'Copy'; }, 1200);
-      });
-      return;
-    }
-    const chip = e.target.closest('button[data-starter]');
-    if (chip) {
-      setComposerDraft(chip.dataset.starter || '');
+      }
     }
   });
 }
