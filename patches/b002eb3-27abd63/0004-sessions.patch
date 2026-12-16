@@ -1,0 +1,289 @@
+From 1aae08e7850f69a210174425e5864ec27d09b5bb Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 15 Dec 2026 22:05:19 +0800
+Subject: [PATCH 4/7] web: hide unused sessions and reclaim idle blank workers
+
+---
+ internal/session/discovery.go   |  7 ++++
+ internal/session/store.go       |  1 +
+ internal/web/handlers.go        |  2 ++
+ internal/web/hub.go             | 11 +++++--
+ internal/web/hub_test.go        | 58 +++++++++++++++++++++++++++++++++
+ internal/web/server.go          |  1 +
+ internal/web/static/composer.js |  6 ++++
+ internal/web/static/sidebar.js  |  9 +++--
+ internal/web/transcript.go      | 22 +++++++++++++
+ 9 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/internal/session/discovery.go b/internal/session/discovery.go
+index 3b1ba5490464e189d1d20272f5aab46d6d942477..ccaf76e37f87d0be1d032dd4697baf3e3e344c86 100644
+--- a/internal/session/discovery.go
++++ b/internal/session/discovery.go
+@@ -297,7 +297,10 @@ func applySummaryLine(sum *SessionSummary, raw []byte, countMessages bool) {
+ 		if e.Config != nil && e.Config.Model != "" {
+ 			sum.Model = e.Config.Model
+ 		}
++	case EntryBash, EntryCompaction:
++		sum.Empty = false
+ 	case EntryContent:
++		sum.Empty = false
+ 		if len(e.Content) == 0 || string(e.Content) == "null" {
+ 			return
+ 		}
+@@ -334,11 +337,15 @@ func summarizeSessionFile(path string, fileSize int64, modTime time.Time) Sessio
+ 	defer f.Close()
+ 
+ 	if fileSize <= sessionSummaryFullScanMaxBytes {
++		sum.Empty = true
+ 		scanner := bufio.NewScanner(f)
+ 		scanner.Buffer(make([]byte, 32*1024), maxJSONLLineBytes)
+ 		for scanner.Scan() {
+ 			applySummaryLine(&sum, scanner.Bytes(), true)
+ 		}
++		if scanner.Err() != nil || sum.CWD == "" {
++			sum.Empty = false
++		}
+ 		return sum
+ 	}
+ 
+diff --git a/internal/session/store.go b/internal/session/store.go
+index dcf2937789596cac2b9e1d78b7a2556cc3a0f381..7fad30293c425b0e0da8ca2de371f05562898aba 100644
+--- a/internal/session/store.go
++++ b/internal/session/store.go
+@@ -108,6 +108,7 @@ type Entry struct {
+ 
+ // SessionSummary provides metadata for listing, searching, and managing saved sessions.
+ type SessionSummary struct {
++	Empty        bool // confirmed header/config-only file, never inferred from a sampled count
+ 	ID           string
+ 	Path         string
+ 	CWD          string
+diff --git a/internal/web/handlers.go b/internal/web/handlers.go
+index 9d9ff7437167fa9a59e962d937e104e0e0f2b950..feeddc874a06b5c15e518f267f0862c7c7f24e83 100644
+--- a/internal/web/handlers.go
++++ b/internal/web/handlers.go
+@@ -197,6 +197,7 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
+ 		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
+ 	}
+ 	return SessionSummaryDTO{
++		Empty:        item.Empty,
+ 		ID:           item.ID,
+ 		Path:         item.Path,
+ 		Title:        item.Title,
+@@ -362,6 +363,7 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
+ 	s.mu.Lock()
+ 	s.historyGen++
+ 	s.transcript = next
++	s.hub.signal()
+ 	s.activeMetaID = metaID
+ 	s.activeMeta = meta
+ 	snap := s.buildSnapshotLocked()
+diff --git a/internal/web/hub.go b/internal/web/hub.go
+index ffc882a7c7c6cd77a709872178576987cb922a07..995a565a3630f9d70cb44265f5090a6167c8eb7e 100644
+--- a/internal/web/hub.go
++++ b/internal/web/hub.go
+@@ -79,6 +79,8 @@ func (h *sessionHub) remove(w *Server) {
+ }
+ 
+ type jobDTO struct {
++	Empty       bool   `json:"empty"`
++	Preview     string `json:"preview,omitempty"`
+ 	ID          string `json:"id"`
+ 	Status      string `json:"status"`
+ 	Title       string `json:"title,omitempty"`
+@@ -101,7 +103,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+ 				started = v.runStartedAt.UnixMilli()
+ 			}
+ 		}
++		preview, empty := v.transcript.sidebarPreview()
+ 		out = append(out, jobDTO{
++			Empty:       empty && !v.running,
++			Preview:     preview,
+ 			ID:          st.ID(),
+ 			Status:      status,
+ 			Title:       v.activeMeta.Title,
+@@ -166,8 +171,10 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
+ 			}
+ 			v.mu.Lock()
+ 			idle := !v.running && !v.switching && v.inflight == 0 && len(v.broker.subs) == 0
+-			persisted := v.rt.Store().FilePath() != "" && v.rt.Stats().EntryCount > 0
+-			if idle && persisted {
++			// A never-used worker has no history to lose. Reclaim it, too,
++			// so repeated New clicks cannot exhaust all hidden slots.
++			_, empty := v.transcript.sidebarPreview()
++			if idle && (v.rt.Store().FilePath() != "" || empty) {
+ 				v.retired = true
+ 				victim = v
+ 			}
+diff --git a/internal/web/hub_test.go b/internal/web/hub_test.go
+index 1fce02f9dd46fdedce9e0d9705ea5d82283dda5a..60fd57c5b8b49feb510c3fe18764039a0b4175d8 100644
+--- a/internal/web/hub_test.go
++++ b/internal/web/hub_test.go
+@@ -167,3 +167,61 @@ func TestSessionHubConcurrentRunsSwitchForkAndDelete(t *testing.T) {
+ 		t.Fatalf("expected 200 deleting idle child session, got %d", code)
+ 	}
+ }
++
++func TestEmptyWorkersDoNotExhaustSlots(t *testing.T) {
++	dir := t.TempDir()
++	st := session.NewMemory(dir)
++	s := NewServer(agent.NewRuntime(agent.Config{CWD: dir, Store: st, NoSession: true}), "test", "", nil)
++	defer s.Stop()
++	cur := s
++	for i := 0; i < maxResidentSessions+4; i++ {
++		var err error
++		cur, _, err = cur.selectWorker(activationRequest{Action: "new"})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	cur.transcript.appendNotice("Help", false)
++	rec := httptest.NewRecorder()
++	s.handleJobs(rec, httptest.NewRequest("GET", "/api/jobs", nil))
++	var jobs []jobDTO
++	if err := json.Unmarshal(rec.Body.Bytes(), &jobs); err != nil || len(jobs) != maxResidentSessions {
++		t.Fatalf("jobs: %v %v", jobs, err)
++	}
++	for _, job := range jobs {
++		if !job.Empty {
++			t.Errorf("unused worker marked nonempty: %+v", job)
++		}
++	}
++	cur.transcript.startBash("pwd", false)
++	if preview, empty := cur.transcript.sidebarPreview(); empty || preview != "!pwd" {
++		t.Errorf("lost shell-only session: %q %v", preview, empty)
++	}
++}
++
++func TestEmptySavedSessionSummary(t *testing.T) {
++	dir := t.TempDir()
++	st, err := session.New(dir, dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check := func(want bool) {
++		t.Helper()
++		list, err := session.ListSessions(dir, dir)
++		if err != nil || len(list) != 1 || summaryToDTO(list[0], st.ID()).Empty != want {
++			t.Fatalf("want empty=%v, got %+v, %v", want, list, err)
++		}
++	}
++	if _, err := st.AppendConfig("demo", ""); err != nil {
++		t.Fatal(err)
++	}
++	check(true)
++	if _, err := st.AppendBash(session.BashRecord{Command: "pwd"}); err != nil {
++		t.Fatal(err)
++	}
++	check(false)
++	if _, err := st.UndoLastTurn(); err != nil {
++		t.Fatal(err)
++	}
++	check(true)
++}
+diff --git a/internal/web/server.go b/internal/web/server.go
+index 21249b81acba51fa21b2617c62e0c289322dd97f..84f856a4d632d85da74fc04716fa5bef17aaa108 100644
+--- a/internal/web/server.go
++++ b/internal/web/server.go
+@@ -108,6 +108,7 @@ type SnapshotDTO struct {
+ 
+ // SessionSummaryDTO describes a saved session for the WebUI sessions sidebar.
+ type SessionSummaryDTO struct {
++	Empty        bool   `json:"empty,omitempty"`
+ 	ID           string `json:"id"`
+ 	Path         string `json:"path"`
+ 	Title        string `json:"title,omitempty"`
+diff --git a/internal/web/static/composer.js b/internal/web/static/composer.js
+index 734442044a9ca753a14a716ea189714d86c16132..0ee08a1ff58db28aa006f732e6e4c3fd66a81b59 100644
+--- a/internal/web/static/composer.js
++++ b/internal/web/static/composer.js
+@@ -226,6 +226,12 @@ function updateAC() {
+ 
+ const drafts = new Map();
+ 
++// A draft is only visible in the tab that owns it.
++export function draftPreview(id) {
++  const d = drafts.get(id);
++  return d?.text.trim().slice(0, 80) || (d?.images.length ? 'Image attachment' : '');
++}
++
+ export function saveDraft() {
+   if (!state.sid || state.switching) return;
+   drafts.set(state.sid, {
+diff --git a/internal/web/static/sidebar.js b/internal/web/static/sidebar.js
+index e32e0e5b3e92f013642df4ada9a552a265ecff3b..b13079c9ba53b3e2ddc130a3dbc353a90b93175e 100644
+--- a/internal/web/static/sidebar.js
++++ b/internal/web/static/sidebar.js
+@@ -14,6 +14,7 @@ import {
+   showToast,
+ } from './state.js';
+ import { escHtml } from './markdown.js';
++import { draftPreview } from './composer.js';
+ import { openModal } from './modal.js';
+ import { focusEntryById } from './find.js';
+ 
+@@ -335,7 +336,7 @@ export function triggerSidebarSearch() {
+       if (!res.ok || seq !== state.sbSearchSeq) return;
+       const data = await res.json();
+       if (seq !== state.sbSearchSeq) return;
+-      state.sbSearchResults = data.results || [];
++      state.sbSearchResults = (data.results || []).filter((hit) => !hit.session.empty);
+       renderSidebarList();
+     } catch (_) {}
+   }, 220);
+@@ -376,14 +377,18 @@ export async function maybeLoadSessions() {
+     const rows = new Map((sessionsRes.sessions || []).map((s) => [s.id, { ...s, current: s.id === sid }]));
+     for (const j of jobsRes) {
+       const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
++      // Keep unsent drafts reachable when switching away from a blank chat.
++      const draft = j.empty && j.id !== sid && draftPreview(j.id);
+       rows.set(j.id, {
+         ...old,
+         ...j,
+         title: old.title || j.title,
++        empty: j.empty && !draft,
++        preview: draft ? 'Draft · ' + draft : old.preview || j.preview,
+         current: j.id === sid,
+       });
+     }
+-    state.sessions = [...rows.values()].sort(
++    state.sessions = [...rows.values()].filter((s) => !s.empty).sort(
+       (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
+     );
+     state.sessionsLoaded = true;
+diff --git a/internal/web/transcript.go b/internal/web/transcript.go
+index 214291e0b087f0c762084e63e70ed191de4ef001..4f2b4ea3023fa62b5748d908ff9fe9730421ce9f 100644
+--- a/internal/web/transcript.go
++++ b/internal/web/transcript.go
+@@ -154,6 +154,28 @@ func (t *webTranscript) reset() {
+ 	t.pendingToolIndices = nil
+ }
+ 
++// sidebarPreview ignores transient notices such as /help. An image or
++// shell command counts as a conversation even without any prompt text.
++func (t *webTranscript) sidebarPreview() (preview string, empty bool) {
++	for i := range t.items {
++		it := &t.items[i].item
++		switch it.Kind {
++		case "notice":
++			continue
++		case "bash":
++			return "!" + shortPreview(it.BashCmd), false
++		case "user":
++			if it.Text == "" && len(it.ImageRefs) > 0 {
++				return "Image attachment", false
++			}
++			return shortPreview(it.Text), false
++		default:
++			return "", false
++		}
++	}
++	return "", true
++}
++
+ func (t *webTranscript) snapshot() []ViewItem {
+ 	return t.page(max(0, len(t.items)-historyWindow), historyWindow)
+ }
+-- 
+2.56.1
+

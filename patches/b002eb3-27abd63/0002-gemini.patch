@@ -1,0 +1,150 @@
+From 80d1457cc10ffd136c4f0b93dc225ea0a73d9a01 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 15 Dec 2026 22:04:00 +0800
+Subject: [PATCH 2/7] llm: require a completed Gemini turn before running tools
+ or saving a summary
+
+---
+ internal/agent/stream_test.go | 79 +++++++++++++++++++++++++++++++++++
+ internal/llm/gemini.go        | 25 +++++++++++
+ 2 files changed, 104 insertions(+)
+ create mode 100644 internal/agent/stream_test.go
+
+diff --git a/internal/agent/stream_test.go b/internal/agent/stream_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..35081d79547a0dd55de59140814733f672e6a6d9
+--- /dev/null
++++ b/internal/agent/stream_test.go
+@@ -0,0 +1,79 @@
++package agent
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"pi-go/internal/llm"
++	"pi-go/internal/session"
++	"pi-go/internal/tool"
++)
++
++func TestToolExecutionRequiresCompleteStream(t *testing.T) {
++	for _, tc := range []struct {
++		mode, marker string
++		wantTool     bool
++	}{
++		{"eof", "", false},
++		{"max-tokens", `,"finishReason":"MAX_TOKENS"`, false},
++		{"malformed", `,"finishReason":"MALFORMED_FUNCTION_CALL"`, false},
++		{"stop", `,"finishReason":"STOP"`, true},
++	} {
++		t.Run(tc.mode, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				fmt.Fprintf(w, "data: "+`{"candidates":[{"content":{"role":"model","parts":[{"text":"visible prefix"},{"functionCall":{"name":"write","args":{"path":"answer.txt","content":"edited"}}}]}%s}]}`+"\n\n", tc.marker)
++			}))
++			defer server.Close()
++			d := t.TempDir()
++			stream, err := llm.NewStreamFunc(t.Context(), "local-test", server.URL)
++			if err != nil {
++				t.Fatal(err)
++			}
++			rt := NewRuntime(Config{Store: session.NewMemory(d), CWD: d, Stream: stream, MaxTurns: 1, ShellEnv: &tool.ShellEnv{}})
++			err = rt.Prompt(t.Context(), "test", nil)
++			data, _ := os.ReadFile(filepath.Join(d, "answer.txt"))
++			if err == nil || errors.Is(err, ErrMaxTurnsReached) != tc.wantTool {
++				t.Fatalf("unexpected turn result: %v", err)
++			}
++			if !tc.wantTool {
++				entries := rt.Store().Entries()
++				if len(entries) != 2 || llm.ContentText(entries[1].Content) != "visible prefix" || len(llm.ContentFunctionCalls(entries[1].Content)) != 0 {
++					t.Fatalf("wanted only user and partial reply, got %+v", entries)
++				}
++			}
++			if (string(data) == "edited") != tc.wantTool {
++				t.Errorf("executed tool=%t, want %t", len(data) > 0, tc.wantTool)
++			}
++		})
++	}
++}
++
++func TestIncompleteStreamCannotCommitSummary(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial…"}]}}]}`+"\n\n")
++	}))
++	defer server.Close()
++	d := t.TempDir()
++	stream, err := llm.NewStreamFunc(t.Context(), "local-test", server.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	st := session.NewMemory(d)
++	for _, txt := range []string{"First important fact", "Second turn"} {
++		if _, err := st.AppendContent(llm.UserContent(txt), "", "", nil); err != nil {
++			t.Fatal(err)
++		}
++	}
++	rt := NewRuntime(Config{Store: st, CWD: d, Stream: stream, ShellEnv: &tool.ShellEnv{}})
++	_, err = rt.Compact(t.Context(), "", nil)
++	if err == nil || st.BuildContext().HasCompaction {
++		t.Errorf("incomplete summary accepted, err=%v, next context=%q", err, llm.ContentText(st.BuildAPIContents()[0]))
++	}
++}
+diff --git a/internal/llm/gemini.go b/internal/llm/gemini.go
+index 82a7e457e5f0be0fabb8177307ab4a368c667f45..a4b0e7f3e8f1e2aa92b7e0df15b56984b9bcb710 100644
+--- a/internal/llm/gemini.go
++++ b/internal/llm/gemini.go
+@@ -197,6 +197,7 @@ func collectOnce(
+ 				res.StopReason = "aborted"
+ 				return res, emitted, context.Cause(ctx)
+ 			}
++			res.StopReason = "error"
+ 			return res, emitted, err
+ 		}
+ 		if chunk == nil {
+@@ -221,6 +222,9 @@ func collectOnce(
+ 			continue
+ 		}
+ 		cand := chunk.Candidates[0]
++		if cand == nil {
++			continue
++		}
+ 		if cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
+ 			res.StopReason = normalizeFinishReason(cand.FinishReason)
+ 		}
+@@ -265,6 +269,27 @@ func collectOnce(
+ 	if !emitted {
+ 		return res, false, fmt.Errorf("model returned no output (finish reason %q)", res.StopReason)
+ 	}
++	// EOF alone does not establish that the provider finished generating the
++	// turn. Returning an error lets the agent preserve text but discard calls.
++	switch res.StopReason {
++	case "stop":
++		for _, call := range ContentFunctionCalls(res.Content) {
++			if (call.WillContinue != nil && *call.WillContinue) || len(call.PartialArgs) != 0 {
++				res.StopReason = "error"
++				return res, emitted, errors.New("model returned an incomplete tool call")
++			}
++		}
++	case "length":
++		// Keep the existing truncation badge for text-only answers.
++		if len(ContentFunctionCalls(res.Content)) != 0 {
++			return res, emitted, errors.New("model hit the token limit during a tool turn; no calls executed")
++		}
++	case "":
++		res.StopReason = "error"
++		return res, emitted, errors.New("model stream ended without a finish reason")
++	default:
++		return res, emitted, fmt.Errorf("model stopped unexpectedly (finish reason %q)", res.StopReason)
++	}
+ 	return res, emitted, nil
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,670 @@
+From 3d365a8a3ca3f7b8ce38765c41add7a08ef2c51c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 15 Dec 2026 22:10:24 +0800
+Subject: [PATCH 5/7] web: browse working directories and start sessions with
+ isolated tools and storage
+
+---
+ internal/agent/agent.go            |  5 +-
+ internal/tool/directory_test.go    | 35 ++++++++++++
+ internal/tool/tool.go              | 22 ++++++++
+ internal/web/directories.go        | 67 ++++++++++++++++++++++
+ internal/web/directories_test.go   | 90 ++++++++++++++++++++++++++++++
+ internal/web/handlers.go           |  8 ++-
+ internal/web/hub.go                | 23 +++++++-
+ internal/web/server.go             |  6 +-
+ internal/web/static/app.css        | 48 ++++++++++++++++
+ internal/web/static/app.js         |  3 +
+ internal/web/static/directories.js | 80 ++++++++++++++++++++++++++
+ internal/web/static/index.html     | 24 +++++++-
+ internal/web/static/sidebar.js     |  5 +-
+ 13 files changed, 407 insertions(+), 9 deletions(-)
+ create mode 100644 internal/tool/directory_test.go
+ create mode 100644 internal/web/directories.go
+ create mode 100644 internal/web/directories_test.go
+ create mode 100644 internal/web/static/directories.js
+
+diff --git a/internal/agent/agent.go b/internal/agent/agent.go
+index 8eebc118d623e45025c5176a54487fee104e1d43..f1fa0eb15baf2372b0b2e43cbd705c9b20e4654d 100644
+--- a/internal/agent/agent.go
++++ b/internal/agent/agent.go
+@@ -322,8 +322,9 @@ func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
+ 		Hooks:              r.hooks,
+ 		NoSession:          store.FilePath() == "",
+ 	}
+-	if cfg.CWD == r.cwd {
+-		cfg.Tools = r.tools
++	cfg.Tools = r.tools
++	if cfg.CWD != r.cwd {
++		cfg.Tools = r.tools.ForDirectory(cfg.CWD)
+ 	}
+ 	r.mu.RUnlock()
+ 
+diff --git a/internal/tool/directory_test.go b/internal/tool/directory_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31fb0e5071d93d463264f00df2ccf6803432ebd
+--- /dev/null
++++ b/internal/tool/directory_test.go
+@@ -0,0 +1,35 @@
++package tool
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestForDirectory(t *testing.T) {
++	base, other := t.TempDir(), t.TempDir()
++	original := DefaultRegistry(base, "")
++	child := original.ForDirectory(other)
++	for _, r := range []*Registry{original, child} {
++		if _, err := r.Execute(t.Context(), "write", []byte(`{"path":"note","content":"before"}`), nil); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := child.Execute(t.Context(), "edit", []byte(`{"path":"note","oldText":"before","newText":"after"}`), nil); err != nil {
++		t.Fatal(err)
++	}
++	for r, want := range map[*Registry]string{original: "before", child: "after"} {
++		got, err := r.Execute(t.Context(), "read", []byte(`{"path":"note"}`), nil)
++		if err != nil || !strings.Contains(got.Output, want) {
++			t.Errorf("read = %q, %v, want %q", got.Output, err, want)
++		}
++	}
++	if data, err := os.ReadFile(filepath.Join(other, "note")); err != nil || string(data) != "after" {
++		t.Fatalf("unexpected file: %q, %v", data, err)
++	}
++	bash, _ := child.Get("bash")
++	if bash.(*BashTool).cwd != other {
++		t.Fatal("bash still bound to previous workspace")
++	}
++}
+diff --git a/internal/tool/tool.go b/internal/tool/tool.go
+index 6209b2b8cd8f4aae54381965685009b2af7f78b6..e2d8c649fbacd574ea1fdb2875d510eaabcea19e 100644
+--- a/internal/tool/tool.go
++++ b/internal/tool/tool.go
+@@ -79,6 +79,28 @@ func DefaultRegistry(cwd string, shellPath string) *Registry {
+ 	return reg
+ }
+ 
++// ForDirectory rebinds only built-in tools. Keep the registry's custom tools,
++// shell resolution and shared file locks across concurrent workspaces.
++func (r *Registry) ForDirectory(cwd string) *Registry {
++	reg := NewRegistry()
++	for _, t := range r.All() {
++		switch v := t.(type) {
++		case *ReadTool:
++			t = NewReadTool(cwd)
++		case *WriteTool:
++			t = NewWriteTool(cwd, v.locker)
++		case *EditTool:
++			t = NewEditTool(cwd, v.locker)
++		case *BashTool:
++			bash := *v
++			bash.cwd = cwd
++			t = &bash
++		}
++		reg.Register(t)
++	}
++	return reg
++}
++
+ // Register adds or replaces a tool by name.
+ func (r *Registry) Register(t Tool) {
+ 	r.mu.Lock()
+diff --git a/internal/web/directories.go b/internal/web/directories.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..41d5153417db3d047ae9bca4bcc6a1fb6df71ecb
+--- /dev/null
++++ b/internal/web/directories.go
+@@ -0,0 +1,67 @@
++package web
++
++import (
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// Resolve against the requesting session, never the process's working directory.
++func resolveDirectory(base, path string) (string, error) {
++	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
++		home, err := os.UserHomeDir()
++		if err != nil {
++			return "", err
++		}
++		path = filepath.Join(home, path[min(2, len(path)):])
++	}
++	if !filepath.IsAbs(path) {
++		path = filepath.Join(base, path)
++	}
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		return "", err
++	}
++	info, err := os.Stat(abs)
++	if err != nil {
++		return "", err
++	}
++	if !info.IsDir() {
++		return "", fmt.Errorf("%s is not a directory", abs)
++	}
++	return abs, nil
++}
++
++func (s *Server) handleDirectories(w http.ResponseWriter, r *http.Request) {
++	path, err := resolveDirectory(s.rt.CWD(), r.URL.Query().Get("path"))
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	entries, err := os.ReadDir(path)
++	if err != nil {
++		writeJSONError(w, http.StatusBadRequest, err.Error())
++		return
++	}
++	names := make([]string, 0)
++	for _, entry := range entries {
++		if r.Context().Err() != nil {
++			return
++		}
++		isDir := entry.IsDir()
++		if entry.Type()&os.ModeSymlink != 0 {
++			target, err := os.Stat(filepath.Join(path, entry.Name()))
++			isDir = err == nil && target.IsDir()
++		}
++		if isDir {
++			names = append(names, entry.Name())
++		}
++	}
++	writeJSON(w, http.StatusOK, map[string]any{
++		"path":        filepath.ToSlash(path),
++		"parent":      filepath.ToSlash(filepath.Dir(path)),
++		"directories": names,
++	})
++}
+diff --git a/internal/web/directories_test.go b/internal/web/directories_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..829c347b95daef5f3e30bc0481ae35b9737bc477
+--- /dev/null
++++ b/internal/web/directories_test.go
+@@ -0,0 +1,90 @@
++package web
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"pi-go/internal/agent"
++	"pi-go/internal/session"
++)
++
++func TestDirectoryPicker(t *testing.T) {
++	base := t.TempDir()
++	name := "项目 with spaces"
++	sub := filepath.Join(base, name)
++	if err := os.Mkdir(sub, 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	s := NewServer(agent.NewRuntime(agent.Config{
++		CWD: base, Store: session.NewMemory(base), NoSession: true,
++	}), "test", "", nil)
++	defer s.Stop()
++
++	rec := httptest.NewRecorder()
++	req := httptest.NewRequest("GET", "/api/directories?path=.", nil)
++	req.Header.Set("Authorization", "Bearer test")
++	s.ServeHTTP(rec, req)
++	var result struct {
++		Path        string
++		Directories []string
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 ||
++		result.Path != filepath.ToSlash(base) || len(result.Directories) != 1 || result.Directories[0] != name {
++		t.Fatalf("directory listing: %d %s", rec.Code, rec.Body)
++	}
++
++	for _, request := range []activationRequest{
++		{Action: "new", CWD: "file"}, {Action: "new", CWD: "missing"}, {Action: "fork", CWD: sub},
++	} {
++		if _, _, err := s.selectWorker(request); err == nil || len(s.hub.list()) != 1 {
++			t.Fatalf("invalid activation accepted: %+v", request)
++		}
++	}
++	child, _, err := s.selectWorker(activationRequest{Action: "new", CWD: name})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if child.rt.CWD() != sub || child.rt.Store().FilePath() != "" || s.rt.CWD() != base || child.fileCache == s.fileCache {
++		t.Fatal("expected a separate ephemeral workspace without changing the original")
++	}
++}
++
++func TestDirectorySessionStorage(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	t.Setenv("USERPROFILE", home)
++	base := t.TempDir()
++	for _, override := range []string{"", t.TempDir()} {
++		store, err := session.New(base, override)
++		if err != nil {
++			t.Fatal(err)
++		}
++		s := NewServer(agent.NewRuntime(agent.Config{
++			CWD: base, SessionDir: override, Store: store,
++		}), "test", "", nil)
++		defer s.Stop()
++		child, _, err := s.selectWorker(activationRequest{Action: "new", CWD: "~"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		next, _, err := child.selectWorker(activationRequest{Action: "new"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		want, err := session.ResolveSessionDir(home, override)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, v := range []*Server{child, next} {
++			if v.rt.CWD() != home || filepath.Dir(v.rt.Store().FilePath()) != want || v.effectiveSessionDir() != want {
++				t.Errorf("cwd=%q session=%q, expected directory %q", v.rt.CWD(), v.rt.Store().FilePath(), want)
++			}
++		}
++	}
++}
+diff --git a/internal/web/handlers.go b/internal/web/handlers.go
+index feeddc874a06b5c15e518f267f0862c7c7f24e83..f9c31cf72a8a81bb1b9404665d835e755a4c59fe 100644
+--- a/internal/web/handlers.go
++++ b/internal/web/handlers.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -197,6 +198,7 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
+ 		createdAt = item.CreatedAt.Local().Format("2006-01-02 15:04")
+ 	}
+ 	return SessionSummaryDTO{
++		CWD:          filepath.ToSlash(item.CWD),
+ 		Empty:        item.Empty,
+ 		ID:           item.ID,
+ 		Path:         item.Path,
+@@ -287,7 +289,11 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	meta, err := session.UpdateSessionMeta(s.rt.CWD(), s.effectiveSessionDir(), id, req.Title, req.Pinned)
++	owner := s
++	if target := s.hub.find(id); target != nil {
++		owner = target
++	}
++	meta, err := session.UpdateSessionMeta(owner.rt.CWD(), owner.effectiveSessionDir(), id, req.Title, req.Pinned)
+ 	if err != nil {
+ 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+ 		return
+diff --git a/internal/web/hub.go b/internal/web/hub.go
+index 995a565a3630f9d70cb44265f5090a6167c8eb7e..9f6d1eab91e44843b2e7a6e98e396f752f46f68a 100644
+--- a/internal/web/hub.go
++++ b/internal/web/hub.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"os"
++	"path/filepath"
+ 	"sync"
+ 
+ 	"pi-go/internal/app"
+@@ -79,6 +80,7 @@ func (h *sessionHub) remove(w *Server) {
+ }
+ 
+ type jobDTO struct {
++	CWD         string `json:"cwd"`
+ 	Empty       bool   `json:"empty"`
+ 	Preview     string `json:"preview,omitempty"`
+ 	ID          string `json:"id"`
+@@ -105,6 +107,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		preview, empty := v.transcript.sidebarPreview()
+ 		out = append(out, jobDTO{
++			CWD:         filepath.ToSlash(v.rt.CWD()),
+ 			Empty:       empty && !v.running,
+ 			Preview:     preview,
+ 			ID:          st.ID(),
+@@ -120,6 +123,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ type activationRequest struct {
++	CWD     string `json:"cwd"`
+ 	Action  string `json:"action"`
+ 	Ref     string `json:"ref"`
+ 	EntryID string `json:"entryId"`
+@@ -156,6 +160,19 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
+ 	h := s.hub
+ 	dir := s.effectiveSessionDir()
+ 	cwd := s.rt.CWD()
++	if a.CWD != "" {
++		if a.Action != "new" {
++			return nil, "", errors.New("a working directory can only be selected for a new session")
++		}
++		var err error
++		cwd, err = resolveDirectory(cwd, a.CWD)
++		if err != nil {
++			return nil, "", err
++		}
++		// Only a CLI override is shared. Never reuse a previous worker's
++		// resolved default (it contains that workspace's directory hash).
++		dir = h.root.rt.SessionDir()
++	}
+ 
+ 	if a.Action == "open" {
+ 		if existing := h.find(a.Ref); existing != nil {
+@@ -275,7 +292,11 @@ func (s *Server) deleteWorker(w http.ResponseWriter, _ *http.Request, id string)
+ 		}
+ 	}
+ 	if needDiskDelete {
+-		if _, err := session.DeleteSession(s.rt.CWD(), s.effectiveSessionDir(), id); err != nil {
++		owner := s
++		if target != nil {
++			owner = target
++		}
++		if _, err := session.DeleteSession(owner.rt.CWD(), owner.effectiveSessionDir(), id); err != nil {
+ 			writeJSONError(w, http.StatusConflict, err.Error())
+ 			return
+ 		}
+diff --git a/internal/web/server.go b/internal/web/server.go
+index 84f856a4d632d85da74fc04716fa5bef17aaa108..87d5d70c91895acdc38dac9cf59910977150869c 100644
+--- a/internal/web/server.go
++++ b/internal/web/server.go
+@@ -108,6 +108,7 @@ type SnapshotDTO struct {
+ 
+ // SessionSummaryDTO describes a saved session for the WebUI sessions sidebar.
+ type SessionSummaryDTO struct {
++	CWD          string `json:"cwd,omitempty"`
+ 	Empty        bool   `json:"empty,omitempty"`
+ 	ID           string `json:"id"`
+ 	Path         string `json:"path"`
+@@ -238,6 +239,7 @@ func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub
+ 	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
+ 	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
+ 	mux.HandleFunc("POST /api/config", s.withAPIAuth(s.handleConfig))
++	mux.HandleFunc("GET /api/directories", s.withAPIAuth(s.handleDirectories))
+ 	mux.HandleFunc("GET /api/files", s.withAPIAuth(s.handleFiles))
+ 	mux.HandleFunc("GET /api/blobs/{sha256}", s.withAPIAuth(s.handleBlob))
+ 	s.mux = mux
+@@ -664,8 +666,8 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	var data []byte
+-	if s.rt.Store().FilePath() != "" {
+-		if diskData, err := session.ReadBlob(s.rt.CWD(), s.effectiveSessionDir(), hash); err == nil {
++	if path := s.rt.Store().FilePath(); path != "" {
++		if diskData, err := session.ReadBlob(s.rt.CWD(), filepath.Dir(path), hash); err == nil {
+ 			data = diskData
+ 		}
+ 	}
+diff --git a/internal/web/static/app.css b/internal/web/static/app.css
+index 7e6b21f21a11119976906b36d7d348811c4a7df6..905223a713c1870a755eeb67d5e02a3f91610dd6 100644
+--- a/internal/web/static/app.css
++++ b/internal/web/static/app.css
+@@ -1791,3 +1791,51 @@ button.search-group-head { width: 100%; }
+     animation: none !important;
+   }
+ }
++
++/* Per-session directory picker */
++.cwd-btn, .sb-cwd, #cwdFolders button {
++  background: transparent;
++  border: 0;
++  border-radius: 6px;
++  padding: 4px 6px;
++  text-align: left;
++  min-width: 0;
++  cursor: pointer;
++}
++.cwd-btn, #cwdFolders button { display: flex; align-items: center; gap: 7px; }
++.cwd-btn svg, #cwdFolders svg {
++  flex: none;
++  fill: none;
++  stroke: var(--text-secondary);
++  stroke-width: 1.7;
++  stroke-linecap: round;
++  stroke-linejoin: round;
++}
++.cwd-btn:hover, .sb-cwd:hover, #cwdFolders button:hover { background: var(--surface-hover); }
++#cwdDialog {
++  width: min(488px, 94vw);
++  padding: 20px;
++  color: var(--text);
++  background: var(--surface);
++  border: 1px solid var(--border-strong);
++  border-radius: 14px;
++  box-shadow: var(--shadow-pop);
++}
++#cwdDialog::backdrop { background: rgba(0, 0, 0, 0.55); }
++#cwdDialog .modal-body { margin: 5px 0 14px; }
++#cwdBrowse { display: flex; gap: 6px; margin-bottom: 10px; }
++#cwdPath { min-width: 0; }
++#cwdUp:disabled { opacity: .45; cursor: default; }
++#cwdFolders {
++  height: min(34vh, 280px);
++  overflow-y: auto;
++  padding: 6px;
++  margin-bottom: 16px;
++  color: var(--text-secondary);
++  border: 1px solid var(--border);
++  border-radius: 8px;
++  font-size: 13px;
++}
++#cwdFolders button { width: 100%; padding: 8px; color: var(--text); overflow-wrap: anywhere; }
++#cwdError { color: var(--red); font-size: 13px; overflow-wrap: anywhere; }
++#cwdError:empty { display: none; }
+diff --git a/internal/web/static/app.js b/internal/web/static/app.js
+index 4e026af30ce655fa1ece013facb9c1d82f53f499..7fccbadb5fd0365eb757954a7c10ba23eca47811 100644
+--- a/internal/web/static/app.js
++++ b/internal/web/static/app.js
+@@ -14,6 +14,7 @@ import {
+   syncSelectValue,
+   updateSendBtn,
+ } from './state.js';
++import { initDirectoryPicker } from './directories.js';
+ import { escHtml, flushIncrementalMarkdown } from './markdown.js';
+ import { closeLightbox, closeModal, initModal, openModal } from './modal.js';
+ import {
+@@ -78,6 +79,7 @@ function applyStats(st) {
+   if (!st) return;
+   state.stats = st;
+   el.tbRepo.textContent = st.title || repoName(st.cwd);
++  document.getElementById('chooseCwd').title = 'Choose working directory · ' + st.cwd;
+   el.tbRepo.title = st.title ? `${st.title} · ${st.cwd}` : (st.cwd || '');
+   el.tbSess.textContent = st.ephemeral
+     ? 'ephemeral'
+@@ -538,6 +540,7 @@ initFind();
+ initComposerEvents();
+ initComposerResizeObserver();
+ initControls();
++initDirectoryPicker();
+ 
+ state.reconnect = connectSSE;
+ state.selectSession = (id, extra = '') => {
+diff --git a/internal/web/static/directories.js b/internal/web/static/directories.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaf7a760830353d93ec27962bbf3bc8b1f03af42
+--- /dev/null
++++ b/internal/web/static/directories.js
+@@ -0,0 +1,80 @@
++// Browsers do not expose native absolute paths from a file input. Browse
++// directories on the machine running pi, scoped to the active session.
++import { apiMethod, apiPost, el, state } from './state.js';
++
++export function initDirectoryPicker() {
++  const dialog = document.getElementById('cwdDialog');
++  const input = document.getElementById('cwdPath');
++  const folders = document.getElementById('cwdFolders');
++  const error = document.getElementById('cwdError');
++  const up = document.getElementById('cwdUp');
++  const use = document.getElementById('cwdUse');
++  const trigger = document.getElementById('chooseCwd');
++  let seq = 0;
++
++  async function browse(path) {
++    const request = ++seq;
++    input.value = path;
++    error.textContent = '';
++    up.disabled = true;
++    folders.textContent = 'Loading folders…';
++    try {
++      const data = await apiMethod('GET', '/api/directories?path=' + encodeURIComponent(path));
++      if (request !== seq) return;
++      input.value = data.path;
++      input.scrollLeft = input.scrollWidth;
++      up.disabled = data.path === data.parent;
++      up.onclick = () => browse(data.parent);
++      const frag = document.createDocumentFragment();
++      for (const name of data.directories) {
++        const row = document.createElement('button');
++        row.type = 'button';
++        row.append(trigger.querySelector('svg').cloneNode(true), document.createTextNode(name));
++        row.onclick = () => browse(data.path.replace(/\/$/, '') + '/' + name);
++        frag.appendChild(row);
++      }
++      folders.replaceChildren(frag);
++      folders.scrollTop = 0;
++      if (!folders.children.length) folders.textContent = 'No subdirectories';
++    } catch (err) {
++      if (request !== seq) return;
++      error.textContent = err.message;
++      folders.replaceChildren();
++    }
++  }
++
++  function open() {
++    if (!state.stats || state.switching) return;
++    dialog.showModal();
++    browse(state.stats.cwd);
++  }
++
++  trigger.onclick = open;
++  el.sbCwd.onclick = open;
++  input.oninput = () => {
++    seq++;
++    folders.textContent = 'Press Enter to browse this path.';
++    up.disabled = true;
++    error.textContent = '';
++  };
++  document.getElementById('cwdBrowse').onsubmit = (e) => {
++    e.preventDefault();
++    browse(input.value || '.');
++  };
++  document.getElementById('cwdCancel').onclick = () => dialog.close();
++  dialog.onclose = () => { seq++; };
++  dialog.onkeydown = (e) => e.stopPropagation();
++  use.onclick = async () => {
++    if (!input.value.trim() || state.switching) return;
++    seq++;
++    use.disabled = true;
++    try {
++      await apiPost('/api/activate', { action: 'new', cwd: input.value });
++      dialog.close();
++    } catch (err) {
++      error.textContent = err.message;
++    } finally {
++      use.disabled = false;
++    }
++  };
++}
+diff --git a/internal/web/static/index.html b/internal/web/static/index.html
+index c3616f121e109a347eaa11f1e38622ecbe441bf1..9ad17200aabd6df72a1fc2d56276968202600c35 100644
+--- a/internal/web/static/index.html
++++ b/internal/web/static/index.html
+@@ -33,7 +33,7 @@
+     <div id="sessionsList" class="sb-list"></div>
+ 
+     <div class="sb-foot">
+-      <div id="sbCwd" class="sb-cwd" title=""></div>
++      <button type="button" id="sbCwd" class="sb-cwd" aria-label="Choose working directory"></button>
+       <div id="sbUsage" class="sb-usage">tok 0</div>
+     </div>
+   </aside>
+@@ -45,7 +45,11 @@
+           <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+         </button>
+         <div class="tb-title">
+-          <span id="tbRepo" class="tb-repo">pi-go</span>
++          <button type="button" id="chooseCwd" class="cwd-btn" aria-label="Choose working directory" aria-haspopup="dialog">
++            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3Z"/><path d="M3 10h18"/></svg>
++            <span id="tbRepo" class="tb-repo">pi-go</span>
++            <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
++          </button>
+           <span id="tbSess" class="tb-sess"></span>
+           <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
+         </div>
+@@ -154,6 +158,22 @@
+   </main>
+ </div>
+ 
++<dialog id="cwdDialog" aria-labelledby="cwdTitle">
++  <h3 class="modal-title" id="cwdTitle">Working directory</h3>
++  <p class="modal-body">Start a new session in this folder. Other sessions keep their working directories.</p>
++  <form id="cwdBrowse">
++    <button type="button" class="m-btn" id="cwdUp" title="Parent directory" aria-label="Parent directory">↑</button>
++    <input class="modal-input" id="cwdPath" aria-label="Directory path" autocomplete="off" spellcheck="false" autofocus>
++    <button type="submit" class="m-btn">Go</button>
++  </form>
++  <div id="cwdFolders" aria-label="Subdirectories"></div>
++  <p id="cwdError" role="alert"></p>
++  <div class="modal-actions">
++    <button type="button" class="m-btn" id="cwdCancel">Cancel</button>
++    <button type="button" class="m-btn primary" id="cwdUse">Start session</button>
++  </div>
++</dialog>
++
+ <div id="modalBackdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
+   <div class="modal-card">
+     <h3 id="modalTitle" class="modal-title"></h3>
+diff --git a/internal/web/static/sidebar.js b/internal/web/static/sidebar.js
+index b13079c9ba53b3e2ddc130a3dbc353a90b93175e..8336e6dc19b884fd34402feb73cbca74bda0fa72 100644
+--- a/internal/web/static/sidebar.js
++++ b/internal/web/static/sidebar.js
+@@ -11,6 +11,7 @@ import {
+   scoped,
+   isSidebarCollapsed,
+   shortModel,
++  repoName,
+   showToast,
+ } from './state.js';
+ import { escHtml } from './markdown.js';
+@@ -201,7 +202,8 @@ function renderSessionRow(s) {
+   const count = !s.fileSize ? '' : (s.messageCount ? `${s.messageCount}m` : `${Math.max(1, Math.round(s.fileSize / 1024))}K`);
+   const dateShort = (s.updatedAt || '').slice(5);
+   const modelTag = shortModel(s.model);
+-  const leftText = modelTag ? `${s.id} · ${modelTag}` : s.id;
++  const workspace = s.cwd && s.cwd !== state.stats?.cwd ? repoName(s.cwd) : '';
++  const leftText = [workspace, s.id, modelTag].filter(Boolean).join(' · ');
+   sub.innerHTML =
+     `<span class="sess-sub-left">${escHtml(leftText)}</span>` +
+     `<span class="sess-sub-right">${[escHtml(dateShort), count].filter(Boolean).join(' · ')}</span>`;
+@@ -210,6 +212,7 @@ function renderSessionRow(s) {
+   if (s.model) tipLines.push(`Model: ${s.model}`);
+   if (s.createdAt) tipLines.push(`Created: ${s.createdAt}`);
+   if (s.updatedAt) tipLines.push(`Updated: ${s.updatedAt}`);
++  if (s.cwd) tipLines.push(s.cwd);
+   if (s.path) tipLines.push(s.path);
+   row.title = tipLines.join('\n');
+ 
+-- 
+2.56.1
+

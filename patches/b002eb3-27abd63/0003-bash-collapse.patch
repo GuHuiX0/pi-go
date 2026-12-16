@@ -1,0 +1,70 @@
+From b4945b29164371fab6a754f8056afd5262defbb0 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 15 Dec 2026 22:04:27 +0800
+Subject: [PATCH 3/7] web: keep Bash tools and shell escapes collapsed until
+ explicitly expanded
+
+---
+ internal/web/static/cards.js      | 11 ++++-------
+ internal/web/static/transcript.js |  2 +-
+ 2 files changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/internal/web/static/cards.js b/internal/web/static/cards.js
+index 3aa5c6d05abdbeb817085e7684acfacf71a34a95..f43f7080636621763f0bc18c7af5bb815cdc334c 100644
+--- a/internal/web/static/cards.js
++++ b/internal/web/static/cards.js
+@@ -380,7 +380,8 @@ export function hydrateToolBody(item, refs) {
+ 
+ function populateToolCard(wrap, item, refs) {
+   const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
+-  const shouldOpen = state.expandTools || Boolean(item.toolDiff) || Boolean(item.isError) || (!item.toolDone && Boolean(item.toolOutput));
++  const shouldOpen = state.expandTools || (item.toolName !== 'bash' &&
++    (item.toolDiff || item.isError || (!item.toolDone && item.toolOutput)));
+   const diffStats = toolDiffStatsHtml(item);
+ 
+   const details = document.createElement('details');
+@@ -460,7 +461,7 @@ export function updateToolCardInPlace(rec) {
+   const hasBody = Boolean(item.deferred || item.toolCmd || item.toolDiff || item.toolOutput);
+   refs.body.classList.toggle('is-hidden', !hasBody);
+ 
+-  if (!refs.userToggled && (item.toolDiff || item.isError)) {
++  if (item.toolName !== 'bash' && !refs.userToggled && (item.toolDiff || item.isError)) {
+     refs.details.open = true;
+   }
+ 
+@@ -566,7 +567,7 @@ function populateBashCard(wrap, item, refs) {
+ 
+   const details = document.createElement('details');
+   details.className = 'box-card' + (isBashError(item) ? ' err-card' : '');
+-  details.open = state.expandTools || !item.bashDone || isBashError(item);
++  details.open = state.expandTools;
+   details.innerHTML =
+     `<summary>${ICON_CHEV}<span class="st-slot">${bashStatusHtml(item)}</span>` +
+     `<span class="bash-tag">${prefix}</span>` +
+@@ -629,10 +630,6 @@ export function updateBashCardInPlace(rec) {
+   const hasBody = Boolean(item.deferred || hasBashLongCmd(item) || item.bashOutput || (item.bashTruncated && item.bashSpill));
+   refs.body.classList.toggle('is-hidden', !hasBody);
+ 
+-  if (!refs.userToggled && err) {
+-    refs.details.open = true;
+-  }
+-
+   if (!refs.details.open) {
+     refs.bodyHydrated = false;
+     refs.outputPre = null;
+diff --git a/internal/web/static/transcript.js b/internal/web/static/transcript.js
+index ff18a9eb9eec8bd498cd435c1895bf1ce2f600dd..d33005a95b23c11e8cfb3e801b9b289289ca1807 100644
+--- a/internal/web/static/transcript.js
++++ b/internal/web/static/transcript.js
+@@ -63,7 +63,7 @@ function flushBoxOutput(rec) {
+   const refs = rec.refs;
+   const isBash = item.kind === 'bash';
+   const output = (isBash ? item.bashOutput : item.toolOutput) || '';
+-  if (!isBash && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
++  if (!isBash && item.toolName !== 'bash' && output && !item.toolDone && !item.toolReadOnly && !refs.autoOpened && !refs.userToggled && refs.details) {
+     refs.autoOpened = true;
+     refs.details.open = true;
+   }
+-- 
+2.56.1
+
