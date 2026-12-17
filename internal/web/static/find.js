@@ -202,6 +202,7 @@ function resetFind() {
 }
 
 export function openFindBar() {
+  el.consoleTab.click();
   if (!state.find.open) {
     focusOrigin = document.activeElement;
     state.find.open = true;

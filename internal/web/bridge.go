@@ -416,6 +416,7 @@ func (s *Server) handleAgentEvent(ev agent.Event) {
 			s.mu.Unlock()
 			return
 		}
+		item.Span = ev.Span
 		itemCopy := *item
 		s.mu.Unlock()
 
@@ -439,6 +440,7 @@ func (s *Server) handleAgentEvent(ev agent.Event) {
 			s.mu.Unlock()
 			return
 		}
+		item.Span = ev.Span
 		itemCopy := *item
 		s.mu.Unlock()
 
@@ -478,6 +480,24 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 			}
 		}
 
+	case agent.EventModelStart:
+		li, _ := s.transcript.ensureStreamingAssistant()
+		li.item.Span = ev.Span
+		s.broadcastLocked("item_add", itemEventPayload{Item: li.materialize()})
+
+	case agent.EventExecuting:
+		idx := len(s.transcript.items) - 1
+		if ev.CallKey != "" {
+			idx = s.transcript.lookupToolIndex(ev.CallKey)
+		}
+		if idx >= 0 {
+			it := &s.transcript.items[idx].item
+			if it.Span != nil && it.Span.ID == ev.Span.ID {
+				it.Span = ev.Span
+				s.broadcastLocked("span_start", map[string]any{"id": it.ID, "span": ev.Span})
+			}
+		}
+
 	case agent.EventThoughtDelta:
 		prevLabel := s.runLabel
 		s.runLabel = "Thinking..."
@@ -505,11 +525,12 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 		s.queueAssistantDeltaLocked(li.item.ID, "text", ev.Delta)
 
 	case agent.EventAssistantEnd:
-		if id := s.transcript.finishStreamingAssistant(ev.EntryID, ev.StopReason); id != "" {
+		if id := s.transcript.finishStreamingAssistant(ev.EntryID, ev.StopReason, ev.Span); id != "" {
 			s.broadcastLocked("assistant_end", map[string]any{
 				"id":         id,
 				"entryId":    ev.EntryID,
 				"stopReason": ev.StopReason,
+				"span":       ev.Span,
 			})
 		}
 		s.broadcastLocked("stats", s.statsDTOLocked())
@@ -517,6 +538,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 	case agent.EventToolStart:
 		if ev.FunctionCall != nil {
 			if item := s.transcript.startTool(s.rt, "", ev.CallKey, ev.FunctionCall, false); item != nil {
+				item.Span = ev.Span
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
 			s.runLabel = s.transcript.activeToolsSummary(ev.FunctionCall.Name)
@@ -525,6 +547,7 @@ func (s *Server) applyAgentEventLocked(ev agent.Event, preRefs []app.ImageAttach
 
 	case agent.EventBashStart:
 		if item := s.transcript.startBash(ev.Command, ev.ExcludeFromContext); item != nil {
+			item.Span = ev.Span
 			s.broadcastLocked("item_add", map[string]any{"item": *item})
 		}
 
@@ -594,7 +617,7 @@ func (s *Server) finishRunLocked(err error) {
 	errShown := s.runErrorShown
 	s.runErrorShown = false
 
-	if id := s.transcript.finishStreamingAssistant("", ""); id != "" {
+	if id := s.transcript.finishStreamingAssistant("", "", nil); id != "" {
 		s.broadcastLocked("assistant_end", map[string]any{"id": id})
 	}
 	s.rt.ClearSteering()
@@ -697,6 +720,9 @@ func (s *Server) buildRunStateLocked() RunStateDTO {
 		RunningPrompt: s.runningPrompt,
 		RunLabel:      s.runLabel,
 		QueuedCount:   len(s.queuedSteering) + len(s.queuedFollowUps),
+	}
+	if !s.running {
+		rs.Outcome = s.outcome
 	}
 	if s.running && !s.runStartedAt.IsZero() {
 		rs.StartedAtMs = s.runStartedAt.UnixMilli()

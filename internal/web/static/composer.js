@@ -300,7 +300,7 @@ export function loadDraft(id, extra = '') {
 }
 
 export async function doSend() {
-  if (!state.stats || state.serverStopped || state.submitting || state.switching) return;
+  if (!state.stats || !state.connected || state.stopping || state.serverStopped || state.submitting || state.switching) return;
   const rawValue = el.composer.value;
   const text = rawValue.trim();
   const savedImgs = state.pendingImages;

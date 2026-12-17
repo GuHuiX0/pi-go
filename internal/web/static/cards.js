@@ -23,6 +23,7 @@ import {
   mountDiffViewer,
 } from './diff.js';
 import { openModal } from './modal.js';
+import { title, duration, icon } from './spans.js';
 
 export const PRE_INITIAL_MAX_LINES = 250;
 
@@ -256,7 +257,10 @@ function toolMetaLabel(item) {
   const mp = [];
   if (item.toolDiff) mp.push('diff');
   else if (item.isError && (!item.toolMeta || !item.toolMeta.startsWith('exit '))) mp.push('error');
-  if (item.toolMeta) mp.push(item.toolMeta);
+  // Inspector retains the raw process duration. Show only the full span here.
+  if (item.toolMeta && !(item.span && item.toolName === 'bash' && /^([\d.]+(ms|s|m|h))+$/.test(item.toolMeta))) {
+    mp.push(item.toolMeta);
+  }
   return mp.join(' · ');
 }
 
@@ -478,10 +482,12 @@ function populateBoxCard(wrap, item, refs, expand) {
     if (!isDone(refs.item) && refs.outputPre) pinBoxBodyToBottom(refs);
   });
   wrap.appendChild(details);
+  wrap.classList.add('operation-card');
 }
 
 function finishBoxCard(refs, item, error, status) {
   refs.item = item;
+  if (refs.inspect && item.span) refs.inspect.querySelector('span').textContent = duration(item);
   refs.details.classList.toggle('err-card', Boolean(error));
   refs.statusSlot.innerHTML = status;
   if (!refs.details.open) {
@@ -644,6 +650,30 @@ export function createCard(item, expand = state.expandTools) {
     wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
   }
 
+  if (item.kind === 'assistant' && !item.streaming && !item.text && !item.thought) {
+    wrap.classList.add('tool-request');
+  }
+  const inspect = document.createElement('button');
+  inspect.type = 'button';
+  inspect.className = 'inspect-item';
+  inspect.dataset.inspect = item.id;
+  inspect.title = 'Inspect ' + title(item);
+  inspect.setAttribute('aria-label', inspect.title);
+  const timing = item.span?.endOffsetMs == null ? '' : duration(item);
+  inspect.innerHTML = '<span></span>' + icon('inspect');
+  inspect.firstElementChild.textContent = timing;
+  refs.inspect = inspect;
+  if (item.kind === 'assistant' || item.kind === 'user') {
+    const header = document.createElement('div');
+    header.className = 'speaker';
+    header.textContent = item.kind === 'user' ? 'You' : 'Agent';
+    if (wrap.classList.contains('tool-request')) {
+      header.dataset.caption = item.span?.status === 'failed' ? 'Failed' :
+        item.span?.status === 'stopped' ? 'Stopped' : 'Tool request';
+    }
+    header.append(inspect);
+    wrap.prepend(header);
+  } else wrap.append(inspect);
   attachCardActions(wrap, item);
   return { item, node: wrap, refs };
 }

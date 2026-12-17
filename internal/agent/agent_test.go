@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -484,6 +485,40 @@ func TestParallelReadOnlyToolCallsPreserveOrderAndBarrier(t *testing.T) {
 	}
 	if !mutate.sawReleased {
 		t.Fatalf("mutating tool ran before parallel read-only batch finished")
+	}
+
+	collect := func() []session.Span {
+		var spans []session.Span
+		for _, e := range rt.Store().Entries() {
+			spans = append(spans, e.Spans...)
+		}
+		return spans
+	}
+	spans := collect()
+	if len(spans) != 5 {
+		t.Fatalf("want two model and three tool spans, got %+v", spans)
+	}
+	deps := [][]string{nil, {spans[0].ID}, {spans[0].ID}, {spans[1].ID, spans[2].ID}, {spans[3].ID}}
+	seen := map[string]float64{}
+	for i, span := range spans {
+		if span.ID == "" || span.RunID == "" || span.RunID != spans[0].RunID || span.Status != "done" ||
+			span.Epoch != spans[0].Epoch || span.Start < span.Queued || span.End < span.Start ||
+			!slices.Equal(span.DependsOn, deps[i]) {
+			t.Fatalf("unexpected span %d: %+v", i, span)
+		}
+		if i > 0 && i < 4 && span.ParentID != spans[0].ID {
+			t.Fatalf("tool span %d lost parent: %+v", i, span)
+		}
+		for _, id := range span.DependsOn {
+			if end, ok := seen[id]; !ok || end > span.Start {
+				t.Fatalf("span %d started before dependency %s completed", i, id)
+			}
+		}
+		seen[span.ID] = span.End
+	}
+	spans[1].DependsOn[0] = "edited"
+	if collect()[1].DependsOn[0] != spans[0].ID {
+		t.Fatal("Entries leaked a mutable dependency slice")
 	}
 
 	// Responses must remain in exact original call order: r1, r2, m1.

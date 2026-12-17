@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync, spawn } = require('node:child_process');
-const { mkdtempSync, rmSync } = require('node:fs');
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { once } = require('node:events');
 const { tmpdir } = require('node:os');
@@ -18,9 +18,19 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   const binary = join(dir, process.platform === 'win32' ? 'pi.exe' : 'pi');
   let pi, browser;
   const closeFence = Promise.withResolvers();
+  let traceTurn = 0;
   const model = createServer(async (req, res) => {
     req.resume();
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (traceTurn) {
+      const parts = traceTurn === 1
+        ? ['first.txt', 'second.txt'].map((path) => ({ functionCall: { name: 'read', args: { path } } }))
+        : [{ text: 'Read both files.' }];
+      traceTurn = traceTurn === 1 ? 2 : 0;
+      const content = { role: 'model', parts };
+      res.end('data: ' + JSON.stringify({ candidates: [{ content, finishReason: 'STOP' }] }) + '\n\n');
+      return;
+    }
     const send = (text, finishReason) => {
       const content = { role: 'model', parts: [{ text }] };
       res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }] }) + '\n\n');
@@ -67,7 +77,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     if (pathname.endsWith('.min.js')) libraries.push(pathname);
   });
   await page.goto(url);
-  const cover = page.getByRole('heading', { name: 'pi', exact: true });
+  const cover = page.getByRole('heading', { name: 'New session', exact: true });
   await cover.waitFor();
   assert.match(await page.title(), / · pi$/);
   assert.equal(await page.locator('#transcript').evaluate((el) => el.childElementCount), 0);
@@ -124,6 +134,48 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await page.waitForSelector('.msg-assistant');
   assert.equal(await cover.isVisible(), false);
   assert.equal(await box.inputValue(), 'Unsent draft');
+
+  await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
+    writeFileSync(join(dir, 'first.txt'), 'first result');
+    writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
+    traceTurn = 1;
+    await box.fill('Read both files');
+    await box.press('Enter');
+    await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
+    await page.waitForSelector('#life[data-phase="Done"]');
+    await box.fill('Unsent draft');
+    await page.click('#traceTab');
+    const rows = page.locator('#timeline.timed .trace-row');
+    assert.equal(await rows.count(), 4);
+    assert.ok(await rows.evaluateAll((rows) => {
+      const axis = document.querySelector('.ticks').getBoundingClientRect();
+      return rows.every((row) => {
+        const track = row.querySelector('.track').getBoundingClientRect();
+        return track.width > 100 && Math.abs(track.left - axis.left) < 1 &&
+          row.querySelector('.track i').getBoundingClientRect().width >= 1;
+      });
+    }), 'waterfall rows should line up with the time axis');
+    await rows.nth(2).click();
+    await page.locator('#inspectBody').getByText(/second result/).first().waitFor();
+    const id = await rows.nth(2).getAttribute('data-target');
+    await page.click('[data-mode="dag"]');
+    assert.equal(await page.locator('#dag [data-target]').count(), 4);
+    assert.equal(await page.locator('#dag path').count(), 4);
+    assert.equal(await page.locator('#dag [aria-pressed="true"]').getAttribute('data-target'), id);
+    await page.click('[data-zoom="in"]');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '120%');
+    await page.click('[data-mode="waterfall"]');
+    assert.equal(await rows.nth(2).getAttribute('tabindex'), '0');
+    await rows.nth(2).focus();
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Enter');
+    await page.locator('#inspectBody').getByText('first result', { exact: true }).waitFor();
+    await page.click('#consoleTab');
+    assert.equal(await page.locator('#transcript .inspected').getAttribute('data-id'),
+      await rows.nth(1).getAttribute('data-target'));
+    await page.click('#closeInspector');
+    assert.equal(await box.inputValue(), 'Unsent draft');
+  });
 
   for (const [width, height] of [[1440, 900], [1366, 768], [1280, 720], [1024, 576], [375, 700]]) {
     await page.setViewportSize({ width, height });

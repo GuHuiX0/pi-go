@@ -50,10 +50,11 @@ function setScrollTop(top) {
 }
 
 export function scrollToBottom(force) {
-  if (!force && !state.followTail) return;
+  if (el.viewport.hidden || (!force && !state.followTail)) return;
   const w = el.viewport;
   const target = w.scrollHeight - w.clientHeight;
   if (Math.abs(target - w.scrollTop) >= 1) setScrollTop(target);
+  if (unread) setUnread(0);
   el.jumpBtn.classList.remove('show');
 }
 
@@ -71,6 +72,7 @@ export function scheduleFrameFlush(wantScroll = true) {
     for (const dirtyId of state.dirtyAssistants) {
       const rec = state.items.get(dirtyId);
       if (!rec) continue;
+      state.onStream?.(dirtyId);
       if (rec.refs.dirtyThought) {
         rec.refs.dirtyThought = false;
         syncAssistantThought(rec.item, rec.refs);
@@ -88,6 +90,7 @@ export function scheduleFrameFlush(wantScroll = true) {
       for (const pending of [state.dirtyTools, state.dirtyBashes]) {
         for (const id of pending) {
           const rec = state.items.get(id);
+          state.onStream?.(id);
           const refs = rec && flushBoxOutput(rec);
           if (refs) pins.push(refs);
         }
@@ -148,9 +151,18 @@ function trimHistory() {
   el.transcript.prepend(earlierButton());
 }
 
+let unread = 0;
+function setUnread(count) {
+  unread = count;
+  el.jumpBtn.title = count ? 'Jump to latest · ' + count + ' new' : 'Jump to latest';
+  el.jumpBtn.setAttribute('aria-label', el.jumpBtn.title);
+  el.jumpBtn.dataset.count = count ? String(count) : '';
+}
+
 export function addItem(item) {
   if (state.items.has(item.id)) return;
   state.total++;
+  if (!state.followTail) setUnread(unread + 1);
   if (state.detached || (!state.followTail && state.items.size >= 2 * PAGE_SIZE)) {
     const end = state.start + state.items.size;
     if (!state.detached) el.transcript.appendChild(newerButton(end));
@@ -296,7 +308,7 @@ function captureAnchor(fromEnd = false) {
 }
 
 export function rememberPosition() {
-  if (!state.sid || state.switching) return;
+  if (!state.sid || state.switching || el.viewport.hidden) return;
   const pos = (!state.followTail || state.detached) && captureAnchor();
   if (pos) positions.set(state.sid, pos);
   else positions.delete(state.sid);
@@ -357,6 +369,7 @@ export function mountRange(items, start, total) {
   stopLazyExpand();
   state.start = start;
   state.total = total;
+  setUnread(0);
   state.detached = start + items.length < total;
   state.items.clear();
   state.dirtyAssistants.clear();
@@ -419,6 +432,7 @@ export async function loadRange(params, pos = null, signal) {
     page.items = page.items.map((item) => state.items.get(item.id)?.item || item);
     state.followTail = false;
     mountRange(page.items, page.start, page.total);
+    state.onRange?.();
     if (!pos || !restoreAnchor(pos)) {
       setScrollTop(0);
     }
@@ -449,6 +463,7 @@ export function initTranscriptEvents() {
     observer.observe(el.viewport);
   }
   el.viewport.addEventListener('scroll', () => {
+    if (el.viewport.hidden) return;
     const curTop = el.viewport.scrollTop;
     // No-op and coalesced programmatic scrolls must not swallow a user's scroll.
     if (!state.programmaticScroll || Math.abs(curTop - state.lastScrollTop) >= 1) {
@@ -456,6 +471,7 @@ export function initTranscriptEvents() {
       if (!state.detached && isNearBottom()) state.followTail = true;
       else if (curTop < state.lastScrollTop - 2) state.followTail = false;
     }
+    if (state.followTail && unread) setUnread(0);
     state.programmaticScroll = false;
     state.lastScrollTop = curTop;
     el.jumpBtn.classList.toggle('show', !state.followTail && state.items.size > 0);

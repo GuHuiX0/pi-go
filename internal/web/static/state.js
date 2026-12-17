@@ -14,6 +14,7 @@ export const el = {
   sbCwd: $('sbCwd'),
   sbUsage: $('sbUsage'),
   topbar: $('topbar'),
+  consoleTab: $('consoleTab'),
   tbRepo: $('tbRepo'),
   tbSess: $('tbSess'),
   tbParent: $('tbParent'),
@@ -106,6 +107,8 @@ export const state = {
   submitting: false,
   connProbePending: null,
   serverStopped: false,
+  connected: false,
+  stopping: false,
   sessions: [],
   sessionsLoaded: false,
   sessionsDirty: true,
@@ -129,7 +132,7 @@ export function initTheme() {
   let saved = null;
   try { saved = localStorage.getItem('pi-go-theme'); } catch (_) {}
   if (saved !== 'light' && saved !== 'dark') {
-    saved = window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    saved = 'dark';
   }
   applyTheme(saved);
   el.btnTheme.addEventListener('click', () => {
@@ -202,6 +205,9 @@ export function scoped(path) {
 }
 
 export async function apiMethod(method, path, body, signal) {
+  if (!state.connected && method !== 'GET' && !(path === '/api/activate' && body?.action === 'open')) {
+    throw new Error('Waiting for a live connection. No changes were sent.');
+  }
   const opts = { method, credentials: 'same-origin', signal };
   if (body !== undefined) {
     opts.headers = { 'Content-Type': 'application/json' };
@@ -232,7 +238,13 @@ export function autoSizeComposer() {
 
 export function updateSendBtn() {
   const hasContent = Boolean(el.composer.value.trim() || state.pendingImages.length);
-  el.sendBtn.disabled = !hasContent || !state.stats || state.switching || state.submitting || state.serverStopped;
+  el.sendBtn.disabled = !hasContent || !state.connected || state.stopping || !state.stats || state.switching || state.submitting || state.serverStopped;
+  document.getElementById('sendLabel').textContent = state.runState.running
+    ? (state.runState.runningPrompt ? 'Steer' : 'Queue') : 'Send';
+  const mode = document.getElementById('shellMode');
+  const raw = el.composer.value.trimStart();
+  mode.hidden = !raw.startsWith('!') || state.pendingImages.length > 0;
+  mode.textContent = raw.startsWith('!!') ? 'Local only' : 'In context';
   el.sendBtn.title = state.runState.running
     ? (state.runState.runningPrompt ? 'Queue steering (Enter)' : 'Queue follow-up (Enter)')
     : 'Send (Enter)';

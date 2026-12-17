@@ -24,11 +24,12 @@ type ImageAttachmentDTO struct {
 
 // ViewItem is the JSON-serializable transcript card sent to WebUI clients in snapshots.
 type ViewItem struct {
-	Deferred        bool   `json:"deferred,omitempty"`
-	ID              string `json:"id"`
-	EntryID         string `json:"entryId,omitempty"`
-	ResponseEntryID string `json:"responseEntryId,omitempty"`
-	Kind            string `json:"kind"` // user, assistant, tool, bash, compaction, notice
+	Span            *session.Span `json:"span,omitempty"`
+	Deferred        bool          `json:"deferred,omitempty"`
+	ID              string        `json:"id"`
+	EntryID         string        `json:"entryId,omitempty"`
+	ResponseEntryID string        `json:"responseEntryId,omitempty"`
+	Kind            string        `json:"kind"` // user, assistant, tool, bash, compaction, notice
 
 	// user / assistant / notice
 	Text       string               `json:"text,omitempty"`
@@ -229,16 +230,16 @@ func (t *webTranscript) appendNotice(text string, isError bool) *ViewItem {
 	return &t.items[len(t.items)-1].item
 }
 
-func (t *webTranscript) appendAssistant(entryID, thought, text, stopReason string) {
-	if thought == "" && text == "" {
+func (t *webTranscript) appendAssistant(entryID, thought, text, stopReason string, span *session.Span) {
+	if thought == "" && text == "" && span == nil {
 		return
 	}
 	t.items = append(t.items, liveItem{
 		item: ViewItem{
-			ID:         t.nextID(),
-			EntryID:    entryID,
-			Kind:       "assistant",
-			Thought:    thought,
+			ID:      t.nextID(),
+			EntryID: entryID,
+			Kind:    "assistant",
+			Thought: thought, Span: span,
 			Text:       text,
 			StopReason: stopReason,
 		},
@@ -259,7 +260,7 @@ func (t *webTranscript) ensureStreamingAssistant() (*liveItem, bool) {
 	return &t.items[len(t.items)-1], true
 }
 
-func (t *webTranscript) finishStreamingAssistant(entryID, stopReason string) string {
+func (t *webTranscript) finishStreamingAssistant(entryID, stopReason string, span *session.Span) string {
 	for i := len(t.items) - 1; i >= 0; i-- {
 		if t.items[i].item.Kind == "assistant" && t.items[i].item.Streaming {
 			if entryID != "" {
@@ -267,6 +268,9 @@ func (t *webTranscript) finishStreamingAssistant(entryID, stopReason string) str
 			}
 			if stopReason != "" {
 				t.items[i].item.StopReason = stopReason
+			}
+			if span != nil {
+				t.items[i].item.Span = span
 			}
 			t.items[i].finishStreaming()
 			return t.items[i].item.ID
@@ -394,7 +398,7 @@ func lookupCallMap(m map[string]string, callID string, respIdx int) string {
 	return m[fmt.Sprintf("#%d", respIdx)]
 }
 
-func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs, metas map[string]string) {
+func (t *webTranscript) applyToolResponses(respEntryID string, responses []*genai.FunctionResponse, diffs, metas map[string]string, spans []session.Span) {
 	for respIdx, fr := range responses {
 		idx := -1
 		if fr.ID != "" && t.toolIndexByKey != nil {
@@ -415,6 +419,9 @@ func (t *webTranscript) applyToolResponses(respEntryID string, responses []*gena
 		}
 		if respEntryID != "" {
 			t.items[idx].item.ResponseEntryID = respEntryID
+		}
+		if respIdx < len(spans) && spans[respIdx].ID != "" {
+			t.items[idx].item.Span = &spans[respIdx]
 		}
 		text, isErr := llm.FunctionResponseText(fr)
 		diff := lookupCallMap(diffs, fr.ID, respIdx)
@@ -516,6 +523,10 @@ func (t *webTranscript) loadFromStore(rt *agent.Runtime, store *session.Store) {
 }
 
 func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
+	var span *session.Span
+	if len(e.Spans) > 0 && e.Spans[0].ID != "" {
+		span = &e.Spans[0]
+	}
 	switch e.Type {
 	case session.EntryContent:
 		if e.Content == nil {
@@ -524,18 +535,18 @@ func (t *webTranscript) applyStoredEntry(rt *agent.Runtime, e session.Entry) {
 		switch e.Content.Role {
 		case genai.RoleUser:
 			if responses := llm.ContentFunctionResponses(e.Content); len(responses) > 0 {
-				t.applyToolResponses(e.ID, responses, e.ToolDiffs, e.ToolMeta)
+				t.applyToolResponses(e.ID, responses, e.ToolDiffs, e.ToolMeta, e.Spans)
 			}
 			t.appendUser(e.ID, llm.ContentText(e.Content), app.InlineImageRefsFromEntry(e))
 		case genai.RoleModel:
-			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content), e.StopReason)
+			t.appendAssistant(e.ID, llm.ContentThoughts(e.Content), llm.ContentText(e.Content), e.StopReason, span)
 			for _, call := range llm.ContentFunctionCalls(e.Content) {
 				t.startTool(rt, e.ID, call.ID, call, false)
 			}
 		}
 	case session.EntryBash:
 		if e.Bash != nil {
-			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext)
+			t.startBash(e.Bash.Command, e.Bash.ExcludeFromContext).Span = span
 			t.finishBash(e.ID, e.Bash, nil)
 		}
 	case session.EntryCompaction:

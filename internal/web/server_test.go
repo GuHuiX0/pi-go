@@ -1309,6 +1309,7 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 		t.Fatalf("expected 200 on /api/input, got %d", resp.StatusCode)
 	}
 
+	var liveSpan *session.Span
 	var gotToolMeta string
 	var gotToolReadOnly bool
 	var gotStopReason string
@@ -1327,6 +1328,7 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 				}
 				_ = json.Unmarshal([]byte(f.Data), &te)
 				if te.Item.ToolName == "read" {
+					liveSpan = te.Item.Span
 					gotToolMeta = te.Item.ToolMeta
 					gotToolReadOnly = te.Item.ToolReadOnly
 				}
@@ -1376,6 +1378,28 @@ func TestWebBatchAMetadataAndConstraints(t *testing.T) {
 	}
 	if !sawReadMetaReplay {
 		t.Fatalf("expected persisted ToolMeta ('3 lines') replayed on read tool in snapshot, got %+v", snap2.Items)
+	}
+
+	// Rebuild from disk without using the live transcript or the SSE broker.
+	if liveSpan == nil || liveSpan.Status != "done" || liveSpan.End < liveSpan.Start {
+		t.Fatalf("missing read timing on tool_end: %+v", liveSpan)
+	}
+	reopened, err := session.Open(store.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay webTranscript
+	replay.loadFromStore(rt, reopened)
+	var spans []*session.Span
+	for _, rec := range replay.items {
+		if rec.item.Span != nil {
+			spans = append(spans, rec.item.Span)
+		}
+	}
+	if len(spans) != 3 || spans[1].ID != liveSpan.ID || spans[1].End != liveSpan.End ||
+		spans[1].ParentID != spans[0].ID || spans[1].RunID != spans[2].RunID ||
+		len(spans[2].DependsOn) != 1 || spans[2].DependsOn[0] != spans[1].ID {
+		t.Fatalf("trace lost on disk replay: %+v", replay.items)
 	}
 
 	// 4. GET /api/sessions exposes Model and CreatedAt on SessionSummaryDTO.

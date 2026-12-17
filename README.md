@@ -86,6 +86,14 @@ go build -o pi.exe ./cmd/pi
 - `!<command>` — run a bash command and include its output in the LLM context
 - `!!<command>` — run a bash command locally without sending its output to the LLM
 
+### Agent Harness
+
+- **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work.
+- **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
+- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
+- **Inspector** shows session token totals or a selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
+- The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
+
 ### WebUI Shortcuts & Security
 
 - Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.

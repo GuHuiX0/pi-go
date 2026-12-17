@@ -39,6 +39,8 @@ func loadStaticAssets() map[string]staticAsset {
 			switch {
 			case strings.HasSuffix(name, ".css"):
 				contentType = "text/css; charset=utf-8"
+			case name == "pi.svg":
+				contentType = "image/svg+xml"
 			case strings.HasSuffix(name, ".woff2"):
 				contentType = "font/woff2"
 			case strings.HasSuffix(name, ".js"):

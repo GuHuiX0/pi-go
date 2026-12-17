@@ -42,6 +42,8 @@ func (e *MaxTurnsError) Unwrap() error {
 type EventKind string
 
 const (
+	EventModelStart       EventKind = "model_start"
+	EventExecuting        EventKind = "executing"
 	EventTurnStart        EventKind = "turn_start"
 	EventTextDelta        EventKind = "text_delta"
 	EventThoughtDelta     EventKind = "thought_delta"
@@ -60,6 +62,7 @@ const (
 
 // Event carries incremental updates from the agent loop to the UI.
 type Event struct {
+	Span               *session.Span
 	Kind               EventKind
 	EntryID            string
 	StopReason         string
@@ -633,6 +636,7 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 
 	send(Event{Kind: EventTurnStart, EntryID: userEntryID})
 
+	trace := newTrace(userEntryID)
 	overflowRetried := false
 	callSeq := 0
 
@@ -664,6 +668,8 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 			}
 		}
 
+		modelSpan := trace.queue("")
+		send(Event{Kind: EventModelStart, Span: trace.begin(&modelSpan)})
 		turnRes, err := llm.Collect(ctx, r.stream, model, contents, genCfg, llm.StreamCallbacks{
 			OnText: func(delta string) {
 				send(Event{Kind: EventTextDelta, Delta: delta})
@@ -673,19 +679,25 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 			},
 		})
 
+		finished := trace.finish(&modelSpan, err)
+		trace.deps = []string{modelSpan.ID}
 		if err != nil {
 			if llm.IsContextOverflow(err) && !overflowRetried && r.compaction.Enabled {
 				overflowRetried = true
 				if _, cerr := r.compactWithReason(ctx, "overflow", "", send); cerr == nil {
+					send(Event{Kind: EventAssistantEnd, Span: finished})
 					continue
 				}
 			}
 			if partial := llm.StripFunctionCalls(turnRes.Content); partial != nil && llm.ContentText(partial) != "" {
-				entryID, saveErr := store.AppendContent(partial, model, turnRes.StopReason, turnRes.Usage)
+				entryID, saveErr := store.AppendTracedContent(partial, model, turnRes.StopReason, turnRes.Usage, nil, nil, []session.Span{modelSpan})
 				if saveErr != nil {
+					send(Event{Kind: EventAssistantEnd, Span: finished})
 					return errors.Join(err, fmt.Errorf("persist partial reply: %w", saveErr))
 				}
-				send(Event{Kind: EventAssistantEnd, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
+				send(Event{Kind: EventAssistantEnd, Span: finished, EntryID: entryID, StopReason: turnRes.StopReason, Content: partial})
+			} else {
+				send(Event{Kind: EventAssistantEnd, Span: finished})
 			}
 			if !errors.Is(err, context.Canceled) {
 				send(Event{Kind: EventError, Err: err})
@@ -694,13 +706,16 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 		}
 
 		if turnRes.Content != nil && len(turnRes.Content.Parts) > 0 {
-			modelEntryID, perr := store.AppendContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage)
+			modelEntryID, perr := store.AppendTracedContent(turnRes.Content, model, turnRes.StopReason, turnRes.Usage, nil, nil, []session.Span{modelSpan})
 			if perr != nil {
+				send(Event{Kind: EventAssistantEnd, Span: finished})
 				perr = fmt.Errorf("persist model turn: %w", perr)
 				send(Event{Kind: EventError, Err: perr})
 				return perr
 			}
-			send(Event{Kind: EventAssistantEnd, EntryID: modelEntryID, StopReason: turnRes.StopReason, Content: turnRes.Content})
+			send(Event{Kind: EventAssistantEnd, Span: finished, EntryID: modelEntryID, StopReason: turnRes.StopReason, Content: turnRes.Content})
+		} else {
+			send(Event{Kind: EventAssistantEnd, Span: finished})
 		}
 
 		calls := llm.ContentFunctionCalls(turnRes.Content)
@@ -717,10 +732,11 @@ func (r *Runtime) PromptContent(ctx context.Context, userContent *genai.Content,
 
 		// Execute requested function calls, running consecutive read-only calls concurrently,
 		// and always persist a matching FunctionResponse for every call in original order.
-		respParts, toolDiffs, toolMeta, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send)
+		spans := make([]session.Span, len(calls))
+		respParts, toolDiffs, toolMeta, cancelErr := r.executeToolCalls(ctx, calls, &callSeq, send, trace, modelSpan.ID, spans)
 
 		toolTurn := genai.NewContentFromParts(respParts, genai.RoleUser)
-		if _, perr := store.AppendContentWithToolData(toolTurn, "", "", nil, toolDiffs, toolMeta); perr != nil {
+		if _, perr := store.AppendTracedContent(toolTurn, "", "", nil, toolDiffs, toolMeta, spans); perr != nil {
 			perr = fmt.Errorf("persist tool responses: %w", perr)
 			send(Event{Kind: EventError, Err: perr})
 			return perr
@@ -741,6 +757,9 @@ func (r *Runtime) executeToolCalls(
 	calls []*genai.FunctionCall,
 	callSeq *int,
 	send func(Event),
+	trace *runTrace,
+	parent string,
+	spans []session.Span,
 ) ([]*genai.Part, map[string]string, map[string]string, error) {
 	respParts := make([]*genai.Part, len(calls))
 	diffs := make([]string, len(calls))
@@ -764,31 +783,36 @@ func (r *Runtime) executeToolCalls(
 			}
 		}
 
+		// Scheduling order is deterministic even when workers complete out of order.
+		// Siblings depend on the previous batch, never on one another.
 		batchLen := batchEnd - i
-		if batchLen == 1 {
-			key := nextCallKey(calls[i], callSeq)
-			respParts[i], diffs[i], metas[i] = r.runSingleToolCall(ctx, calls[i], key, send)
-		} else {
-			keys := make([]string, batchLen)
-			for off := 0; off < batchLen; off++ {
-				keys[off] = nextCallKey(calls[i+off], callSeq)
-				send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[i+off]})
+		keys := make([]string, batchLen)
+		next := make([]string, batchLen)
+		for off := range batchLen {
+			k := i + off
+			keys[off] = nextCallKey(calls[k], callSeq)
+			queued := trace.queue(parent)
+			spans[k] = queued
+			next[off] = queued.ID
+			send(Event{Kind: EventToolStart, CallKey: keys[off], FunctionCall: calls[k], Span: &queued})
+		}
+		workers := min(batchLen, maxParallelTools)
+		work := func(start int) {
+			for off := start; off < batchLen; off += workers {
+				k := i + off
+				respParts[k], diffs[k], metas[k] = r.runToolCallBody(ctx, calls[k], keys[off], send, trace, &spans[k])
 			}
-			workers := min(batchLen, maxParallelTools)
+		}
+		if workers == 1 {
+			work(0)
+		} else {
 			var wg sync.WaitGroup
-			for worker := 0; worker < workers; worker++ {
-				wg.Add(1)
-				go func(start int) {
-					defer wg.Done()
-					for off := start; off < batchLen; off += workers {
-						idx := i + off
-						respParts[idx], diffs[idx], metas[idx] = r.runToolCallBody(ctx, calls[idx], keys[off], send)
-					}
-				}(worker)
+			for start := range workers {
+				wg.Go(func() { work(start) })
 			}
 			wg.Wait()
 		}
-
+		trace.deps = next
 		if ctx.Err() != nil {
 			cancelErr = ctx.Err()
 		}
@@ -826,17 +850,12 @@ func nextCallKey(call *genai.FunctionCall, seq *int) string {
 	return fmt.Sprintf("call_%d", *seq)
 }
 
-func (r *Runtime) runSingleToolCall(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (*genai.Part, string, string) {
-	send(Event{Kind: EventToolStart, CallKey: callKey, FunctionCall: call})
-	return r.runToolCallBody(ctx, call, callKey, send)
-}
-
-func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event)) (part *genai.Part, diff, meta string) {
+func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall, callKey string, send func(Event), trace *runTrace, span *session.Span) (part *genai.Part, diff, meta string) {
 	defer func() {
 		if v := recover(); v != nil {
 			err := fmt.Errorf("tool %s interrupted by panic: %v", call.Name, v)
 			part = llm.NewFunctionResponsePart(call, "", err)
-			send(Event{Kind: EventToolEnd, CallKey: callKey, FunctionCall: call, Err: err})
+			send(Event{Kind: EventToolEnd, Span: trace.finish(span, err), CallKey: callKey, FunctionCall: call, Err: err})
 		}
 	}()
 
@@ -850,7 +869,9 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
 		toolErr = r.hooks.BeforeToolCall(ctx, call)
 	}
 	if toolErr == nil {
-		res, toolErr = r.executeBounded(ctx, call, func(chunk string) {
+		res, toolErr = r.executeBounded(ctx, call, func() {
+			send(Event{Kind: EventExecuting, CallKey: callKey, Span: trace.begin(span)})
+		}, func(chunk string) {
 			send(Event{Kind: EventToolUpdate, CallKey: callKey, FunctionCall: call, Output: chunk})
 		})
 	}
@@ -861,6 +882,7 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
 	resCopy := res
 	send(Event{
 		Kind:         EventToolEnd,
+		Span:         trace.finish(span, toolErr),
 		CallKey:      callKey,
 		FunctionCall: call,
 		ToolResult:   &resCopy,
@@ -873,23 +895,27 @@ func (r *Runtime) runToolCallBody(ctx context.Context, call *genai.FunctionCall,
 func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromContext bool, emit func(Event)) (session.BashRecord, error) {
 	send := safeEmit(emit)
 
-	send(Event{Kind: EventBashStart, Command: command, ExcludeFromContext: excludeFromContext})
+	trace := newTrace(session.NewID())
+	span := trace.queue("")
+	queued := span
+	send(Event{Kind: EventBashStart, Span: &queued, Command: command, ExcludeFromContext: excludeFromContext})
 
 	if r.resolvedShellErr != nil {
-		send(Event{Kind: EventBashEnd, Command: command, Err: r.resolvedShellErr})
+		send(Event{Kind: EventBashEnd, Span: trace.finish(&span, r.resolvedShellErr), Command: command, Err: r.resolvedShellErr})
 		return session.BashRecord{}, r.resolvedShellErr
 	}
 	if err := toolSlots.Acquire(ctx); err != nil {
-		send(Event{Kind: EventBashEnd, Command: command, Err: err})
+		send(Event{Kind: EventBashEnd, Span: trace.finish(&span, err), Command: command, Err: err})
 		return session.BashRecord{}, err
 	}
 	defer toolSlots.Release()
 
+	send(Event{Kind: EventExecuting, Span: trace.begin(&span)})
 	out, err := tool.RunBashResolved(ctx, r.cwd, r.resolvedShell, command, 0, func(chunk string) {
 		send(Event{Kind: EventBashUpdate, Command: command, Output: chunk})
 	})
 	if err != nil {
-		send(Event{Kind: EventBashEnd, Command: command, Err: err})
+		send(Event{Kind: EventBashEnd, Span: trace.finish(&span, err), Command: command, Err: err})
 		return session.BashRecord{}, err
 	}
 
@@ -903,12 +929,19 @@ func (r *Runtime) ExecBash(ctx context.Context, command string, excludeFromConte
 		ExcludeFromContext: excludeFromContext,
 	}
 	store := r.Store()
-	bashEntryID, perr := store.AppendBash(rec)
+	var resultErr error
+	if rec.Cancelled || ctx.Err() != nil {
+		resultErr = context.Canceled
+	} else if rec.ExitCode != 0 {
+		resultErr = fmt.Errorf("exit %d", rec.ExitCode)
+	}
+	finished := trace.finish(&span, resultErr)
+	bashEntryID, perr := store.AppendTracedBash(rec, []session.Span{span})
 	if perr != nil {
-		send(Event{Kind: EventBashEnd, Bash: &rec, Err: perr})
+		send(Event{Kind: EventBashEnd, Span: finished, Bash: &rec, Err: perr})
 		return rec, perr
 	}
-	send(Event{Kind: EventBashEnd, EntryID: bashEntryID, Bash: &rec})
+	send(Event{Kind: EventBashEnd, Span: finished, EntryID: bashEntryID, Bash: &rec})
 	if rec.Cancelled || ctx.Err() != nil {
 		return rec, context.Canceled
 	}
@@ -969,10 +1002,11 @@ func (r *Runtime) compactWithReason(ctx context.Context, reason, custom string, 
 // toolSlots bounds aggregate tool and shell execution across concurrent sessions.
 var toolSlots = make(limits.Pool, limits.Setting("PI_TOOL_SLOTS", maxParallelTools, 64))
 
-func (r *Runtime) executeBounded(ctx context.Context, call *genai.FunctionCall, update func(string)) (res tool.Result, err error) {
+func (r *Runtime) executeBounded(ctx context.Context, call *genai.FunctionCall, start func(), update func(string)) (res tool.Result, err error) {
 	if err := toolSlots.Acquire(ctx); err != nil {
 		return res, err
 	}
 	defer toolSlots.Release()
+	start()
 	return r.tools.ExecuteMap(ctx, call.Name, call.Args, update)
 }

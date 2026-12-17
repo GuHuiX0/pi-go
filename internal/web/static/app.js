@@ -44,6 +44,9 @@ import {
   submitInput,
 } from './composer.js';
 
+import { duration } from './spans.js';
+import { initHarness, restoreWorkspace, syncStatus, syncUsage, changed, dismissInspector } from './harness.js';
+
 const appName = document.title;
 
 // --- Stats, RunState & Snapshot ---
@@ -81,6 +84,7 @@ function syncThinkingOptions(st) {
 function applyStats(st) {
   if (!st) return;
   state.stats = st;
+  syncUsage();
   const repo = repoName(st.cwd);
   el.tbRepo.textContent = repo;
   const name = st.title || repo;
@@ -109,17 +113,7 @@ function applyStats(st) {
   el.ctxChip.title = `Context: ${fmtTokens(st.contextTokens)} / ${fmtTokens(st.contextWindow)} (${pctNum.toFixed(1)}%)`;
 
   const u = st.totalUsage || {};
-  const usageParts = [
-    `${fmtTokens(u.totalTokens)} tok`,
-    `in ${fmtTokens(u.inputTokens)}`,
-    `out ${fmtTokens(u.outputTokens)}`,
-  ];
-  if (u.thoughtTokens > 0) usageParts.push(`th ${fmtTokens(u.thoughtTokens)}`);
-  if (u.cachedTokens > 0) {
-    const cachePct = u.inputTokens > 0 ? Math.round((u.cachedTokens * 100) / u.inputTokens) : 0;
-    usageParts.push(cachePct > 0 ? `cache ${cachePct}%` : `cache ${fmtTokens(u.cachedTokens)}`);
-  }
-  el.sbUsage.textContent = u.totalTokens ? usageParts.join(' · ') : '0 tokens used';
+  el.sbUsage.textContent = (u.totalTokens || 0).toLocaleString('en-US') + ' tokens used';
   el.sbUsage.title =
     `Total: ${(u.totalTokens || 0).toLocaleString()}\n` +
     `Input: ${(u.inputTokens || 0).toLocaleString()}` +
@@ -158,20 +152,17 @@ function applyRunState(rs) {
   const prevRunning = state.runState.running;
   state.runState = rs || { running: false };
   const busy = Boolean(state.runState.running);
+  if (!busy || prevRunning && rs?.startedAtMs !== state.lastStart) state.stopping = false;
+  state.lastStart = rs?.startedAtMs;
   document.body.classList.toggle('is-running', busy);
 
   el.runBanner.classList.toggle('show', busy);
-  el.modelSelect.disabled = busy;
-  el.thinkingSelect.disabled = busy || state.stats?.thinkingStyle === 'none';
-  el.btnUndo.disabled = busy || !state.total;
-  el.btnFork.disabled = busy;
-  el.btnCompact.disabled = busy || !state.total;
-  el.stopBtn.disabled = !busy;
+  syncStatus();
   el.composer.placeholder = busy
     ? (state.runState.runningPrompt
       ? 'Steer this run…'
       : 'Queue a follow-up…')
-    : 'Ask anything, / for commands, @ for files…';
+    : 'Describe a task or ask a question…';
   el.runBannerMsg.title = state.runState.queuedPreview || '';
   syncRunTimer();
   updateSendBtn();
@@ -228,6 +219,7 @@ function applySnapshot(snap) {
   }
 
   mountSnapshot(snap);
+  restoreWorkspace();
   applyRunState(snap.runState);
   if (switching && !state.pendingFocusEntryId && matchMedia('(pointer: fine)').matches) {
     el.composer.focus({ preventScroll: true });
@@ -282,6 +274,9 @@ async function diagnoseDisconnect() {
 }
 
 function setConnection(status) {
+  state.connected = status === 'live';
+  updateSendBtn();
+  syncStatus();
   el.connDot.className = 'conn-dot ' + status;
   const label = status === 'live' ? 'Connected' : status === 'error' ? 'Disconnected' : 'Connecting';
   el.connDot.title = label;
@@ -294,33 +289,40 @@ function connectSSE() {
   state.serverStopped = false;
   setConnection('');
   es = new EventSource(scoped('/api/events'));
-  es.addEventListener('jobs', maybeLoadSessions);
+  es.addEventListener('jobs', () => { if (es === source) maybeLoadSessions(); });
 
-  es.onopen = () => {
-    setConnection('live');
-    setConnBanner(false);
-  };
+  // A connection is writable only after its fresh atomic snapshot.
+  const source = es;
+  const listen = (name, fn) => source.addEventListener(name, (event) => {
+    if (source === es && !state.serverStopped) fn(event);
+  });
   es.onerror = () => {
+    if (source !== es || state.serverStopped) return;
     setConnection('error');
     setConnBanner(true, 'Reconnecting…', false, true);
     diagnoseDisconnect();
   };
 
-  es.addEventListener('snapshot', (e) => {
+  listen('snapshot', (e) => {
     setConnection('live');
     setConnBanner(false);
     applySnapshot(JSON.parse(e.data));
   });
-  es.addEventListener('toast', (e) => {
+  listen('toast', (e) => {
     const { message } = JSON.parse(e.data);
     if (message) showToast(message);
   });
-  es.addEventListener('item_add', (e) => {
+  listen('item_add', (e) => {
     const { item } = JSON.parse(e.data);
-    if (item) addItem(item);
+    if (item) { addItem(item); changed(item.id); }
   });
-  es.addEventListener('sessions_changed', maybeLoadSessions);
-  es.addEventListener('assistant_delta', (e) => {
+  listen('span_start', (e) => {
+    const { id, span } = JSON.parse(e.data);
+    const rec = state.items.get(id);
+    if (rec) { rec.item.span = span; changed(id); }
+  });
+  listen('sessions_changed', maybeLoadSessions);
+  listen('assistant_delta', (e) => {
     const { id, kind, delta } = JSON.parse(e.data);
     const rec = state.items.get(id);
     if (!rec) return;
@@ -334,14 +336,22 @@ function connectSSE() {
     }
     scheduleAssistantFlush(id);
   });
-  es.addEventListener('assistant_end', (e) => {
-    const { id, entryId, stopReason } = JSON.parse(e.data);
+  listen('assistant_end', (e) => {
+    const { id, entryId, stopReason, span } = JSON.parse(e.data);
     const rec = state.items.get(id);
     if (!rec) return;
     state.dirtyAssistants.delete(id);
     rec.item.streaming = false;
+    if (span) {
+      rec.item.span = span;
+      rec.refs.inspect.firstElementChild.textContent = duration(rec.item);
+    }
+    rec.node.classList.toggle('tool-request', !rec.item.text && !rec.item.thought);
+    rec.node.querySelector('.speaker').dataset.caption = span?.status === 'failed' ? 'Failed' :
+      span?.status === 'stopped' ? 'Stopped' : 'Tool request';
     if (entryId) rec.item.entryId = entryId;
     if (stopReason) rec.item.stopReason = stopReason;
+    changed(id);
     rec.refs.dirtyThought = false;
     rec.refs.dirtyText = false;
     syncAssistantThought(rec.item, rec.refs);
@@ -351,42 +361,46 @@ function connectSSE() {
     attachCardActions(rec.node, rec.item);
     scheduleFrameFlush(true);
   });
-  es.addEventListener('tool_update', (e) => {
+  listen('tool_update', (e) => {
     const { id, output } = JSON.parse(e.data);
     const rec = state.items.get(id);
     if (!rec) return;
     rec.item.toolOutput = output;
     scheduleToolFlush(id);
   });
-  es.addEventListener('tool_end', (e) => {
+  listen('tool_end', (e) => {
     const { item } = JSON.parse(e.data);
     const rec = state.items.get(item.id);
     if (!rec) return;
     state.dirtyTools.delete(item.id);
     rec.item = item;
+    changed(item.id);
+    if (item.span) rec.refs.inspect.firstElementChild.textContent = duration(item);
     updateToolCardInPlace(rec);
     scheduleFrameFlush(true);
   });
-  es.addEventListener('bash_update', (e) => {
+  listen('bash_update', (e) => {
     const { id, output } = JSON.parse(e.data);
     const rec = state.items.get(id);
     if (!rec) return;
     rec.item.bashOutput = output;
     scheduleBashFlush(id);
   });
-  es.addEventListener('bash_end', (e) => {
+  listen('bash_end', (e) => {
     const { item } = JSON.parse(e.data);
     const rec = state.items.get(item.id);
     if (!rec) return;
     state.dirtyBashes.delete(item.id);
     rec.item = item;
+    changed(item.id);
+    if (item.span) rec.refs.inspect.firstElementChild.textContent = duration(item);
     updateBashCardInPlace(rec);
     attachCardActions(rec.node, rec.item);
     scheduleFrameFlush(true);
   });
-  es.addEventListener('stats', (e) => applyStats(JSON.parse(e.data)));
-  es.addEventListener('run_state', (e) => applyRunState(JSON.parse(e.data)));
-  es.addEventListener('restore_draft', (e) => {
+  listen('stats', (e) => applyStats(JSON.parse(e.data)));
+  listen('run_state', (e) => applyRunState(JSON.parse(e.data)));
+  listen('restore_draft', (e) => {
     const { text, droppedImages } = JSON.parse(e.data);
     if (text) {
       closeAC();
@@ -399,7 +413,7 @@ function connectSSE() {
       showToast(`Unsent image(s) not restored — please re-attach: ${droppedImages.join(', ')}`);
     }
   });
-  es.addEventListener('shutdown', (e) => {
+  listen('shutdown', (e) => {
     const { reason } = JSON.parse(e.data);
     state.serverStopped = true;
     updateSendBtn();
@@ -522,7 +536,18 @@ function initControls() {
     }
   });
   el.stopBtn.addEventListener('click', () => {
-    apiPost('/api/cancel').catch((err) => showToast(err.message));
+    if (state.stopping || !state.connected || !state.runState.running) return;
+    const sid = state.sid;
+    state.stopping = true;
+    updateSendBtn();
+    syncStatus();
+    apiPost('/api/cancel').catch((err) => {
+      if (sid !== state.sid) return;
+      state.stopping = false;
+      syncStatus();
+      updateSendBtn();
+      showToast(err.message);
+    });
   });
 
   if (navigator.platform?.startsWith('Mac')) document.querySelector('.search-key').textContent = '⌘ K';
@@ -541,6 +566,7 @@ function initControls() {
     if (shortcut === 'f') {
       e.preventDefault();
       closeSidebarDrawer();
+      el.consoleTab.click();
       openFindBar();
       return;
     }
@@ -552,6 +578,10 @@ function initControls() {
     if (e.key === 'Escape' && state.find.open) {
       e.preventDefault();
       closeFindBar();
+      return;
+    }
+    if (e.key === 'Escape' && dismissInspector()) {
+      e.preventDefault();
       return;
     }
     if (e.key === 'Escape' && state.runState.running) {
@@ -571,6 +601,7 @@ initSidebar();
 initTranscriptEvents();
 initFind();
 initComposerEvents();
+initHarness();
 initControls();
 initDirectoryPicker();
 
@@ -581,6 +612,7 @@ state.selectSession = (id, extra = '') => {
   closeAC();
   closeSidebarDrawer();
   state.switching = true;
+  state.stopping = false;
   // Keep old controls from acting on the next session while its snapshot loads.
   el.composerCard.inert = el.viewport.inert = el.topbar.inert = true;
   el.btnNew.disabled = true;

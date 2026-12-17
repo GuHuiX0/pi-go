@@ -19,7 +19,7 @@ import { discardDraft, draftPreview } from './composer.js';
 import { openModal } from './modal.js';
 import { focusEntryById } from './find.js';
 
-const drawer = window.matchMedia('(max-width: 760px)');
+const drawer = window.matchMedia('(max-width: 1199px)');
 
 function applySidebarPreference() {
   let collapsed = window.innerWidth < 860;
@@ -40,7 +40,10 @@ export function setSidebarCollapsed(collapsed, user = true) {
   if (user && !drawer.matches) {
     try { localStorage.setItem('pi-go-sb', collapsed ? '1' : '0'); } catch (_) {}
   }
-  if (collapsed && hadFocus) el.btnOpenSb.focus();
+  if (collapsed && hadFocus) {
+    const rail = document.getElementById('railOpen');
+    (rail.getClientRects().length ? rail : el.btnOpenSb).focus();
+  }
   if (!collapsed && user) (drawer.matches ? el.btnCollapseSb : el.sbSearch).focus();
   syncJobTimer();
   if (!collapsed && state.stats && (!state.sessionsLoaded || state.sessionsDirty)) {
@@ -58,7 +61,7 @@ async function openSession(id, entryId = '') {
   if (activating || state.switching) return;
   if (id === state.sid) {
     closeSidebarDrawer();
-    if (entryId) focusEntryById(entryId);
+    if (entryId) { el.consoleTab.click(); focusEntryById(entryId); }
     return;
   }
   activating = true;
@@ -209,7 +212,7 @@ async function onSessionClick(e) {
 let shortDate;
 function sessionDate(updatedAt) {
   if (!updatedAt) return '';
-  shortDate ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+  shortDate ??= new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
   // Keep the calendar date from the server's local 'YYYY-MM-DD HH:mm' string.
   return shortDate.format(new Date(updatedAt.slice(0, 10) + 'T00:00:00'));
 }
@@ -300,6 +303,13 @@ function sameSession(a, b) {
   return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
 }
 
+const groupNames = ['Running', 'Needs attention', 'Pinned', 'Recent'];
+function sessionGroup(s) {
+  if (s.status === 'Running') return groupNames[0];
+  if (['Failed', 'Needs input'].includes(s.status)) return groupNames[1];
+  return groupNames[s.pinned ? 2 : 3];
+}
+
 function renderSidebarList() {
   if (el.sessionsList.querySelector('.sess-rename-input')) return;
   moreRows.disconnect();
@@ -319,6 +329,7 @@ function renderSidebarList() {
       if (!found.has(id)) list.push({ ...hit.session, current: id === state.sid });
     }
   }
+  document.getElementById('sessionCount').textContent = list.length || '';
   const visible = list.slice(0, limit);
   const active = list.find((s) => s.current);
   if (active && !visible.includes(active)) visible.unshift(active);
@@ -343,7 +354,12 @@ function renderSidebarList() {
   }
   if (!rendered.size) el.sessionsList.replaceChildren();
   let cursor = el.sessionsList.firstElementChild;
-  for (const { row } of next.values()) {
+  let lastGroup;
+  for (const { row, session } of next.values()) {
+    const group = q ? '' : sessionGroup(session);
+    if (group && group !== lastGroup) row.dataset.group = group;
+    else delete row.dataset.group;
+    lastGroup = group;
     if (row === cursor) cursor = cursor.nextElementSibling;
     else el.sessionsList.insertBefore(row, cursor);
   }
@@ -505,7 +521,7 @@ async function loadSessions(signal) {
       });
     }
     state.sessions = [...rows.values()].filter((s) => !s.empty).sort(
-      (a, b) => Number(b.status === 'Running') - Number(a.status === 'Running')
+      (a, b) => groupNames.indexOf(sessionGroup(a)) - groupNames.indexOf(sessionGroup(b))
     );
     state.sessionsLoaded = true;
     renderSidebarList();

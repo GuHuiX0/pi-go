@@ -86,6 +86,7 @@ type ModelDTO struct {
 
 // RunStateDTO describes active generation/tool execution and steering queues.
 type RunStateDTO struct {
+	Outcome       string `json:"outcome,omitempty"`
 	Running       bool   `json:"running"`
 	RunningPrompt bool   `json:"runningPrompt"`
 	RunLabel      string `json:"runLabel"`

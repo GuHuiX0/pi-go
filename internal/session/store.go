@@ -85,8 +85,23 @@ type ConfigRecord struct {
 	ThinkingLevel llm.ThinkingLevel `json:"thinking_level,omitempty"`
 }
 
+// Span describes execution only. The model never receives this metadata.
+// Offsets are fractional milliseconds from Epoch, measured on a monotonic clock.
+type Span struct {
+	RunID     string   `json:"runId"`
+	ID        string   `json:"spanId"`
+	ParentID  string   `json:"parentSpanId,omitempty"`
+	DependsOn []string `json:"dependsOn,omitempty"`
+	Epoch     int64    `json:"epochMs"`
+	Queued    float64  `json:"queuedOffsetMs"`
+	Start     float64  `json:"startOffsetMs"`
+	End       float64  `json:"endOffsetMs,omitempty"`
+	Status    string   `json:"status"`
+}
+
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
+	Spans        []Span            `json:"spans,omitempty"`
 	Type         EntryType         `json:"type"`
 	Version      int               `json:"version,omitempty"`
 	ID           string            `json:"id"`
@@ -266,8 +281,17 @@ func (s *Store) ForEachEntry(fn func(Entry) bool) {
 	}
 }
 
+func cloneSpans(src []Span) []Span {
+	dst := append([]Span(nil), src...)
+	for i := range dst {
+		dst[i].DependsOn = append([]string(nil), src[i].DependsOn...)
+	}
+	return dst
+}
+
 func cloneEntry(e Entry) Entry {
 	cp := e
+	cp.Spans = cloneSpans(e.Spans)
 	if e.Content != nil {
 		cp.Content = llm.CloneContent(e.Content)
 	}
@@ -334,6 +358,11 @@ func (s *Store) AppendContentWithDiffs(content *genai.Content, model, stopReason
 // diffs and formatted metadata summaries (kept out of FunctionResponse payloads) and returns the
 // assigned entry ID.
 func (s *Store) AppendContentWithToolData(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs, toolMeta map[string]string) (string, error) {
+	return s.AppendTracedContent(content, model, stopReason, usage, toolDiffs, toolMeta, nil)
+}
+
+// AppendTracedContent records one model span or one span per tool response in request order.
+func (s *Store) AppendTracedContent(content *genai.Content, model, stopReason string, usage *llm.Usage, toolDiffs, toolMeta map[string]string, spans []Span) (string, error) {
 	var uCopy *llm.Usage
 	if usage != nil {
 		u := *usage
@@ -351,6 +380,7 @@ func (s *Store) AppendContentWithToolData(content *genai.Content, model, stopRea
 		Usage:      uCopy,
 		ToolDiffs:  diffsCopy,
 		ToolMeta:   metaCopy,
+		Spans:      cloneSpans(spans),
 	})
 }
 
@@ -618,9 +648,14 @@ func writeSessionFile(srcPath, dstPath string, hdr Entry, entries []Entry) error
 }
 
 func (s *Store) AppendBash(rec BashRecord) (string, error) {
+	return s.AppendTracedBash(rec, nil)
+}
+
+func (s *Store) AppendTracedBash(rec BashRecord, spans []Span) (string, error) {
 	r := rec
 	return s.appendEntry(Entry{
 		Type:      EntryBash,
+		Spans:     cloneSpans(spans),
 		ID:        NewID(),
 		Timestamp: time.Now().UTC(),
 		Bash:      &r,
