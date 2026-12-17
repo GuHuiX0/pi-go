@@ -1,0 +1,741 @@
+From b641c02825cf7ab1da357489d6c123e9733c6d5e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 16 Dec 2026 21:31:47 -0500
+Subject: [PATCH] Fix streamed code highlighting, nested Markdown and session
+ refresh across folders
+
+Handle quoted, listed and indented code consistently. Bound syntax previews, retry a transient module failure and retain escaped plain-text fallback. Cancel stale sidebar fetches and keep worker-only rows stable within the selected workspace.
+---
+ README.md                       |   6 +-
+ internal/web/static/app.css     |   5 +-
+ internal/web/static/app.js      |   4 +-
+ internal/web/static/cards.js    |   2 +-
+ internal/web/static/markdown.js | 161 +++++++++++++++++++++++++-------
+ internal/web/static/sidebar.js  |  59 +++++++++---
+ internal/web/static/state.js    |   4 +-
+ scripts/highlight.test.mjs      |  30 ++++++
+ scripts/markdown.test.mjs       |  53 +++++++++++
+ scripts/web.test.cjs            |  75 ++++++++++++++-
+ 10 files changed, 336 insertions(+), 63 deletions(-)
+ create mode 100644 scripts/highlight.test.mjs
+
+diff --git a/README.md b/README.md
+index b5c0e39..21b97a2 100644
+--- a/README.md
++++ b/README.md
+@@ -89,8 +89,8 @@ go build -o pi.exe ./cmd/pi
+ ### WebUI Shortcuts & Security
+ 
+ - Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+-- The sidebar hides unused sessions. A draft remains accessible in the tab where you entered it. Bash cards start collapsed.
+-- Fenced code has local syntax highlighting. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
++- The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
++- Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
+ - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
+ 
+ - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
+@@ -112,5 +112,5 @@ go build -o pi.exe ./cmd/pi
+ 
+ ## WebUI checks
+ 
+-- Run `go test ./...` and `node --test scripts/markdown.test.mjs` (Node 22.7+).
++- Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
+ - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.
+diff --git a/internal/web/static/app.css b/internal/web/static/app.css
+index bf762c9..09a4650 100644
+--- a/internal/web/static/app.css
++++ b/internal/web/static/app.css
+@@ -1043,8 +1043,9 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
+ 
+ .code-wrap code { font: inherit; }
+ .hljs-comment, .hljs-quote { color: var(--text-secondary); font-style: italic; }
+-.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name { color: var(--purple); }
+-.hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class { color: var(--link); }
++.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name, .hljs-operator { color: var(--purple); }
++.hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class,
++.hljs-selector-id, .hljs-property, .hljs-section { color: var(--link); }
+ .hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute { color: var(--diff-add-fg); }
+ .hljs-number, .hljs-literal, .hljs-symbol, .hljs-variable, .hljs-bullet { color: var(--amber); }
+ .hljs-deletion, .hljs-doctag { color: var(--diff-del-fg); }
+diff --git a/internal/web/static/app.js b/internal/web/static/app.js
+index 871a8c2..c5ee9ea 100644
+--- a/internal/web/static/app.js
++++ b/internal/web/static/app.js
+@@ -35,7 +35,7 @@ import {
+   updateToolCardInPlace,
+ } from './transcript.js';
+ import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
+-import { clearSidebarSearch, closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
++import { closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed, switchSidebarSession } from './sidebar.js';
+ import {
+   closeAC,
+   initComposerEvents,
+@@ -219,7 +219,7 @@ function applySnapshot(snap) {
+     // The first snapshot may arrive after the user has started typing.
+     if (previous || switching) {
+       loadDraft(state.sid, nextDraft);
+-      clearSidebarSearch();
++      switchSidebarSession(previous);
+     }
+     nextDraft = '';
+     state.followTail = true;
+diff --git a/internal/web/static/cards.js b/internal/web/static/cards.js
+index 2cbe0c3..e2fe442 100644
+--- a/internal/web/static/cards.js
++++ b/internal/web/static/cards.js
+@@ -520,7 +520,7 @@ export function createCard(item, expand = state.expandTools) {
+       const txt = document.createElement('div');
+       txt.className = 'user-text';
+       // Preserve whitespace in ordinary prompts and the original text for rewind.
+-      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)/.test(item.text) && renderMarkdown(item.text);
++      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)|^(?: {4}| {0,3}\t)/m.test(item.text) && renderMarkdown(item.text);
+       if (rich && (rich.includes('class="code-wrap"') || rich.includes('class="katex"'))) {
+         txt.classList.add('md');
+         txt.innerHTML = rich;
+diff --git a/internal/web/static/markdown.js b/internal/web/static/markdown.js
+index ad61d83..7d5d437 100644
+--- a/internal/web/static/markdown.js
++++ b/internal/web/static/markdown.js
+@@ -3,10 +3,12 @@
+ // Keep both optional libraries off the startup path. On their first use, show
+ // escaped source immediately, then upgrade only the placeholders still mounted.
+ // Later renders are synchronous and don't need placeholders or DOM scans.
+-function renderer(load, selector, enhance) {
++function renderer(path, selector, enhance) {
+   let library, loading;
+   function start() {
+-    return loading ??= load().then(({ default: module }) => {
++    // A rejected dynamic import can stay in the browser's module map. Retry
++    // once with a distinct URL, sharing both attempts across all placeholders.
++    return loading ??= import(path).catch(() => import(path + '?retry')).then(({ default: module }) => {
+       library = module;
+       if (typeof document !== 'undefined') {
+         const nodes = document.querySelectorAll(selector);
+@@ -24,9 +26,9 @@ function renderer(load, selector, enhance) {
+   };
+ }
+ 
+-const syntax = renderer(() => import('./highlight.min.js'), '[data-highlight]',
++const syntax = renderer('./highlight.min.js', '[data-highlight]',
+   (node) => highlight(node.textContent, node.dataset.highlight));
+-const math = renderer(() => import('./katex.min.js'), '[data-math]', (node) => {
++const math = renderer('./katex.min.js', '[data-math]', (node) => {
+   const raw = node.textContent;
+   const n = Number(node.dataset.math); // Delimiter length, zero for a math fence.
+   return renderMath(n ? raw.slice(n, -n) : raw, node.hasAttribute('data-display'), raw);
+@@ -143,20 +145,35 @@ function displayEnd(line) {
+   return end && !trimmed.includes(end, 2) ? end : '';
+ }
+ 
++const AUTO_LIMIT = 8192;
++const AUTO_LANGUAGES = ['go', 'python', 'javascript', 'bash', 'json', 'sql', 'rust'];
++
++function isPlainLanguage(lang) {
++  return /^(?:language-)?(?:plain|plaintext|text|txt|none|nohighlight)$/i.test(lang);
++}
++
+ function highlight(code, lang) {
+-  if (!code || code.length > (lang ? 96 * 1024 : 8192) || /^(?:plain|plaintext|text|txt)$/i.test(lang)) {
++  let language = lang.toLowerCase().replace(/^language-/, '');
++  if (!code || code.length > (language ? 96 * 1024 : AUTO_LIMIT) || isPlainLanguage(lang)) {
+     return escHtml(code);
+   }
+   const hljs = syntax.value;
+   if (!hljs) return `<span data-highlight="${escHtml(lang)}">${escHtml(code)}</span>`;
+-  const language = lang.toLowerCase();
++  // Highlight.js treats "shell" as a terminal transcript requiring prompts.
++  if (language === 'shell' && !/^[ \t]*[$%>] /m.test(code)) language = 'bash';
++  if (/^(?:vue|svelte|astro)$/.test(language)) language = 'xml';
+   try {
+-    if (!language) {
+-      return hljs.highlightAuto(code, ['go', 'python', 'javascript', 'bash', 'json', 'sql', 'rust']).value;
++    if (!hljs.getLanguage(language)) {
++      return code.length <= AUTO_LIMIT ? hljs.highlightAuto(code, AUTO_LANGUAGES).value : escHtml(code);
+     }
+-    if (hljs.getLanguage(language)) {
+-      return hljs.highlight(code, { language, ignoreIllegals: true }).value;
++    const { value } = hljs.highlight(code, { language, ignoreIllegals: true });
++    // Some grammars leave a lone command or method call entirely unmarked.
++    // Only decorate short, already-escaped output that has no HTML tags.
++    if (code.length > AUTO_LIMIT || value.includes('<')) return value;
++    if (/^(?:bash|sh|zsh)$/.test(language)) {
++      return value.replace(/^([ \t]*)([A-Za-z_][\w.-]*)/gm, '$1<span class="hljs-built_in">$2</span>');
+     }
++    return value.replace(/\b([a-zA-Z_]\w*)(?=\()/g, '<span class="hljs-title">$1</span>');
+   } catch {
+     // A language grammar failure must not prevent loading the transcript.
+   }
+@@ -175,8 +192,15 @@ function codeBlock(code, lang) {
+ 
+ export function matchOpenFence(line) {
+   const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)/);
+-  if (!m || line.includes('`', m[0].length)) return null;
+-  return { marker: m[1][0], len: m[1].length, lang: m[2] };
++  if (m) {
++    if (m[1][0] === '`' && line.includes('`', m[0].length)) return null;
++    return { marker: m[1][0], len: m[1].length, lang: m[2] };
++  }
++  // Models sometimes omit the newline after a short introduction. Accept
++  // only a trailing fence and optional language, never an inline code span.
++  if ((!line.includes('```') && !line.includes('~~~')) || LIST_ITEM_RE.test(line)) return null;
++  const intro = line.match(/^([^`~>]+[:：])[ \t]*(`{3,}|~{3,})[ \t]*([\w.+#-]*)[ \t]*$/);
++  return intro && { marker: intro[2][0], len: intro[2].length, lang: intro[3], intro: intro[1] };
+ }
+ 
+ export function isClosingFence(line, fenceLen, marker = '`') {
+@@ -188,7 +212,36 @@ export function isPotentialFencePrefix(partial) {
+   return partial.length > 0 && /^[ \t]*(`+|~+)[ \t]*$/.test(partial);
+ }
+ 
+-const LIST_ITEM_RE = /^([ \t]*)([-*]|\d+\.)\s+(.*)$/;
++const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d+[.)])[ \t]+(.*)$/;
++const QUOTE_RE = /^ {0,3}>[ \t]?/;
++const INDENT_RE = /^(?: {4}| {0,3}\t)/;
++
++function listFence(item) {
++  if (!item) return null;
++  const fence = matchOpenFence(item[3]);
++  if (fence) fence.listIndent = item[0].length - item[3].length;
++  return fence;
++}
++
++function fenceIntro(fence) {
++  return fence.intro ? `<p>${renderInlineMd(fence.intro)}</p>` : '';
++}
++
++function readFence(lines, i, fence) {
++  const body = [];
++  const indent = fence.listIndent || 0;
++  for (i++; i < lines.length; i++) {
++    const line = lines[i];
++    if (isClosingFence(line, fence.len, fence.marker)) {
++      i++;
++      break;
++    }
++    if (indent && LIST_ITEM_RE.test(line) && line.search(/\S/) < indent) break;
++    body.push(indent ? line.slice(Math.min(indent, line.match(/^[ \t]*/)[0].length)) : line);
++  }
++  return { html: fenceIntro(fence) + codeBlock(body.join('\n'), fence.lang), nextIdx: i };
++}
++
+ const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+ 
+ function listIndentWidth(ws) {
+@@ -208,8 +261,10 @@ function parseListBlock(lines, startIdx) {
+     const m = lines[i].match(LIST_ITEM_RE);
+     if (!m) break;
+     const indent = listIndentWidth(m[1]);
+-    const tag = /^\d+\.$/.test(m[2]) ? 'ol' : 'ul';
+-    const content = renderInlineMd(m[3]);
++    const tag = /^\d/.test(m[2]) ? 'ol' : 'ul';
++    const fence = listFence(m);
++    const block = fence && readFence(lines, i, fence);
++    const content = block ? block.html : renderInlineMd(m[3]);
+ 
+     if (stack.length === 0) {
+       html += `<${tag}><li>${content}`;
+@@ -236,7 +291,7 @@ function parseListBlock(lines, startIdx) {
+         top.liOpen = true;
+       }
+     }
+-    i++;
++    i = block ? block.nextIdx : i + 1;
+   }
+ 
+   while (stack.length > 0) {
+@@ -250,6 +305,10 @@ function parseListBlock(lines, startIdx) {
+ export function renderMarkdown(text) {
+   if (!text) return '';
+   const lines = String(text).replace(/\r\n/g, '\n').split('\n');
++  return renderBlocks(lines, 0);
++}
++
++function renderBlocks(lines, depth) {
+   const out = [];
+   let i = 0;
+ 
+@@ -257,15 +316,20 @@ export function renderMarkdown(text) {
+     const line = lines[i];
+     const fence = matchOpenFence(line);
+     if (fence) {
+-      const lang = fence.lang;
+-      const codeLines = [];
+-      i++;
+-      while (i < lines.length && !isClosingFence(lines[i], fence.len, fence.marker)) {
+-        codeLines.push(lines[i]);
+-        i++;
++      const block = readFence(lines, i, fence);
++      out.push(block.html);
++      i = block.nextIdx;
++      continue;
++    }
++
++    // Indentation can start a block but cannot interrupt a paragraph.
++    if (line.trim() && INDENT_RE.test(line) && !LIST_ITEM_RE.test(line)) {
++      const body = [];
++      while (i < lines.length && (!lines[i].trim() || INDENT_RE.test(lines[i]))) {
++        body.push(lines[i++].replace(INDENT_RE, ''));
+       }
+-      if (i < lines.length) i++;
+-      out.push(codeBlock(codeLines.join('\n'), lang));
++      while (body.length && !body.at(-1).trim()) body.pop();
++      out.push(codeBlock(body.join('\n'), ''));
+       continue;
+     }
+ 
+@@ -291,13 +355,14 @@ export function renderMarkdown(text) {
+       continue;
+     }
+ 
+-    if (/^>\s?/.test(line)) {
++    if (QUOTE_RE.test(line)) {
+       const bq = [];
+-      while (i < lines.length && /^>\s?/.test(lines[i])) {
+-        bq.push(renderInlineMd(lines[i].replace(/^>\s?/, '')));
+-        i++;
++      while (i < lines.length && QUOTE_RE.test(lines[i])) {
++        bq.push(lines[i++].replace(QUOTE_RE, ''));
+       }
+-      out.push(`<blockquote>${bq.join('<br>')}</blockquote>`);
++      // Bound recursive parsing even for an untrusted, deeply nested quote.
++      const contents = depth < 12 ? renderBlocks(bq, depth + 1) : bq.map(renderInlineMd).join('<br>');
++      out.push(`<blockquote>${contents}</blockquote>`);
+       continue;
+     }
+ 
+@@ -331,7 +396,7 @@ export function renderMarkdown(text) {
+       (!para.length || !displayEnd(lines[i])) &&
+       !/^---+$/.test(lines[i].trim()) &&
+       !HEADING_RE.test(lines[i]) &&
+-      !/^>\s?/.test(lines[i]) &&
++      !QUOTE_RE.test(lines[i]) &&
+       !LIST_ITEM_RE.test(lines[i]) &&
+       !(/^\s*\|.+\|\s*$/.test(lines[i]) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
+     ) {
+@@ -361,6 +426,7 @@ function clearTailTimer(refs) {
+ function createLiveCodeNode(refs, fence, codeStart) {
+   clearTailTimer(refs);
+   refs.lastTailText = '';
++  if (fence.intro) refs.mdBlocks.insertAdjacentHTML('beforeend', fenceIntro(fence));
+   refs.mdTail.innerHTML = codeBlock('', fence.lang);
+   refs.liveCodeEl = refs.mdTail.querySelector('pre code');
+   refs.liveCodeStart = codeStart;
+@@ -380,11 +446,26 @@ function appendLiveCodeDelta(text, refs, completeLineEnd) {
+     if (last && last.length < 8192) last.appendData(delta);
+     else refs.liveCodeEl.insertAdjacentText('beforeend', delta);
+     refs.liveCodeRendered = appendEnd;
++
++    // Coalesce previews and bound re-tokenization during long streams.
++    // Text still appears immediately, even before the highlighter loads.
++    const lang = refs.liveCodeLang;
++    if (!refs.tailTimer && lang !== 'math' && !isPlainLanguage(lang) &&
++        appendEnd - refs.liveCodeStart <= AUTO_LIMIT) {
++      refs.tailTimer = setTimeout(() => {
++        refs.tailTimer = null;
++        const el = refs.liveCodeEl;
++        if (el?.isConnected && refs.liveCodeRendered - refs.liveCodeStart <= AUTO_LIMIT) {
++          el.innerHTML = highlight(el.textContent, lang);
++        }
++      }, 120);
++    }
+   }
+ }
+ 
+ function promoteLiveCodeNode(text, refs, codeEnd, nextCommittedOffset) {
+-  // Highlight once on completion, preserving scroll position and fold state.
++  clearTailTimer(refs);
++  // Finish the whole block, preserving scroll position and fold state.
+   const code = text.slice(refs.liveCodeStart, codeEnd);
+   if (refs.liveCodeLang === 'math') {
+     refs.mdBlocks.insertAdjacentHTML('beforeend', codeBlock(code, refs.liveCodeLang));
+@@ -450,6 +531,8 @@ export function flushIncrementalMarkdown(item, refs) {
+   let pos = Math.max(baseOffset, refs.scanPos || 0);
+   let searchFrom = Math.max(pos, refs.scannedLength || 0);
+   let mathEnd = refs.mathEnd || '';
++  let nested = refs.listFence;
++  let indented = refs.indentedCode;
+   let fence = null;
+   let codeStart = 0;
+ 
+@@ -457,12 +540,18 @@ export function flushIncrementalMarkdown(item, refs) {
+     const nl = text.indexOf('\n', searchFrom);
+     if (nl === -1) break;
+     const line = text.slice(pos, nl);
++    if (indented && line.trim() && !INDENT_RE.test(line)) indented = false;
++    if (nested && LIST_ITEM_RE.test(line) && line.search(/\S/) < nested.listIndent) nested = null;
+     if (fence) {
+       if (isClosingFence(line, fence.len, fence.marker)) {
+         refs.committedOffset = nl + 1;
+         fence = null;
+       }
+-    } else {
++    } else if (nested) {
++      // The closing marker belongs to the list. Never promote it to a new
++      // top-level fence, even if it arrives in a different network chunk.
++      if (isClosingFence(line, nested.len, nested.marker)) nested = null;
++    } else if (!indented) {
+       const open = matchOpenFence(line);
+       if (open) {
+         mathEnd = '';
+@@ -474,7 +563,11 @@ export function flushIncrementalMarkdown(item, refs) {
+       } else if (!line.trim()) {
+         refs.committedOffset = nl + 1;
+       } else {
+-        mathEnd = displayEnd(line);
++        const list = LIST_ITEM_RE.exec(line);
++        nested = listFence(list);
++        // Interior blank lines are part of an indented code block.
++        indented = !list && pos === refs.committedOffset && INDENT_RE.test(line);
++        if (!indented) mathEnd = displayEnd(line);
+       }
+     }
+     pos = searchFrom = nl + 1;
+@@ -482,6 +575,8 @@ export function flushIncrementalMarkdown(item, refs) {
+   refs.scanPos = pos;
+   refs.scannedLength = text.length;
+   refs.mathEnd = mathEnd;
++  refs.listFence = nested;
++  refs.indentedCode = indented;
+ 
+   if (refs.committedOffset > baseOffset) {
+     const html = renderMarkdown(text.slice(baseOffset, refs.committedOffset));
+diff --git a/internal/web/static/sidebar.js b/internal/web/static/sidebar.js
+index 86c162f..6e55c60 100644
+--- a/internal/web/static/sidebar.js
++++ b/internal/web/static/sidebar.js
+@@ -366,7 +366,7 @@ function renderSidebarList() {
+   syncJobTimer();
+ }
+ 
+-export function clearSidebarSearch() {
++function clearSidebarSearch() {
+   el.sbSearch.value = '';
+   resetResults();
+ }
+@@ -434,14 +434,35 @@ function syncJobTimer() {
+ // A single action can emit jobs, sessions_changed and run_state together.
+ // Merge these notifications while retaining changes arriving during the fetch.
+ let refresh;
++export function switchSidebarSession(previous) {
++  clearSidebarSearch();
++  refresh?.controller.abort();
++  refresh = null;
++
++  // The new snapshot already owns the transcript. Don't leave the old session
++  // selected while waiting for its replacement list, or rebuild all rows twice.
++  for (const s of state.sessions) s.current = s.id === state.sid;
++  for (const id of [previous, state.sid]) {
++    const row = rendered.get(id)?.row;
++    const selected = id === state.sid;
++    row?.classList.toggle('current', selected);
++    row?.querySelector('[aria-current]')?.setAttribute('aria-current', String(selected));
++  }
++}
++
+ export function maybeLoadSessions() {
+   state.sessionsDirty = true;
+   if (isSidebarCollapsed() || state.switching) return;
+-  if (!refresh) refresh = new Promise(requestAnimationFrame).then(loadSessions);
+-  return refresh;
++  if (!refresh) {
++    const controller = new AbortController();
++    const promise = new Promise(requestAnimationFrame).then(() => loadSessions(controller.signal));
++    refresh = { controller, promise };
++  }
++  return refresh.promise;
+ }
+ 
+-async function loadSessions() {
++async function loadSessions(signal) {
++  if (signal.aborted) return;
+   if (isSidebarCollapsed() || state.switching) {
+     refresh = null;
+     return;
+@@ -450,10 +471,10 @@ async function loadSessions() {
+   const sid = state.sid;
+   try {
+     const [sessionsRes, jobsRes] = await Promise.all([
+-      state.stats?.ephemeral ? {} : apiMethod('GET', '/api/sessions'),
+-      apiMethod('GET', '/api/jobs'),
++      state.stats?.ephemeral ? {} : apiMethod('GET', '/api/sessions', undefined, signal),
++      apiMethod('GET', '/api/jobs', undefined, signal),
+     ]);
+-    if (sid !== state.sid) return;
++    if (signal.aborted || sid !== state.sid) return;
+     if (isSidebarCollapsed()) {
+       state.sessionsDirty = true;
+       return;
+@@ -464,16 +485,22 @@ async function loadSessions() {
+       s.current = s.id === sid;
+       rows.set(s.id, s);
+     }
++    // The hub enumerates workers in Go map order. Sort just those workers so
++    // job-only rows stay put, preserving the saved list's pin and date order.
++    jobsRes.sort((a, b) => a.id.localeCompare(b.id));
+     for (const j of jobsRes) {
+-      const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
+-      // Keep unsent drafts reachable when switching away from a blank chat.
+-      const draft = j.empty && j.id !== sid && draftPreview(j.id);
++      const old = rows.get(j.id);
++      const draft = j.id !== sid && draftPreview(j.id);
++      // The saved list is scoped to this folder (or a shared --session-dir).
++      // A resident worker alone must not bring back an unrelated idle chat.
++      if (!old && j.cwd && j.cwd !== state.stats.cwd && !j.ephemeral && !draft &&
++          !['Running', 'Needs input', 'Failed'].includes(j.status)) continue;
+       rows.set(j.id, {
+         ...old,
+         ...j,
+-        title: old.title || j.title,
++        title: old?.title || j.title,
+         empty: j.empty && !draft,
+-        preview: draft ? 'Draft · ' + draft : old.preview || j.preview,
++        preview: j.empty && draft ? 'Draft · ' + draft : old?.preview || j.preview,
+         current: j.id === sid,
+       });
+     }
+@@ -483,12 +510,14 @@ async function loadSessions() {
+     state.sessionsLoaded = true;
+     renderSidebarList();
+   } catch (_) {
+-    if (sid === state.sid) {
++    if (!signal.aborted && sid === state.sid) {
+       state.sessionsLoaded = false;
+       showToast('Could not refresh sessions.');
+     }
+   } finally {
+-    refresh = null;
+-    if (state.sessionsDirty) return maybeLoadSessions();
++    if (!signal.aborted) {
++      refresh = null;
++      if (state.sessionsDirty) return maybeLoadSessions();
++    }
+   }
+ }
+diff --git a/internal/web/static/state.js b/internal/web/static/state.js
+index b00e4fb..ed1b67f 100644
+--- a/internal/web/static/state.js
++++ b/internal/web/static/state.js
+@@ -201,8 +201,8 @@ export function scoped(path) {
+   return url.pathname + url.search;
+ }
+ 
+-export async function apiMethod(method, path, body) {
+-  const opts = { method, credentials: 'same-origin' };
++export async function apiMethod(method, path, body, signal) {
++  const opts = { method, credentials: 'same-origin', signal };
+   if (body !== undefined) {
+     opts.headers = { 'Content-Type': 'application/json' };
+     opts.body = JSON.stringify(body);
+diff --git a/scripts/highlight.test.mjs b/scripts/highlight.test.mjs
+new file mode 100644
+index 0000000..19405a8
+--- /dev/null
++++ b/scripts/highlight.test.mjs
+@@ -0,0 +1,30 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { renderMarkdown } from '../internal/web/static/markdown.js';
++
++const fence = (lang, code) => renderMarkdown('~~~' + lang + '\n' + code + '\n~~~');
++
++test('shell scripts, prompts and lone calls all get visible tokens', () => {
++  assert.match(fence('shell', 'echo hello'), /hljs-built_in">echo/);
++  assert.match(fence('shell', '# setup\necho hello'), /hljs-comment"># setup/);
++  assert.match(fence('shell', '$ echo hello'), /hljs-meta prompt_">\$ /);
++  assert.match(fence('bash', 'git status'), /hljs-built_in">git/);
++  assert.match(fence('go', 'fmt.Println(x)'), /hljs-title">Println/);
++});
++
++test('template aliases and short unknown code use bundled grammars and escape markup', () => {
++  assert.match(fence('vue', '<template>Hello</template>'), /hljs-name">template/);
++  assert.match(fence('my-dsl', 'const x = 1;'), /hljs-keyword">const/);
++  for (const lang of ['vue', 'go', 'shell', 'my-dsl']) {
++    assert.doesNotMatch(fence(lang, '<img src=x onerror=alert(1)>'), /<img/);
++  }
++});
++
++test('plain text and oversized blocks stay escaped without syntax spans', () => {
++  for (const [lang, size] of [['txt', 1], ['plain', 1], ['language-plaintext', 1],
++    ['', 8192], ['unknown', 8192], ['js', 96 * 1024]]) {
++    const html = fence(lang, 'const x = 1 < 2;' + ' '.repeat(size));
++    assert.match(html, /const x = 1 &lt; 2;/);
++    assert.doesNotMatch(html, /hljs-/);
++  }
++});
+diff --git a/scripts/markdown.test.mjs b/scripts/markdown.test.mjs
+index 560afcf..e7a5f67 100644
+--- a/scripts/markdown.test.mjs
++++ b/scripts/markdown.test.mjs
+@@ -122,3 +122,56 @@ test('the browser upgrades escaped code and math independently, once per library
+   assert.deepEqual(scans, ['[data-highlight]', '[data-math]']);
+   assert.deepEqual(upgrades, ['markdown-upgraded', 'markdown-upgraded']);
+ });
++
++test('quote and list markers stay outside the code and preserve following prose', () => {
++  const quote = renderMarkdown('  > ~~~go\n  > func f() {}\n  > ~~~\nDone');
++  assert.match(quote, /^<blockquote><div class="code-wrap">/);
++  assert.match(quote, /hljs-keyword">func/);
++  assert.ok(quote.endsWith('</blockquote><p>Done</p>'));
++
++  const list = renderMarkdown('1. ```text\n   x < y\n     nested\n   ```\n2. Done');
++  assert.ok(list.startsWith('<ol><li><div class="code-wrap">'));
++  assert.ok(list.includes('<code>x &lt; y\n  nested</code>'));
++  assert.ok(list.endsWith('</li><li>Done</li></ol>'));
++});
++
++test('indented code preserves internal blanks and leaves ordinary paragraphs alone', () => {
++  const html = renderMarkdown('Example\n\n    func f() {\n\n\t  return\n    }\n\nAfter');
++  assert.equal(html.match(/class="code-wrap"/g).length, 1);
++  assert.match(html, /hljs-keyword">func/);
++  assert.ok(html.replace(/<[^>]+>/g, '').includes('func f() {\n\n  return\n}'));
++  assert.ok(html.endsWith('<p>After</p>'));
++  assert.equal(renderMarkdown('a\n    b'), '<p>a<br>    b</p>');
++});
++
++test('streamed container blocks match a saved response across split delimiters', () => {
++  for (const text of [
++    '- ```go\n  func f() {\n\n    return\n  }\n  ```\n\nDone',
++    '> ~~~js\n> const n = 1;\n> ~~~\n\nDone',
++    'Example\n\n    func f() {\n\n      return\n    }\n\nDone',
++  ]) {
++    const expected = renderMarkdown(text);
++    for (const width of [1, 2, 5, 17]) {
++      const refs = streamRefs();
++      const item = { text: '', streaming: true };
++      for (let pos = 0; pos < text.length; pos += width) {
++        item.text += text.slice(pos, pos + width);
++        flushIncrementalMarkdown(item, refs);
++      }
++      item.streaming = false;
++      flushIncrementalMarkdown(item, refs);
++      assert.equal(refs.mdBlocks.html, expected);
++      assert.equal(refs.mdTail.innerHTML, '');
++    }
++  }
++});
++
++test('a fence following a colon keeps its introduction and subsequent prose', () => {
++  for (const intro of ['Here it is: ', '示例：']) {
++    const html = renderMarkdown(intro + '```js\nconst x = 1;\n```\nNext');
++    assert.ok(html.startsWith('<p>' + intro.trim() + '</p><div class="code-wrap">'));
++    assert.match(html, /hljs-keyword">const/);
++    assert.ok(html.endsWith('<p>Next</p>'));
++  }
++  assert.doesNotMatch(renderMarkdown('Use: ```literal```'), /code-wrap/);
++});
+diff --git a/scripts/web.test.cjs b/scripts/web.test.cjs
+index a915931..aa823af 100644
+--- a/scripts/web.test.cjs
++++ b/scripts/web.test.cjs
+@@ -13,11 +13,12 @@ const { chromium } = require('playwright');
+ 
+ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t) => {
+   // Use the production Go server, including its cookie, CSP, event stream and
+-  // on-disk sessions. Only the upstream model is simulated.
++  // on-disk sessions with a simulated upstream model.
+   const dir = mkdtempSync(join(tmpdir(), 'pi-web-'));
+   const binary = join(dir, process.platform === 'win32' ? 'pi.exe' : 'pi');
+   let pi, browser;
+-  const model = createServer((req, res) => {
++  const closeFence = Promise.withResolvers();
++  const model = createServer(async (req, res) => {
+     req.resume();
+     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+     const send = (text, finishReason) => {
+@@ -25,7 +26,9 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+       res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }] }) + '\n\n');
+     };
+     send('## ');
+-    send('Example\n\n```go\nfunc main() {}\n```\n\n');
++    send('Example\n\n```go\nfunc main() {}');
++    await closeFence.promise;
++    send('\n```\n\n');
+     send('Inline math $x^2$.', 'STOP');
+     res.end();
+   });
+@@ -79,13 +82,22 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+   assert.ok(options.y >= card.y + card.height && options.y + options.height <= page.viewportSize().height);
+   await box.press('Escape');
+   assert.deepEqual(libraries, []);
++  // The first import fails while the model is still emitting the block.
++  await page.route('**/highlight.min.js', (route) => route.abort(), { times: 1 });
+   await box.fill('First request');
+   await box.press('Enter');
+-  await page.waitForSelector('.hljs-keyword');
++  try {
++    await page.waitForSelector('.md-tail .hljs-keyword');
++    assert.equal(await page.locator('pre code').textContent(), 'func main() {}');
++  } finally {
++    closeFence.resolve();
++  }
++  await page.waitForSelector('.md-blocks .hljs-keyword');
+   assert.equal(await cover.isVisible(), false);
+   await page.waitForSelector('math msup', { state: 'attached' });
+   await page.waitForSelector('body:not(.is-running)');
+-  assert.equal(libraries.length, 2);
++  assert.equal(libraries.filter((path) => path.endsWith('highlight.min.js')).length, 2);
++  assert.equal(libraries.filter((path) => path.endsWith('katex.min.js')).length, 1);
+ 
+   await box.fill('Unsent draft');
+   await box.press('Home');
+@@ -130,5 +142,58 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+   await page.click('#btnOpenSb');
+   await page.keyboard.press('Escape');
+   await page.waitForSelector('#btnOpenSb');
++
++  await t.test('a directory switch clears the old selection and keeps sidebar paging stable', async () => {
++    await page.setViewportSize({ width: 1366, height: 768 });
++    const previous = await page.locator('.sess-row.current').getAttribute('data-session');
++    const cwd = await page.locator('#sbCwd').textContent();
++    await page.click('#chooseCwd');
++    await page.locator('#cwdFolders').getByRole('button', { name: 'sessions', exact: true }).click();
++    const next = await page.locator('#cwdPath').inputValue();
++
++    // Keep the real activation and snapshot. Control only the sidebar responses
++    // to reproduce a slow fetch and an unordered jobs list at the first page edge.
++    const sessions = Array.from({ length: 44 }, (_, i) => ({ id: 'saved-' + i, cwd: next }));
++    sessions.push({ id: 'shared', cwd });
++    const jobs = [
++      { id: 'idle', cwd, status: 'Done' },
++      { id: previous, cwd, status: 'Done' }, // Owns the unsent draft.
++      { id: 'running', cwd, status: 'Running' },
++      { id: 'local-1', cwd: next }, { id: 'local-2', cwd: next },
++    ];
++    const gate = Promise.withResolvers();
++    await page.route('**/api/sessions?*', (route) => route.fulfill({ json: { sessions } }));
++    await page.route('**/api/jobs?*', async (route) => {
++      await gate.promise;
++      await route.fulfill({ json: jobs });
++    });
++    const refresh = () => page.evaluate(async () => (await import('/static/sidebar.js')).maybeLoadSessions());
++    const nextFetch = () => page.waitForRequest('**/api/jobs?*');
++    const started = nextFetch();
++    const stale = refresh();
++    await started;
++    try {
++      // The old folder's pending fetch must not block the new folder's refresh.
++      await Promise.all([nextFetch(), page.click('#cwdUse')]);
++      assert.equal(await page.locator('#tbRepo').textContent(), 'sessions');
++      assert.equal(await page.locator('#sessionsList [aria-current=true]').count(), 0);
++    } finally {
++      gate.resolve();
++      await stale;
++    }
++    const rows = page.locator('#sessionsList [data-session]');
++    const ids = () => rows.evaluateAll((els) => els.map((el) => el.dataset.session));
++    await page.waitForSelector('[data-session="running"]');
++    const first = await ids();
++    assert.equal(first.length, 48);
++    assert.equal(first[0], 'running');
++    jobs.reverse();
++    await refresh();
++    assert.deepEqual(await ids(), first);
++    await rows.last().scrollIntoViewIfNeeded();
++    await rows.nth(48).waitFor();
++    const expected = [...sessions.map((s) => s.id), 'running', previous, 'local-1', 'local-2'];
++    assert.deepEqual(new Set(await ids()), new Set(expected));
++  });
+   assert.deepEqual(errors, []);
+ });
+
+base-commit: 7683a5fe0dbbeabe9c77c4ee50b813d582d5a1bc
