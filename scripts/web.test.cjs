@@ -13,11 +13,12 @@ const { chromium } = require('playwright');
 
 test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t) => {
   // Use the production Go server, including its cookie, CSP, event stream and
-  // on-disk sessions. Only the upstream model is simulated.
+  // on-disk sessions with a simulated upstream model.
   const dir = mkdtempSync(join(tmpdir(), 'pi-web-'));
   const binary = join(dir, process.platform === 'win32' ? 'pi.exe' : 'pi');
   let pi, browser;
-  const model = createServer((req, res) => {
+  const closeFence = Promise.withResolvers();
+  const model = createServer(async (req, res) => {
     req.resume();
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = (text, finishReason) => {
@@ -25,7 +26,9 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
       res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }] }) + '\n\n');
     };
     send('## ');
-    send('Example\n\n```go\nfunc main() {}\n```\n\n');
+    send('Example\n\n```go\nfunc main() {}');
+    await closeFence.promise;
+    send('\n```\n\n');
     send('Inline math $x^2$.', 'STOP');
     res.end();
   });
@@ -79,13 +82,22 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   assert.ok(options.y >= card.y + card.height && options.y + options.height <= page.viewportSize().height);
   await box.press('Escape');
   assert.deepEqual(libraries, []);
+  // The first import fails while the model is still emitting the block.
+  await page.route('**/highlight.min.js', (route) => route.abort(), { times: 1 });
   await box.fill('First request');
   await box.press('Enter');
-  await page.waitForSelector('.hljs-keyword');
+  try {
+    await page.waitForSelector('.md-tail .hljs-keyword');
+    assert.equal(await page.locator('pre code').textContent(), 'func main() {}');
+  } finally {
+    closeFence.resolve();
+  }
+  await page.waitForSelector('.md-blocks .hljs-keyword');
   assert.equal(await cover.isVisible(), false);
   await page.waitForSelector('math msup', { state: 'attached' });
   await page.waitForSelector('body:not(.is-running)');
-  assert.equal(libraries.length, 2);
+  assert.equal(libraries.filter((path) => path.endsWith('highlight.min.js')).length, 2);
+  assert.equal(libraries.filter((path) => path.endsWith('katex.min.js')).length, 1);
 
   await box.fill('Unsent draft');
   await box.press('Home');
@@ -130,5 +142,58 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await page.click('#btnOpenSb');
   await page.keyboard.press('Escape');
   await page.waitForSelector('#btnOpenSb');
+
+  await t.test('a directory switch clears the old selection and keeps sidebar paging stable', async () => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    const previous = await page.locator('.sess-row.current').getAttribute('data-session');
+    const cwd = await page.locator('#sbCwd').textContent();
+    await page.click('#chooseCwd');
+    await page.locator('#cwdFolders').getByRole('button', { name: 'sessions', exact: true }).click();
+    const next = await page.locator('#cwdPath').inputValue();
+
+    // Keep the real activation and snapshot. Control only the sidebar responses
+    // to reproduce a slow fetch and an unordered jobs list at the first page edge.
+    const sessions = Array.from({ length: 44 }, (_, i) => ({ id: 'saved-' + i, cwd: next }));
+    sessions.push({ id: 'shared', cwd });
+    const jobs = [
+      { id: 'idle', cwd, status: 'Done' },
+      { id: previous, cwd, status: 'Done' }, // Owns the unsent draft.
+      { id: 'running', cwd, status: 'Running' },
+      { id: 'local-1', cwd: next }, { id: 'local-2', cwd: next },
+    ];
+    const gate = Promise.withResolvers();
+    await page.route('**/api/sessions?*', (route) => route.fulfill({ json: { sessions } }));
+    await page.route('**/api/jobs?*', async (route) => {
+      await gate.promise;
+      await route.fulfill({ json: jobs });
+    });
+    const refresh = () => page.evaluate(async () => (await import('/static/sidebar.js')).maybeLoadSessions());
+    const nextFetch = () => page.waitForRequest('**/api/jobs?*');
+    const started = nextFetch();
+    const stale = refresh();
+    await started;
+    try {
+      // The old folder's pending fetch must not block the new folder's refresh.
+      await Promise.all([nextFetch(), page.click('#cwdUse')]);
+      assert.equal(await page.locator('#tbRepo').textContent(), 'sessions');
+      assert.equal(await page.locator('#sessionsList [aria-current=true]').count(), 0);
+    } finally {
+      gate.resolve();
+      await stale;
+    }
+    const rows = page.locator('#sessionsList [data-session]');
+    const ids = () => rows.evaluateAll((els) => els.map((el) => el.dataset.session));
+    await page.waitForSelector('[data-session="running"]');
+    const first = await ids();
+    assert.equal(first.length, 48);
+    assert.equal(first[0], 'running');
+    jobs.reverse();
+    await refresh();
+    assert.deepEqual(await ids(), first);
+    await rows.last().scrollIntoViewIfNeeded();
+    await rows.nth(48).waitFor();
+    const expected = [...sessions.map((s) => s.id), 'running', previous, 'local-1', 'local-2'];
+    assert.deepEqual(new Set(await ids()), new Set(expected));
+  });
   assert.deepEqual(errors, []);
 });

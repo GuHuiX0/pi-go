@@ -35,7 +35,7 @@ import {
   updateToolCardInPlace,
 } from './transcript.js';
 import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
-import { clearSidebarSearch, closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed } from './sidebar.js';
+import { closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed, switchSidebarSession } from './sidebar.js';
 import {
   closeAC,
   initComposerEvents,
@@ -219,7 +219,7 @@ function applySnapshot(snap) {
     // The first snapshot may arrive after the user has started typing.
     if (previous || switching) {
       loadDraft(state.sid, nextDraft);
-      clearSidebarSearch();
+      switchSidebarSession(previous);
     }
     nextDraft = '';
     state.followTail = true;

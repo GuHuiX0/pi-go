@@ -89,8 +89,8 @@ go build -o pi.exe ./cmd/pi
 ### WebUI Shortcuts & Security
 
 - Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
-- The sidebar hides unused sessions. A draft remains accessible in the tab where you entered it. Bash cards start collapsed.
-- Fenced code has local syntax highlighting. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
+- The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
+- Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
 
 - `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
@@ -112,5 +112,5 @@ go build -o pi.exe ./cmd/pi
 
 ## WebUI checks
 
-- Run `go test ./...` and `node --test scripts/markdown.test.mjs` (Node 22.7+).
+- Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
 - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.

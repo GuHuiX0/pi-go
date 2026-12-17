@@ -1043,8 +1043,9 @@ details.thought[open] > summary .chev { transform: rotate(90deg); }
 
 .code-wrap code { font: inherit; }
 .hljs-comment, .hljs-quote { color: var(--text-secondary); font-style: italic; }
-.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name { color: var(--purple); }
-.hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class { color: var(--link); }
+.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name, .hljs-operator { color: var(--purple); }
+.hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class,
+.hljs-selector-id, .hljs-property, .hljs-section { color: var(--link); }
 .hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute { color: var(--diff-add-fg); }
 .hljs-number, .hljs-literal, .hljs-symbol, .hljs-variable, .hljs-bullet { color: var(--amber); }
 .hljs-deletion, .hljs-doctag { color: var(--diff-del-fg); }

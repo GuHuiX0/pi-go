@@ -366,7 +366,7 @@ function renderSidebarList() {
   syncJobTimer();
 }
 
-export function clearSidebarSearch() {
+function clearSidebarSearch() {
   el.sbSearch.value = '';
   resetResults();
 }
@@ -434,14 +434,35 @@ function syncJobTimer() {
 // A single action can emit jobs, sessions_changed and run_state together.
 // Merge these notifications while retaining changes arriving during the fetch.
 let refresh;
+export function switchSidebarSession(previous) {
+  clearSidebarSearch();
+  refresh?.controller.abort();
+  refresh = null;
+
+  // The new snapshot already owns the transcript. Don't leave the old session
+  // selected while waiting for its replacement list, or rebuild all rows twice.
+  for (const s of state.sessions) s.current = s.id === state.sid;
+  for (const id of [previous, state.sid]) {
+    const row = rendered.get(id)?.row;
+    const selected = id === state.sid;
+    row?.classList.toggle('current', selected);
+    row?.querySelector('[aria-current]')?.setAttribute('aria-current', String(selected));
+  }
+}
+
 export function maybeLoadSessions() {
   state.sessionsDirty = true;
   if (isSidebarCollapsed() || state.switching) return;
-  if (!refresh) refresh = new Promise(requestAnimationFrame).then(loadSessions);
-  return refresh;
+  if (!refresh) {
+    const controller = new AbortController();
+    const promise = new Promise(requestAnimationFrame).then(() => loadSessions(controller.signal));
+    refresh = { controller, promise };
+  }
+  return refresh.promise;
 }
 
-async function loadSessions() {
+async function loadSessions(signal) {
+  if (signal.aborted) return;
   if (isSidebarCollapsed() || state.switching) {
     refresh = null;
     return;
@@ -450,10 +471,10 @@ async function loadSessions() {
   const sid = state.sid;
   try {
     const [sessionsRes, jobsRes] = await Promise.all([
-      state.stats?.ephemeral ? {} : apiMethod('GET', '/api/sessions'),
-      apiMethod('GET', '/api/jobs'),
+      state.stats?.ephemeral ? {} : apiMethod('GET', '/api/sessions', undefined, signal),
+      apiMethod('GET', '/api/jobs', undefined, signal),
     ]);
-    if (sid !== state.sid) return;
+    if (signal.aborted || sid !== state.sid) return;
     if (isSidebarCollapsed()) {
       state.sessionsDirty = true;
       return;
@@ -464,16 +485,22 @@ async function loadSessions() {
       s.current = s.id === sid;
       rows.set(s.id, s);
     }
+    // The hub enumerates workers in Go map order. Sort just those workers so
+    // job-only rows stay put, preserving the saved list's pin and date order.
+    jobsRes.sort((a, b) => a.id.localeCompare(b.id));
     for (const j of jobsRes) {
-      const old = rows.get(j.id) || { updatedAt: '', fileSize: 0 };
-      // Keep unsent drafts reachable when switching away from a blank chat.
-      const draft = j.empty && j.id !== sid && draftPreview(j.id);
+      const old = rows.get(j.id);
+      const draft = j.id !== sid && draftPreview(j.id);
+      // The saved list is scoped to this folder (or a shared --session-dir).
+      // A resident worker alone must not bring back an unrelated idle chat.
+      if (!old && j.cwd && j.cwd !== state.stats.cwd && !j.ephemeral && !draft &&
+          !['Running', 'Needs input', 'Failed'].includes(j.status)) continue;
       rows.set(j.id, {
         ...old,
         ...j,
-        title: old.title || j.title,
+        title: old?.title || j.title,
         empty: j.empty && !draft,
-        preview: draft ? 'Draft · ' + draft : old.preview || j.preview,
+        preview: j.empty && draft ? 'Draft · ' + draft : old?.preview || j.preview,
         current: j.id === sid,
       });
     }
@@ -483,12 +510,14 @@ async function loadSessions() {
     state.sessionsLoaded = true;
     renderSidebarList();
   } catch (_) {
-    if (sid === state.sid) {
+    if (!signal.aborted && sid === state.sid) {
       state.sessionsLoaded = false;
       showToast('Could not refresh sessions.');
     }
   } finally {
-    refresh = null;
-    if (state.sessionsDirty) return maybeLoadSessions();
+    if (!signal.aborted) {
+      refresh = null;
+      if (state.sessionsDirty) return maybeLoadSessions();
+    }
   }
 }

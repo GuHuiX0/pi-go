@@ -122,3 +122,56 @@ test('the browser upgrades escaped code and math independently, once per library
   assert.deepEqual(scans, ['[data-highlight]', '[data-math]']);
   assert.deepEqual(upgrades, ['markdown-upgraded', 'markdown-upgraded']);
 });
+
+test('quote and list markers stay outside the code and preserve following prose', () => {
+  const quote = renderMarkdown('  > ~~~go\n  > func f() {}\n  > ~~~\nDone');
+  assert.match(quote, /^<blockquote><div class="code-wrap">/);
+  assert.match(quote, /hljs-keyword">func/);
+  assert.ok(quote.endsWith('</blockquote><p>Done</p>'));
+
+  const list = renderMarkdown('1. ```text\n   x < y\n     nested\n   ```\n2. Done');
+  assert.ok(list.startsWith('<ol><li><div class="code-wrap">'));
+  assert.ok(list.includes('<code>x &lt; y\n  nested</code>'));
+  assert.ok(list.endsWith('</li><li>Done</li></ol>'));
+});
+
+test('indented code preserves internal blanks and leaves ordinary paragraphs alone', () => {
+  const html = renderMarkdown('Example\n\n    func f() {\n\n\t  return\n    }\n\nAfter');
+  assert.equal(html.match(/class="code-wrap"/g).length, 1);
+  assert.match(html, /hljs-keyword">func/);
+  assert.ok(html.replace(/<[^>]+>/g, '').includes('func f() {\n\n  return\n}'));
+  assert.ok(html.endsWith('<p>After</p>'));
+  assert.equal(renderMarkdown('a\n    b'), '<p>a<br>    b</p>');
+});
+
+test('streamed container blocks match a saved response across split delimiters', () => {
+  for (const text of [
+    '- ```go\n  func f() {\n\n    return\n  }\n  ```\n\nDone',
+    '> ~~~js\n> const n = 1;\n> ~~~\n\nDone',
+    'Example\n\n    func f() {\n\n      return\n    }\n\nDone',
+  ]) {
+    const expected = renderMarkdown(text);
+    for (const width of [1, 2, 5, 17]) {
+      const refs = streamRefs();
+      const item = { text: '', streaming: true };
+      for (let pos = 0; pos < text.length; pos += width) {
+        item.text += text.slice(pos, pos + width);
+        flushIncrementalMarkdown(item, refs);
+      }
+      item.streaming = false;
+      flushIncrementalMarkdown(item, refs);
+      assert.equal(refs.mdBlocks.html, expected);
+      assert.equal(refs.mdTail.innerHTML, '');
+    }
+  }
+});
+
+test('a fence following a colon keeps its introduction and subsequent prose', () => {
+  for (const intro of ['Here it is: ', '示例：']) {
+    const html = renderMarkdown(intro + '```js\nconst x = 1;\n```\nNext');
+    assert.ok(html.startsWith('<p>' + intro.trim() + '</p><div class="code-wrap">'));
+    assert.match(html, /hljs-keyword">const/);
+    assert.ok(html.endsWith('<p>Next</p>'));
+  }
+  assert.doesNotMatch(renderMarkdown('Use: ```literal```'), /code-wrap/);
+});

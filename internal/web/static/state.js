@@ -201,8 +201,8 @@ export function scoped(path) {
   return url.pathname + url.search;
 }
 
-export async function apiMethod(method, path, body) {
-  const opts = { method, credentials: 'same-origin' };
+export async function apiMethod(method, path, body, signal) {
+  const opts = { method, credentials: 'same-origin', signal };
   if (body !== undefined) {
     opts.headers = { 'Content-Type': 'application/json' };
     opts.body = JSON.stringify(body);

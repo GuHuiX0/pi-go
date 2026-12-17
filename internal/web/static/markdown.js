@@ -3,10 +3,12 @@
 // Keep both optional libraries off the startup path. On their first use, show
 // escaped source immediately, then upgrade only the placeholders still mounted.
 // Later renders are synchronous and don't need placeholders or DOM scans.
-function renderer(load, selector, enhance) {
+function renderer(path, selector, enhance) {
   let library, loading;
   function start() {
-    return loading ??= load().then(({ default: module }) => {
+    // A rejected dynamic import can stay in the browser's module map. Retry
+    // once with a distinct URL, sharing both attempts across all placeholders.
+    return loading ??= import(path).catch(() => import(path + '?retry')).then(({ default: module }) => {
       library = module;
       if (typeof document !== 'undefined') {
         const nodes = document.querySelectorAll(selector);
@@ -24,9 +26,9 @@ function renderer(load, selector, enhance) {
   };
 }
 
-const syntax = renderer(() => import('./highlight.min.js'), '[data-highlight]',
+const syntax = renderer('./highlight.min.js', '[data-highlight]',
   (node) => highlight(node.textContent, node.dataset.highlight));
-const math = renderer(() => import('./katex.min.js'), '[data-math]', (node) => {
+const math = renderer('./katex.min.js', '[data-math]', (node) => {
   const raw = node.textContent;
   const n = Number(node.dataset.math); // Delimiter length, zero for a math fence.
   return renderMath(n ? raw.slice(n, -n) : raw, node.hasAttribute('data-display'), raw);
@@ -143,20 +145,35 @@ function displayEnd(line) {
   return end && !trimmed.includes(end, 2) ? end : '';
 }
 
+const AUTO_LIMIT = 8192;
+const AUTO_LANGUAGES = ['go', 'python', 'javascript', 'bash', 'json', 'sql', 'rust'];
+
+function isPlainLanguage(lang) {
+  return /^(?:language-)?(?:plain|plaintext|text|txt|none|nohighlight)$/i.test(lang);
+}
+
 function highlight(code, lang) {
-  if (!code || code.length > (lang ? 96 * 1024 : 8192) || /^(?:plain|plaintext|text|txt)$/i.test(lang)) {
+  let language = lang.toLowerCase().replace(/^language-/, '');
+  if (!code || code.length > (language ? 96 * 1024 : AUTO_LIMIT) || isPlainLanguage(lang)) {
     return escHtml(code);
   }
   const hljs = syntax.value;
   if (!hljs) return `<span data-highlight="${escHtml(lang)}">${escHtml(code)}</span>`;
-  const language = lang.toLowerCase();
+  // Highlight.js treats "shell" as a terminal transcript requiring prompts.
+  if (language === 'shell' && !/^[ \t]*[$%>] /m.test(code)) language = 'bash';
+  if (/^(?:vue|svelte|astro)$/.test(language)) language = 'xml';
   try {
-    if (!language) {
-      return hljs.highlightAuto(code, ['go', 'python', 'javascript', 'bash', 'json', 'sql', 'rust']).value;
+    if (!hljs.getLanguage(language)) {
+      return code.length <= AUTO_LIMIT ? hljs.highlightAuto(code, AUTO_LANGUAGES).value : escHtml(code);
     }
-    if (hljs.getLanguage(language)) {
-      return hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    const { value } = hljs.highlight(code, { language, ignoreIllegals: true });
+    // Some grammars leave a lone command or method call entirely unmarked.
+    // Only decorate short, already-escaped output that has no HTML tags.
+    if (code.length > AUTO_LIMIT || value.includes('<')) return value;
+    if (/^(?:bash|sh|zsh)$/.test(language)) {
+      return value.replace(/^([ \t]*)([A-Za-z_][\w.-]*)/gm, '$1<span class="hljs-built_in">$2</span>');
     }
+    return value.replace(/\b([a-zA-Z_]\w*)(?=\()/g, '<span class="hljs-title">$1</span>');
   } catch {
     // A language grammar failure must not prevent loading the transcript.
   }
@@ -175,8 +192,15 @@ function codeBlock(code, lang) {
 
 export function matchOpenFence(line) {
   const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)/);
-  if (!m || line.includes('`', m[0].length)) return null;
-  return { marker: m[1][0], len: m[1].length, lang: m[2] };
+  if (m) {
+    if (m[1][0] === '`' && line.includes('`', m[0].length)) return null;
+    return { marker: m[1][0], len: m[1].length, lang: m[2] };
+  }
+  // Models sometimes omit the newline after a short introduction. Accept
+  // only a trailing fence and optional language, never an inline code span.
+  if ((!line.includes('```') && !line.includes('~~~')) || LIST_ITEM_RE.test(line)) return null;
+  const intro = line.match(/^([^`~>]+[:：])[ \t]*(`{3,}|~{3,})[ \t]*([\w.+#-]*)[ \t]*$/);
+  return intro && { marker: intro[2][0], len: intro[2].length, lang: intro[3], intro: intro[1] };
 }
 
 export function isClosingFence(line, fenceLen, marker = '`') {
@@ -188,7 +212,36 @@ export function isPotentialFencePrefix(partial) {
   return partial.length > 0 && /^[ \t]*(`+|~+)[ \t]*$/.test(partial);
 }
 
-const LIST_ITEM_RE = /^([ \t]*)([-*]|\d+\.)\s+(.*)$/;
+const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d+[.)])[ \t]+(.*)$/;
+const QUOTE_RE = /^ {0,3}>[ \t]?/;
+const INDENT_RE = /^(?: {4}| {0,3}\t)/;
+
+function listFence(item) {
+  if (!item) return null;
+  const fence = matchOpenFence(item[3]);
+  if (fence) fence.listIndent = item[0].length - item[3].length;
+  return fence;
+}
+
+function fenceIntro(fence) {
+  return fence.intro ? `<p>${renderInlineMd(fence.intro)}</p>` : '';
+}
+
+function readFence(lines, i, fence) {
+  const body = [];
+  const indent = fence.listIndent || 0;
+  for (i++; i < lines.length; i++) {
+    const line = lines[i];
+    if (isClosingFence(line, fence.len, fence.marker)) {
+      i++;
+      break;
+    }
+    if (indent && LIST_ITEM_RE.test(line) && line.search(/\S/) < indent) break;
+    body.push(indent ? line.slice(Math.min(indent, line.match(/^[ \t]*/)[0].length)) : line);
+  }
+  return { html: fenceIntro(fence) + codeBlock(body.join('\n'), fence.lang), nextIdx: i };
+}
+
 const HEADING_RE = /^(#{1,4})\s+(.+)$/;
 
 function listIndentWidth(ws) {
@@ -208,8 +261,10 @@ function parseListBlock(lines, startIdx) {
     const m = lines[i].match(LIST_ITEM_RE);
     if (!m) break;
     const indent = listIndentWidth(m[1]);
-    const tag = /^\d+\.$/.test(m[2]) ? 'ol' : 'ul';
-    const content = renderInlineMd(m[3]);
+    const tag = /^\d/.test(m[2]) ? 'ol' : 'ul';
+    const fence = listFence(m);
+    const block = fence && readFence(lines, i, fence);
+    const content = block ? block.html : renderInlineMd(m[3]);
 
     if (stack.length === 0) {
       html += `<${tag}><li>${content}`;
@@ -236,7 +291,7 @@ function parseListBlock(lines, startIdx) {
         top.liOpen = true;
       }
     }
-    i++;
+    i = block ? block.nextIdx : i + 1;
   }
 
   while (stack.length > 0) {
@@ -250,6 +305,10 @@ function parseListBlock(lines, startIdx) {
 export function renderMarkdown(text) {
   if (!text) return '';
   const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+  return renderBlocks(lines, 0);
+}
+
+function renderBlocks(lines, depth) {
   const out = [];
   let i = 0;
 
@@ -257,15 +316,20 @@ export function renderMarkdown(text) {
     const line = lines[i];
     const fence = matchOpenFence(line);
     if (fence) {
-      const lang = fence.lang;
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !isClosingFence(lines[i], fence.len, fence.marker)) {
-        codeLines.push(lines[i]);
-        i++;
+      const block = readFence(lines, i, fence);
+      out.push(block.html);
+      i = block.nextIdx;
+      continue;
+    }
+
+    // Indentation can start a block but cannot interrupt a paragraph.
+    if (line.trim() && INDENT_RE.test(line) && !LIST_ITEM_RE.test(line)) {
+      const body = [];
+      while (i < lines.length && (!lines[i].trim() || INDENT_RE.test(lines[i]))) {
+        body.push(lines[i++].replace(INDENT_RE, ''));
       }
-      if (i < lines.length) i++;
-      out.push(codeBlock(codeLines.join('\n'), lang));
+      while (body.length && !body.at(-1).trim()) body.pop();
+      out.push(codeBlock(body.join('\n'), ''));
       continue;
     }
 
@@ -291,13 +355,14 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    if (/^>\s?/.test(line)) {
+    if (QUOTE_RE.test(line)) {
       const bq = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        bq.push(renderInlineMd(lines[i].replace(/^>\s?/, '')));
-        i++;
+      while (i < lines.length && QUOTE_RE.test(lines[i])) {
+        bq.push(lines[i++].replace(QUOTE_RE, ''));
       }
-      out.push(`<blockquote>${bq.join('<br>')}</blockquote>`);
+      // Bound recursive parsing even for an untrusted, deeply nested quote.
+      const contents = depth < 12 ? renderBlocks(bq, depth + 1) : bq.map(renderInlineMd).join('<br>');
+      out.push(`<blockquote>${contents}</blockquote>`);
       continue;
     }
 
@@ -331,7 +396,7 @@ export function renderMarkdown(text) {
       (!para.length || !displayEnd(lines[i])) &&
       !/^---+$/.test(lines[i].trim()) &&
       !HEADING_RE.test(lines[i]) &&
-      !/^>\s?/.test(lines[i]) &&
+      !QUOTE_RE.test(lines[i]) &&
       !LIST_ITEM_RE.test(lines[i]) &&
       !(/^\s*\|.+\|\s*$/.test(lines[i]) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
     ) {
@@ -361,6 +426,7 @@ function clearTailTimer(refs) {
 function createLiveCodeNode(refs, fence, codeStart) {
   clearTailTimer(refs);
   refs.lastTailText = '';
+  if (fence.intro) refs.mdBlocks.insertAdjacentHTML('beforeend', fenceIntro(fence));
   refs.mdTail.innerHTML = codeBlock('', fence.lang);
   refs.liveCodeEl = refs.mdTail.querySelector('pre code');
   refs.liveCodeStart = codeStart;
@@ -380,11 +446,26 @@ function appendLiveCodeDelta(text, refs, completeLineEnd) {
     if (last && last.length < 8192) last.appendData(delta);
     else refs.liveCodeEl.insertAdjacentText('beforeend', delta);
     refs.liveCodeRendered = appendEnd;
+
+    // Coalesce previews and bound re-tokenization during long streams.
+    // Text still appears immediately, even before the highlighter loads.
+    const lang = refs.liveCodeLang;
+    if (!refs.tailTimer && lang !== 'math' && !isPlainLanguage(lang) &&
+        appendEnd - refs.liveCodeStart <= AUTO_LIMIT) {
+      refs.tailTimer = setTimeout(() => {
+        refs.tailTimer = null;
+        const el = refs.liveCodeEl;
+        if (el?.isConnected && refs.liveCodeRendered - refs.liveCodeStart <= AUTO_LIMIT) {
+          el.innerHTML = highlight(el.textContent, lang);
+        }
+      }, 120);
+    }
   }
 }
 
 function promoteLiveCodeNode(text, refs, codeEnd, nextCommittedOffset) {
-  // Highlight once on completion, preserving scroll position and fold state.
+  clearTailTimer(refs);
+  // Finish the whole block, preserving scroll position and fold state.
   const code = text.slice(refs.liveCodeStart, codeEnd);
   if (refs.liveCodeLang === 'math') {
     refs.mdBlocks.insertAdjacentHTML('beforeend', codeBlock(code, refs.liveCodeLang));
@@ -450,6 +531,8 @@ export function flushIncrementalMarkdown(item, refs) {
   let pos = Math.max(baseOffset, refs.scanPos || 0);
   let searchFrom = Math.max(pos, refs.scannedLength || 0);
   let mathEnd = refs.mathEnd || '';
+  let nested = refs.listFence;
+  let indented = refs.indentedCode;
   let fence = null;
   let codeStart = 0;
 
@@ -457,12 +540,18 @@ export function flushIncrementalMarkdown(item, refs) {
     const nl = text.indexOf('\n', searchFrom);
     if (nl === -1) break;
     const line = text.slice(pos, nl);
+    if (indented && line.trim() && !INDENT_RE.test(line)) indented = false;
+    if (nested && LIST_ITEM_RE.test(line) && line.search(/\S/) < nested.listIndent) nested = null;
     if (fence) {
       if (isClosingFence(line, fence.len, fence.marker)) {
         refs.committedOffset = nl + 1;
         fence = null;
       }
-    } else {
+    } else if (nested) {
+      // The closing marker belongs to the list. Never promote it to a new
+      // top-level fence, even if it arrives in a different network chunk.
+      if (isClosingFence(line, nested.len, nested.marker)) nested = null;
+    } else if (!indented) {
       const open = matchOpenFence(line);
       if (open) {
         mathEnd = '';
@@ -474,7 +563,11 @@ export function flushIncrementalMarkdown(item, refs) {
       } else if (!line.trim()) {
         refs.committedOffset = nl + 1;
       } else {
-        mathEnd = displayEnd(line);
+        const list = LIST_ITEM_RE.exec(line);
+        nested = listFence(list);
+        // Interior blank lines are part of an indented code block.
+        indented = !list && pos === refs.committedOffset && INDENT_RE.test(line);
+        if (!indented) mathEnd = displayEnd(line);
       }
     }
     pos = searchFrom = nl + 1;
@@ -482,6 +575,8 @@ export function flushIncrementalMarkdown(item, refs) {
   refs.scanPos = pos;
   refs.scannedLength = text.length;
   refs.mathEnd = mathEnd;
+  refs.listFence = nested;
+  refs.indentedCode = indented;
 
   if (refs.committedOffset > baseOffset) {
     const html = renderMarkdown(text.slice(baseOffset, refs.committedOffset));

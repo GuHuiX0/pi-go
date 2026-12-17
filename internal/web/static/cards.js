@@ -520,7 +520,7 @@ export function createCard(item, expand = state.expandTools) {
       const txt = document.createElement('div');
       txt.className = 'user-text';
       // Preserve whitespace in ordinary prompts and the original text for rewind.
-      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)/.test(item.text) && renderMarkdown(item.text);
+      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)|^(?: {4}| {0,3}\t)/m.test(item.text) && renderMarkdown(item.text);
       if (rich && (rich.includes('class="code-wrap"') || rich.includes('class="katex"'))) {
         txt.classList.add('md');
         txt.innerHTML = rich;
