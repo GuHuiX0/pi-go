@@ -4,6 +4,7 @@
 import {
   el,
   state,
+  copyText,
   ICON_CHEV,
   ICON_REWIND,
   ICON_BRANCH,
@@ -122,11 +123,11 @@ async function requestRewind(entryId, mode, kind) {
       return;
     }
     const isEdit = kind === 'user' && mode === 'before';
-    const title = isEdit ? 'Edit & Rewind?' : 'Rewind conversation here?';
-    let body = `This will remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
-    if (isEdit) body += ' Your original prompt will be restored to the input box to edit and resend.';
+    const title = isEdit ? 'Edit and rewind?' : 'Rewind conversation here?';
+    let body = `Remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
+    if (isEdit) body += ' Your original prompt will return to the composer.';
     const warn = prev.hadSideEffects
-      ? 'File edits or shell commands executed after this turn will remain on disk (only conversation history is rewound).'
+      ? 'This won’t undo file edits or shell commands.'
       : '';
 
     openModal({
@@ -134,9 +135,9 @@ async function requestRewind(entryId, mode, kind) {
       body,
       warn,
       buttons: [
+        { label: 'Branch instead', variant: 'branch', onClick: () => executeBranch(entryId, mode) },
         { label: 'Cancel' },
-        { label: 'Branch instead', onClick: () => executeBranch(entryId, mode) },
-        { label: isEdit ? 'Edit & Rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
+        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
       ],
     });
   } catch (err) {
@@ -145,7 +146,8 @@ async function requestRewind(entryId, mode, kind) {
 }
 
 export function attachCardActions(wrap, item) {
-  wrap.querySelector(':scope > .card-actions')?.remove();
+  const footer = wrap.querySelector(':scope > .speaker');
+  (footer || wrap).querySelector(':scope > .card-actions')?.remove();
   if (!item.entryId) return;
   const isUser = item.kind === 'user';
   const isAssistantDone = item.kind === 'assistant' && !item.streaming;
@@ -178,8 +180,21 @@ export function attachCardActions(wrap, item) {
     executeBranch(item.entryId, mode);
   });
 
+  if (footer && item.text) {
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'card-act-btn';
+    copy.title = 'Copy message';
+    copy.setAttribute('aria-label', copy.title);
+    copy.innerHTML = '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>';
+    copy.onclick = async () => {
+      if (await copyText(item.text)) showToast('Copied message');
+    };
+    bar.append(copy);
+  }
   bar.append(btnRewind, btnBranch);
-  wrap.appendChild(bar);
+  if (footer) footer.prepend(bar);
+  else wrap.append(bar);
 }
 
 // --- Assistant helpers ---
@@ -666,13 +681,14 @@ export function createCard(item, expand = state.expandTools) {
   if (item.kind === 'assistant' || item.kind === 'user') {
     const header = document.createElement('div');
     header.className = 'speaker';
-    header.textContent = item.kind === 'user' ? 'You' : 'Agent';
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', item.kind === 'user' ? 'You' : 'Agent');
     if (wrap.classList.contains('tool-request')) {
       header.dataset.caption = item.span?.status === 'failed' ? 'Failed' :
         item.span?.status === 'stopped' ? 'Stopped' : 'Tool request';
     }
     header.append(inspect);
-    wrap.prepend(header);
+    wrap.append(header);
   } else wrap.append(inspect);
   attachCardActions(wrap, item);
   return { item, node: wrap, refs };

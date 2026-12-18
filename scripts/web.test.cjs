@@ -77,7 +77,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     if (pathname.endsWith('.min.js')) libraries.push(pathname);
   });
   await page.goto(url);
-  const cover = page.getByRole('heading', { name: 'New session', exact: true });
+  const cover = page.getByRole('heading', { name: 'What shall we work on?', exact: true });
   await cover.waitFor();
   assert.match(await page.title(), / · pi$/);
   assert.equal(await page.locator('#transcript').evaluate((el) => el.childElementCount), 0);
@@ -177,12 +177,81 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
-  for (const [width, height] of [[1440, 900], [1366, 768], [1280, 720], [1024, 576], [375, 700]]) {
+  await t.test('dialogs contain focus, clear stale warnings and reject an empty model ID', async () => {
+    const focus = () => page.evaluate(() => document.activeElement.id);
+    await page.click('#keys');
+    await page.waitForSelector('#shortcuts[open] kbd');
+    await page.keyboard.press('Escape');
+    assert.equal(await focus(), 'keys');
+
+    await page.route('**/api/turns/rewind/preview*', (route) => route.fulfill({
+      json: { removedEntries: 4, hadSideEffects: true },
+    }), { times: 1 });
+    await page.locator('.msg-user').first().hover();
+    await page.locator('.msg-user [title^="Rewind"]').first().click();
+    await page.waitForSelector('#modalWarn');
+    assert.match(await page.getAttribute('#modalDialog', 'aria-describedby'), /modalWarn/);
+    await page.keyboard.press('Escape');
+    await page.selectOption('#modelSelect', '__custom__');
+    assert.equal(await page.getAttribute('#modalDialog', 'aria-describedby'), 'modalBody');
+    assert.equal((await page.textContent('#modalWarn')).trim(), '');
+    const model = page.getByLabel('Model ID', { exact: true });
+    await model.fill('   ');
+    await model.press('Enter');
+    assert.ok(await page.locator('#modalDialog[open] .primary').isDisabled());
+    await page.keyboard.press('Escape');
+
+    await page.click('#btnMore');
+    await page.click('#btnUndo');
+    await page.keyboard.press('Escape');
+    assert.equal(await focus(), 'btnMore');
+    await page.locator('.sess-row.current .sess-more').click();
+    await page.click('#rowMenu [data-action="rename"]');
+    await page.locator('.sess-rename-input').press('Escape');
+    assert.equal(await page.locator('.sess-rename-input').count(), 0);
+  });
+
+  await t.test('directory paging, keyboard navigation and short viewports', async () => {
+    const route = '**/api/directories?*';
+    const names = Array.from({ length: 2000 }, (_, i) => 'folder-' + i);
+    await page.route(route, (intercept) => {
+      const nested = new URL(intercept.request().url()).searchParams.get('path').endsWith('/folder-0');
+      return intercept.fulfill({ json: {
+        path: nested ? '/folder-0' : '/', parent: '/', directories: nested ? ['child'] : names,
+      } });
+    });
+    try {
+      await page.click('#chooseCwd');
+      const rows = page.locator('#cwdFolders button');
+      await rows.first().waitFor();
+      assert.equal(await rows.count(), 48);
+      await rows.last().scrollIntoViewIfNeeded();
+      await rows.nth(48).waitFor();
+      await rows.first().press('Enter');
+      await page.waitForFunction(() => document.activeElement.textContent === 'child');
+      await page.keyboard.press('Control+f');
+      assert.equal(await page.locator('#findBar').isVisible(), false);
+      await page.click('#cwdUp');
+      await rows.first().waitFor();
+      await page.setViewportSize({ width: 390, height: 360 });
+      const use = await page.locator('#cwdUse').boundingBox();
+      assert.ok(use.y + use.height <= 360);
+      assert.ok(await page.locator('#cwdGo').evaluate((btn) => btn.scrollWidth <= btn.clientWidth));
+      await page.keyboard.press('Escape');
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'chooseCwd');
+    } finally {
+      await page.unroute(route);
+    }
+  });
+
+  for (const [width, height] of [[1440, 900], [1366, 768], [1280, 720], [1199, 760], [1024, 576], [960, 640], [768, 580], [761, 580], [320, 568], [375, 700]]) {
     await page.setViewportSize({ width, height });
-    await page.waitForSelector(width <= 960 ? '#btnMore' : '#btnTheme');
+    await page.waitForSelector('#btnMore');
     const fits = await page.evaluate(() => {
       const rect = (id) => document.getElementById(id).getBoundingClientRect();
-      return rect('thinkingSelect').right <= rect('sendBtn').left &&
+      return rect('tbRepo').width > 0 &&
+        (innerWidth > 620 || (rect('sendBtn').width >= 44 && rect('sendBtn').height >= 44)) &&
+        rect('thinkingSelect').right <= rect('sendBtn').left &&
         rect('viewport').bottom <= rect('composerCard').top &&
         rect('sendBtn').right <= innerWidth && rect('sendBtn').bottom <= innerHeight &&
         document.getElementById('topbar').scrollWidth <= rect('topbar').width + 1;

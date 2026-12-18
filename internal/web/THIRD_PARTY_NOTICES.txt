@@ -159,9 +159,15 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
-Geist and Geist Mono variable fonts (Latin), distributed via Fontsource
+Newsreader variable font (Latin), distributed via Fontsource
+Copyright 2020 The Newsreader Project Authors (https://github.com/productiontype/Newsreader)
+
+Source Sans 3 variable font (Latin), distributed via Fontsource
+Google Inc.
+© 2023 Adobe (http://www.adobe.com/), with Reserved Font Name ‘Source’
+
+Geist Mono variable font (Latin), distributed via Fontsource
 https://github.com/vercel/geist-font
-Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font) Geist-Italic[wght].ttf: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
 Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git) GeistMono-Italic[wght].ttf: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.

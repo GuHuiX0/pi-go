@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi · Front-end performance</title>
+<link rel="icon" href="/static/pi.svg">
+<link rel="stylesheet" href="/dbg.css">
+<script type="module" src="/dbg.js"></script>
+</head>
+<body>
+<header>
+  <strong>pi <span>dbg</span></strong>
+  <a href="/" target="_blank" rel="noopener">Preview <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
+  <span id="status" role="status">Read-only sample data</span>
+  <button id="run">Run performance tests</button>
+</header>
+<iframe id="preview" src="/" title="Read-only pi preview"></iframe>
+<dialog aria-labelledby="title">
+  <form method="dialog"><button aria-label="Close">×</button></form>
+  <h1 id="title">Performance report</h1>
+  <p id="summary"></p>
+  <table>
+    <thead><tr><th>Measurement</th><th>Result</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p id="errors" role="alert"></p>
+  <p>Timings include a rendering opportunity. Repeated interactions show the median of five runs. The local SSE fixture sends 20 batches at 12 ms intervals.</p>
+</dialog>
+</body>
+</html>

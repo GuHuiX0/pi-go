@@ -96,7 +96,7 @@ go build -o pi.exe ./cmd/pi
 
 ### WebUI Shortcuts & Security
 
-- Select the folder in the top bar or sidebar to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+- Select the folder in the top bar, new session screen or **Session actions** menu to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
 - The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
 - Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
@@ -105,11 +105,11 @@ go build -o pi.exe ./cmd/pi
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
 - `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
-- `Ctrl+B` — toggle the sessions sidebar. Use the sun/moon button to switch themes. Narrow windows group secondary controls under **Session actions**.
+- `Ctrl+B` — toggle the sessions sidebar. Switch themes from the sidebar or **Session actions**. The first visit follows your system theme. Open **Session actions** for context usage, thinking blocks, tool expansion, undo, fork and compaction. Use the menu beside a session to pin, rename or delete it.
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Hover any user, assistant, bash, or compaction card to **Edit & Rewind** or **Branch** a new independent session from that turn
+- Use the actions below a message to copy, rewind, branch or inspect it. Hover a prompt or focus its actions to reveal **Edit**. Bash and compaction cards also offer rewind and branch.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
@@ -117,6 +117,24 @@ go build -o pi.exe ./cmd/pi
 
 - **Add a tool**: implement `tool.Tool` (plus optional `tool.ReadOnlyTool`, `tool.FileTool`, and `tool.ArgSummarizer`) and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
+
+## Standalone WebUI and performance checks
+
+Run from the repository root with Node 22.7 or newer. On Windows, use `node dbg` in place of `./dbg`.
+
+```sh
+./dbg ui             # Print the interactive /dbg dashboard and standalone / preview URLs
+./dbg                # Run desktop and touch benchmarks in headless Chromium
+./dbg perf --json    # Print machine-readable results for CI
+```
+
+The preview serves the real front-end files from disk on a random loopback port. Refresh to pick up edits. It uses read-only synthetic sessions, a directory fixture and a simulated SSE stream. It needs no Go build, Gemini key or npm packages. It cannot run shell commands, send prompts to a model or write session data. The dashboard's **Run performance tests** button exercises the current browser size. These development files are outside the embedded WebUI.
+
+The headless commands require Playwright and Chromium, like the browser tests below. For an isolated setup, install them outside the repository and set `NODE_PATH` to that installation's `node_modules`. Set `CHROMIUM_PATH` to use a system Chromium.
+
+The report measures initial application resources, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
+
+The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 256 KiB JavaScript, 80 KiB CSS, 112 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
 
 ## WebUI checks
 

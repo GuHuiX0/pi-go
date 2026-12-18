@@ -123,8 +123,9 @@ export const state = {
 export function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   const dark = theme === 'dark';
-  el.btnTheme.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+  el.btnTheme.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
   el.btnTheme.innerHTML = (dark ? ICON_SUN : ICON_MOON) + '<span>' + el.btnTheme.title + '</span>';
+  document.getElementById('sidebarTheme').innerHTML = el.btnTheme.innerHTML;
   try { localStorage.setItem('pi-go-theme', theme); } catch (_) {}
 }
 
@@ -132,13 +133,12 @@ export function initTheme() {
   let saved = null;
   try { saved = localStorage.getItem('pi-go-theme'); } catch (_) {}
   if (saved !== 'light' && saved !== 'dark') {
-    saved = 'dark';
+    saved = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   applyTheme(saved);
-  el.btnTheme.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme');
-    applyTheme(cur === 'dark' ? 'light' : 'dark');
-  });
+  const toggle = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  el.btnTheme.addEventListener('click', toggle);
+  document.getElementById('sidebarTheme').addEventListener('click', toggle);
 }
 
 export function isSidebarCollapsed() {
@@ -168,14 +168,6 @@ export function fmtTokens(n) {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
   return String(n);
-}
-
-export function shortModel(model) {
-  if (!model) return '';
-  return String(model)
-    .replace(/^models\//i, '')
-    .replace(/^gemini-/i, '')
-    .replace(/-preview$/i, '');
 }
 
 export function repoName(cwd) {

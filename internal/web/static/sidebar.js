@@ -10,7 +10,6 @@ import {
   apiPost,
   scoped,
   isSidebarCollapsed,
-  shortModel,
   repoName,
   showToast,
 } from './state.js';
@@ -84,7 +83,8 @@ export function initSidebar() {
   el.btnOpenSb.addEventListener('click', () => setSidebarCollapsed(false));
 
   document.addEventListener('keydown', async (e) => {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return;
+    if (e.key === 'Escape' && document.querySelector(':popover-open')) return;
     if (e.key === 'Escape' && !isSidebarCollapsed() && (drawer.matches || el.sidebar.contains(e.target))) {
       e.preventDefault();
       if (el.sbSearch.value) el.sbSearchClear.click();
@@ -104,6 +104,7 @@ export function initSidebar() {
     openSession(list[next % list.length].id);
   });
 
+  initSessionMenu();
   el.sessionsList.addEventListener('click', onSessionClick);
   el.sbSearch.addEventListener('input', triggerSidebarSearch);
   el.sbSearchClear.addEventListener('click', () => {
@@ -192,58 +193,83 @@ function confirmDeleteSession(s) {
   });
 }
 
-async function onSessionClick(e) {
-  const row = e.target.closest('[data-session]');
-  if (!row || e.target.tagName === 'INPUT' || state.switching) return;
-  const { session } = rendered.get(row.dataset.session);
-  const btn = e.target.closest('button');
-  switch (btn?.dataset.action) {
-    case 'rename': return startInlineRename(row, session);
-    case 'delete': return confirmDeleteSession(session);
-    case 'pin':
-      try {
-        await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(session.id), { pinned: !session.pinned });
-      } catch (err) { showToast(err.message); }
-      return;
-    default: openSession(session.id, btn?.dataset.entry);
-  }
+// One native popover shared by all session rows, including paged results.
+function initSessionMenu() {
+  const menu = document.createElement('div');
+  menu.id = 'rowMenu';
+  menu.className = 'menu';
+  menu.popover = 'auto';
+  menu.innerHTML = `
+    <button type="button" data-action="pin">${ICON_PIN}<span></span></button>
+    <button type="button" data-action="rename">${ICON_EDIT}Rename</button>
+    <button type="button" data-action="delete">${ICON_TRASH}Delete</button>`;
+  el.sidebar.append(menu);
+  let target, trigger;
+  // Safari does not focus buttons on pointer activation.
+  el.sessionsList.addEventListener('click', (e) => { trigger = e.target.closest('.sess-more'); });
+  menu.onbeforetoggle = (e) => {
+    if (e.newState !== 'open') return;
+    const button = e.source || trigger || document.activeElement;
+    target = rendered.get(button.closest('[data-session]')?.dataset.session);
+    if (!target) { e.preventDefault(); return; }
+    const { session } = target;
+    menu.querySelector('span').textContent = session.pinned ? 'Unpin' : 'Pin';
+    for (const b of menu.querySelectorAll('button:not([data-action="delete"])')) {
+      b.hidden = session.ephemeral || !session.path;
+    }
+    const rect = button.getBoundingClientRect();
+    menu.style.left = Math.max(8, rect.right - 164) + 'px';
+    const above = rect.bottom + 156 > innerHeight;
+    menu.style.top = above ? 'auto' : rect.bottom + 'px';
+    menu.style.bottom = above ? innerHeight - rect.top + 'px' : 'auto';
+  };
+  menu.onclick = async (e) => {
+    const btn = e.target.closest('button');
+    if (!btn || state.switching) return;
+    menu.hidePopover();
+    const rec = rendered.get(target.session.id);
+    if (!rec) return;
+    const { row, session } = rec;
+    row.querySelector('.sess-more')?.focus();
+    switch (btn.dataset.action) {
+      case 'rename': return startInlineRename(row, session);
+      case 'delete': return confirmDeleteSession(session);
+      case 'pin':
+        try {
+          await apiMethod('PATCH', '/api/sessions/' + encodeURIComponent(session.id), { pinned: !session.pinned });
+        } catch (err) { showToast(err.message); }
+    }
+  };
+  el.sessionsList.addEventListener('scroll', () => {
+    if (menu.matches(':popover-open')) menu.hidePopover();
+  });
 }
 
-let shortDate;
-function sessionDate(updatedAt) {
-  if (!updatedAt) return '';
-  shortDate ??= new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
-  // Keep the calendar date from the server's local 'YYYY-MM-DD HH:mm' string.
-  return shortDate.format(new Date(updatedAt.slice(0, 10) + 'T00:00:00'));
+function onSessionClick(e) {
+  const row = e.target.closest('[data-session]');
+  if (!row || e.target.closest('input, .sess-more') || state.switching) return;
+  openSession(row.dataset.session, e.target.closest('button')?.dataset.entry);
 }
 
 function renderSessionRow(s) {
   const row = document.createElement('div');
   row.className = 'sess-row' + (s.current ? ' current' : '');
-  const pin = s.pinned ? 'Unpin' : 'Pin';
   row.innerHTML = `<div class="sess-head">
     ${s.pinned ? '<span class="sess-glyph pin" title="Pinned">★</span>' : ''}
     ${s.parentId ? `<span class="sess-glyph" title="Branched from #${escHtml(s.parentId)}">↳</span>` : ''}
     <button type="button" class="sess-title" aria-current="${!!s.current}"
       aria-label="${escHtml([s.title || s.preview || s.id, s.status].filter(Boolean).join(', '))}">${escHtml(s.title || s.preview || 'New session')}</button>
-    <div class="sess-actions">
-      ${!s.ephemeral && s.path ? `
-        <button type="button" class="sess-act-btn${s.pinned ? ' pinned' : ''}" data-action="pin" title="${pin}" aria-label="${pin}">${ICON_PIN}</button>
-        <button type="button" class="sess-act-btn" data-action="rename" title="Rename" aria-label="Rename">${ICON_EDIT}</button>` : ''}
-      <button type="button" class="sess-act-btn del" data-action="delete" title="Delete" aria-label="Delete">${ICON_TRASH}</button>
-    </div>
+    <button type="button" class="icon-btn sess-more" data-action="more" popovertarget="rowMenu"
+      aria-label="Actions for ${escHtml(s.title || s.preview || s.id)}">
+      <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+    </button>
   </div>`;
-
-  const sub = document.createElement('div');
-  sub.className = 'sess-sub';
-  const count = s.messageCount ? `${s.messageCount} msg${s.messageCount === 1 ? '' : 's'}`
-    : s.fileSize ? `${Math.max(1, Math.round(s.fileSize / 1024))} KB` : '';
-  const details = [sessionDate(s.updatedAt), count].filter(Boolean).join(' · ');
-  const workspace = s.cwd && s.cwd !== state.stats?.cwd ? repoName(s.cwd) : '';
-  const label = workspace || shortModel(s.model) || s.id;
-  sub.innerHTML =
-    `<span class="sess-sub-left">${escHtml(label)}</span>` +
-    `<span class="sess-sub-right">${escHtml(details)}</span>`;
+  if (s.cwd && s.cwd !== state.stats?.cwd) {
+    const workspace = document.createElement('span');
+    workspace.className = 'sess-workspace';
+    workspace.textContent = repoName(s.cwd);
+    row.append(workspace);
+  }
 
   const tipLines = [s.title || s.preview || 'New session', '#' + s.id];
   if (s.model) tipLines.push(`Model: ${s.model}`);
@@ -253,7 +279,6 @@ function renderSessionRow(s) {
   if (s.path) tipLines.push(s.path);
   row.title = tipLines.join('\n');
 
-  row.appendChild(sub);
   if (s.status) {
     const job = document.createElement('div');
     job.className = 'job-status';
@@ -365,7 +390,7 @@ function renderSidebarList() {
   }
   rendered = next;
   if (focusId && document.activeElement !== focused) {
-    // Reveal focus-within actions before restoring a pin or rename button.
+    // Reveal the row menu trigger before restoring its focus.
     const row = next.get(focusId)?.row;
     (row?.querySelector('button') || el.sbSearch).focus({ preventScroll: true });
     const action = focused.dataset.action;
@@ -523,6 +548,11 @@ async function loadSessions(signal) {
     state.sessions = [...rows.values()].filter((s) => !s.empty).sort(
       (a, b) => groupNames.indexOf(sessionGroup(a)) - groupNames.indexOf(sessionGroup(b))
     );
+    const current = rows.get(sid);
+    if (!state.stats?.title && current?.preview && !current.empty) {
+      el.tbSess.textContent = current.preview;
+      el.tbSess.hidden = false;
+    }
     state.sessionsLoaded = true;
     renderSidebarList();
   } catch (_) {

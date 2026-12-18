@@ -2,7 +2,6 @@ import { el, state, setComposerDraft } from './state.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
-import { openModal } from './modal.js';
 import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
 import { icon, title, detail, duration, phase, endMs, time } from './spans.js';
@@ -78,6 +77,8 @@ function setView(tracing, user = true) {
   el.viewport.hidden = tracing;
   el.consoleTab.setAttribute('aria-pressed', !tracing);
   $('traceTab').setAttribute('aria-pressed', tracing);
+  const previous = tracing ? $('traceTab') : el.consoleTab;
+  if (document.activeElement === previous) (tracing ? el.consoleTab : $('traceTab')).focus();
   if (tracing) {
     if (user && innerWidth >= 1024) view.inspector = true;
     renderTrace();
@@ -358,12 +359,4 @@ export function initHarness() {
     input.setRangeText(b.dataset.insert, input.selectionStart, input.selectionEnd, 'end');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  $('keys').onclick = () => openModal({
-    title: 'Keyboard shortcuts',
-    body: ['Enter    Send, steer or queue', 'Shift + Enter    New line', 'Tab    Complete a suggestion',
-      'Ctrl / ⌘ + K    Search sessions', 'Ctrl / ⌘ + F    Find in conversation', 'Ctrl / ⌘ + B    Toggle sessions',
-      'Alt + ↑ / ↓    Change session', 'Alt + Shift + ↑ / ↓    Needs attention', '↑ / ↓    Navigate trace rows',
-      'Enter    Inspect a row', '+ / − / 0    Zoom or fit graph', 'Esc    Dismiss a panel, then stop a run'].join('\n'),
-    buttons: [{ label: 'Close', variant: 'primary' }],
-  });
 }

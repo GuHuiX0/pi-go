@@ -90,7 +90,9 @@ function applyStats(st) {
   const name = st.title || repo;
   document.title = name === appName ? name : name + ' · ' + appName;
   document.getElementById('chooseCwd').title = 'Choose working directory · ' + st.cwd;
-  el.tbSess.textContent = st.title || (st.ephemeral ? 'Ephemeral' : '#' + st.sessionId);
+  const preview = state.sessions.find((s) => s.id === st.sessionId)?.preview;
+  el.tbSess.textContent = st.title || preview || (st.ephemeral ? 'Ephemeral' : st.entryCount ? '#' + st.sessionId : '');
+  el.tbSess.hidden = !el.tbSess.textContent;
   el.tbSess.disabled = st.ephemeral || !st.sessionPath;
   el.tbSess.title = st.ephemeral
     ? 'Ephemeral session (not saved to disk)'
@@ -162,7 +164,7 @@ function applyRunState(rs) {
     ? (state.runState.runningPrompt
       ? 'Steer this run…'
       : 'Queue a follow-up…')
-    : 'Describe a task or ask a question…';
+    : 'Ask anything, / for commands, @ for files…';
   el.runBannerMsg.title = state.runState.queuedPreview || '';
   syncRunTimer();
   updateSendBtn();
@@ -196,7 +198,8 @@ function applySnapshot(snap) {
     state.models
       .map((m) => {
         const tip = `${m.description || m.id} (${fmtTokens(m.contextWindow)} ctx)`;
-        return `<option value="${escHtml(m.id)}" title="${escHtml(tip)}">${escHtml(m.id)}</option>`;
+        const label = m.description?.includes(' — ') ? m.description.split(' — ')[0] : m.id;
+        return `<option value="${escHtml(m.id)}" title="${escHtml(tip)}">${escHtml(label)}</option>`;
       })
       .join('') +
     `<option value="__custom__">Custom model ID...</option>`;
@@ -441,19 +444,14 @@ async function switchToModel(modelId, prev) {
   }
 }
 
-// Reuse the desktop controls in a native, light-dismissible popover on small screens.
 function initControls() {
   const actions = document.getElementById('sessionActions');
-  const compact = matchMedia('(max-width: 960px)');
-  const syncActions = () => {
-    actions.toggleAttribute('popover', compact.matches);
-    document.getElementById('btnMore').hidden = !compact.matches;
-  };
-  compact.addEventListener('change', syncActions);
-  syncActions();
+  // Close before a button opens a dialog, so its return target stays visible.
   actions.addEventListener('click', (e) => {
-    if (e.target.closest('button') && compact.matches) actions.hidePopover();
-  });
+    if (!e.target.closest('button') || !actions.matches(':popover-open')) return;
+    actions.hidePopover();
+    document.getElementById('btnMore').focus({ preventScroll: true });
+  }, true);
 
   document.addEventListener('visibilitychange', syncRunTimer);
   el.btnReconnect.addEventListener('click', connectSSE);
@@ -479,15 +477,15 @@ function initControls() {
       if (prev) syncSelectValue(el.modelSelect, prev);
       openModal({
         title: 'Custom Gemini model',
-        body: 'Enter any Gemini model ID (e.g. gemini-2.5-pro-preview-06-05 or a fine-tuned model ID).',
+        body: 'Enter a Gemini or fine-tuned model ID.',
         input: {
           value: prev || '',
           placeholder: 'gemini-...',
-          onSubmit: (val) => switchToModel(val, prev),
+          label: 'Model ID',
         },
         buttons: [
           { label: 'Cancel' },
-          { label: 'Switch', variant: 'primary', onClick: (val) => switchToModel(val, prev) },
+          { label: 'Switch model', variant: 'primary', onClick: (val) => switchToModel(val, prev) },
         ],
       });
       return;
@@ -552,9 +550,9 @@ function initControls() {
 
   if (navigator.platform?.startsWith('Mac')) document.querySelector('.search-key').textContent = '⌘ K';
   document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || state.switching) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || state.switching || document.querySelector('dialog[open]')) return;
     // Leave Escape to a native select or open popover before cancelling a run.
-    if (e.key === 'Escape' && (e.repeat || e.target.tagName === 'SELECT' || actions.matches(':popover-open'))) return;
+    if (e.key === 'Escape' && (e.repeat || e.target.tagName === 'SELECT' || document.querySelector(':popover-open'))) return;
     const shortcut = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase();
     if (shortcut === 'k') {
       e.preventDefault();

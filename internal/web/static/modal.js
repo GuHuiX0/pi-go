@@ -1,61 +1,75 @@
 // Minimalist confirm / input modal dialog.
 
-import { el } from './state.js';
+import { el, ICON_BRANCH } from './state.js';
 
 // Native dialogs handle focus trapping, return focus and Escape.
-function initDialog(dialog) {
+export function initDialog(dialog) {
   dialog.addEventListener('keydown', (e) => e.stopPropagation());
   dialog.addEventListener('click', (e) => {
-    if (e.target === dialog && !dialog.matches(':hover')) dialog.close();
+    if (e.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+      dialog.close();
+    }
   });
 }
 
 export function openModal({ title, body, warn, input, buttons }) {
-  el.modalDialog.querySelector('.modal-input')?.remove();
-  el.modalTitle.textContent = title || '';
-  el.modalBody.textContent = body || '';
-  if (warn) {
-    el.modalWarn.textContent = warn;
-    el.modalWarn.classList.remove('is-hidden');
-  } else {
-    el.modalWarn.classList.add('is-hidden');
-  }
+  const { modalDialog: dialog, modalBody, modalWarn, modalActions } = el;
+  dialog.querySelector('.modal-field')?.remove();
+  el.modalTitle.textContent = title;
+  modalBody.textContent = body || '';
+  modalBody.hidden = !body;
+  modalWarn.querySelector('span').textContent = warn || '';
+  modalWarn.hidden = !warn;
+  const description = [body && 'modalBody', warn && 'modalWarn'].filter(Boolean);
+  if (description.length) dialog.setAttribute('aria-describedby', description.join(' '));
+  else dialog.removeAttribute('aria-describedby');
 
-  let inputEl = null;
+  let field;
   if (input) {
-    inputEl = document.createElement('input');
-    inputEl.type = 'text';
-    inputEl.className = 'modal-input';
-    inputEl.value = input.value || '';
-    inputEl.placeholder = input.placeholder || '';
-    inputEl.setAttribute('aria-labelledby', 'modalTitle');
-    inputEl.autocomplete = 'off';
-    inputEl.addEventListener('keydown', (e) => {
+    const label = document.createElement('label');
+    label.className = 'modal-field';
+    label.textContent = input.label;
+    field = document.createElement('input');
+    field.className = 'modal-input';
+    field.value = input.value || '';
+    field.placeholder = input.placeholder || '';
+    field.autocomplete = 'off';
+    field.spellcheck = false;
+    field.required = true;
+    field.autofocus = true;
+    field.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
-        const val = inputEl.value;
-        el.modalDialog.close();
-        if (input.onSubmit) input.onSubmit(val);
+        modalActions.querySelector('.primary').click();
       }
     });
-    el.modalActions.before(inputEl);
+    label.append(field);
+    modalBody.before(label);
   }
 
-  el.modalActions.innerHTML = '';
-  for (const b of buttons || []) {
+  modalActions.replaceChildren();
+  for (const { label, variant, onClick } of buttons) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'm-btn' + (b.variant ? ' ' + b.variant : '');
-    btn.textContent = b.label;
-    btn.addEventListener('click', () => {
-      const val = inputEl ? inputEl.value : undefined;
-      el.modalDialog.close();
-      if (b.onClick) b.onClick(val);
-    });
-    el.modalActions.appendChild(btn);
+    btn.className = 'm-btn' + (variant ? ' ' + variant : '');
+    if (variant === 'branch') btn.innerHTML = ICON_BRANCH;
+    btn.append(label);
+    if (!field && !variant) btn.autofocus = true;
+    if (field && variant === 'primary') {
+      const validate = () => { btn.disabled = !field.value.trim(); };
+      field.oninput = validate;
+      validate();
+    }
+    btn.onclick = () => {
+      dialog.close();
+      onClick?.(field?.value);
+    };
+    modalActions.append(btn);
   }
-  el.modalDialog.showModal();
-  inputEl?.select();
+  dialog.showModal();
+  field?.select();
 }
 
 export function openImageLightbox(src, caption) {
@@ -94,10 +108,19 @@ export function openImageLightbox(src, caption) {
 }
 
 export function initModal() {
+  const shortcuts = document.getElementById('shortcuts');
+  initDialog(shortcuts);
+  document.getElementById('keys').onclick = () => shortcuts.showModal();
+  document.getElementById('closeKeys').onclick = () => shortcuts.close();
+  if (navigator.platform?.startsWith('Mac')) {
+    shortcuts.querySelectorAll('kbd').forEach((key) => {
+      if (key.textContent === 'Ctrl') key.textContent = '⌘';
+    });
+  }
   initDialog(el.modalDialog);
   el.modalDialog.addEventListener('close', () => {
     if (el.modalDialog.open) return;
-    el.modalDialog.querySelector('.modal-input')?.remove();
+    el.modalDialog.querySelector('.modal-field')?.remove();
     el.modalActions.replaceChildren();
   });
 }
