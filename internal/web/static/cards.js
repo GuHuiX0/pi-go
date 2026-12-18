@@ -6,6 +6,7 @@ import {
   state,
   copyText,
   ICON_CHEV,
+  ICON_COPY,
   ICON_REWIND,
   ICON_BRANCH,
   apiPost,
@@ -186,7 +187,7 @@ export function attachCardActions(wrap, item) {
     copy.className = 'card-act-btn';
     copy.title = 'Copy message';
     copy.setAttribute('aria-label', copy.title);
-    copy.innerHTML = '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>';
+    copy.innerHTML = ICON_COPY;
     copy.onclick = async () => {
       if (await copyText(item.text)) showToast('Copied message');
     };

@@ -7,7 +7,7 @@ import {
   copyText,
   scoped,
   autoSizeComposer,
-  fmtTokens,
+  updateContextMeter,
   initTheme,
   isSidebarCollapsed,
   repoName,
@@ -77,12 +77,7 @@ function applyStats(st) {
   el.sbCwd.textContent = st.cwd || '';
   el.sbCwd.title = st.cwd || '';
 
-  const pctNum = st.contextWindow > 0 ? Math.min(100, (st.contextTokens * 100) / st.contextWindow) : 0;
-  el.ctxPct.textContent = pctNum < 10 ? pctNum.toFixed(1) + '%' : Math.round(pctNum) + '%';
-  el.ctxFill.style.width = pctNum.toFixed(1) + '%';
-  el.ctxFill.className = 'ctx-fill' + (pctNum >= 80 ? ' high' : pctNum >= 60 ? ' warn' : '');
-  el.ctxChip.setAttribute('aria-valuenow', pctNum.toFixed(1));
-  el.ctxChip.title = `Context: ${fmtTokens(st.contextTokens)} / ${fmtTokens(st.contextWindow)} (${pctNum.toFixed(1)}%)`;
+  updateContextMeter(el.ctxChip, st);
 
   const u = st.totalUsage || {};
   el.sbUsage.textContent = (u.totalTokens || 0).toLocaleString('en-US') + ' tokens used';
@@ -91,7 +86,7 @@ function applyStats(st) {
     `Input: ${(u.inputTokens || 0).toLocaleString()}` +
     (u.cachedTokens > 0 ? ` (${(u.cachedTokens || 0).toLocaleString()} cached)` : '') + '\n' +
     `Output: ${(u.outputTokens || 0).toLocaleString()}` +
-    (u.thoughtTokens > 0 ? `\nThoughts: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
+    (u.thoughtTokens > 0 ? `\nThinking tokens: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
 
   syncPickers();
 }

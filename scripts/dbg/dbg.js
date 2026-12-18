@@ -73,6 +73,21 @@ async function benchmark(report) {
     }, () => menu.hidePopover());
   }
 
+  await measure('Session overview', async () => {
+    $('#inspectToggle').click();
+    await until(() => !$('#inspector').hidden && $('#sessionContext .context-count').textContent, 'context meter');
+    const scroll = $('.inspect-scroll');
+    check(scroll.scrollWidth <= scroll.clientWidth, 'Inspector overflows horizontally.');
+    check($('#sessionContext').getAttribute('aria-valuenow') === $('#ctxChip').getAttribute('aria-valuenow'),
+      'Context meters disagree.');
+    const file = $('#sessionPath .path-value > span');
+    check(file && file.scrollWidth <= file.clientWidth, 'Session filename is clipped.');
+    if (win.matchMedia('(pointer: coarse)').matches) {
+      const copy = $('#sessionPath .copy-path');
+      check(copy.offsetWidth >= 44 && copy.offsetHeight >= 44, 'Small copy button.');
+    }
+  }, () => $('#closeInspector').click());
+
   await measure('Folder picker · 2,000 folders', async () => {
     $('#chooseCwd').click();
     await until(() => $('#cwdFolders button'), 'folder rows');

@@ -1,4 +1,4 @@
-import { state, copyText, showToast } from './state.js';
+import { state, copyText, showToast, updateContextMeter, levelName, modelName, ICON_COPY } from './state.js';
 import { loadBody, mountPreViewer } from './cards.js';
 import { mountDiffViewer } from './diff.js';
 import { title, phase, time, duration, icon } from './spans.js';
@@ -63,20 +63,67 @@ function fields(parent, pairs) {
   }
 }
 
+// Only replace the controls when the path changes. Live usage updates must
+// leave focus, the expanded path and clipboard feedback intact.
+function sessionPath(section, path, label) {
+  section.hidden = !path;
+  const previous = section.querySelector('.path-row');
+  if (previous?.title === path) return;
+  previous?.remove();
+  if (!path) return;
+
+  const row = element(section, 'div', '', 'path-row');
+  row.title = path;
+  const value = element(row, 'button', '', 'path-value');
+  value.type = 'button';
+  value.setAttribute('aria-label', path);
+  value.setAttribute('aria-expanded', 'false');
+  const end = path.replace(/[\\/]+$/, '');
+  const split = Math.max(end.lastIndexOf('/'), end.lastIndexOf('\\')) + 1;
+  const parent = end.slice(0, split);
+  // Elide whole folders first, keeping the last directory recognizable.
+  const compact = parent.length > 38 ? parent.replace(/^.*([\\/][^\\/]+[\\/])$/, '…$1') : parent;
+  for (const part of [end.slice(split) || path, compact]) {
+    if (!part) continue;
+    const line = element(value, 'span', '');
+    element(line, 'bdi', part).dir = 'ltr';
+  }
+  const full = element(value, 'bdi', path, 'path-full');
+  full.dir = 'ltr';
+  value.onclick = () => value.setAttribute('aria-expanded', value.getAttribute('aria-expanded') !== 'true');
+
+  const copy = element(row, 'button', '', 'icon-btn copy-path');
+  copy.type = 'button';
+  copy.innerHTML = ICON_COPY;
+  copy.title = 'Copy ' + label + ' path';
+  copy.setAttribute('aria-label', copy.title);
+  let timer;
+  copy.onclick = async () => {
+    if (!await copyText(path)) return;
+    copy.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>';
+    showToast('Copied ' + label + ' path');
+    clearTimeout(timer);
+    timer = setTimeout(() => { copy.innerHTML = ICON_COPY; }, 1500);
+  };
+}
+
 function overview() {
   const st = state.stats;
   if (!st) return;
-  const u = st.totalUsage || {};
-  const n = (value) => Number(value || 0).toLocaleString('en-US');
-  element(info, 'h3', 'Session overview');
-  fields(info, [['Session ID', st.sessionId], ['Parent', st.parentId], ['Model', st.model],
-    ['Thinking', st.thinkingLevel], ['Entries', n(st.entryCount)]]);
-  element(body, 'h4', 'Token usage');
-  fields(body, [['Session total', n(u.totalTokens)], ['Input', n(u.inputTokens)], ['Output', n(u.outputTokens)],
-    ['Cached', n(u.cachedTokens)], ['Thinking', n(u.thoughtTokens)],
-    ['Context', n(st.contextTokens) + ' / ' + n(st.contextWindow)]]);
-  section('Workspace', st.cwd);
-  if (st.sessionPath) section('Session file', st.sessionPath);
+  const n = (value) => (value || 0).toLocaleString('en-US');
+  updateContextMeter($('#sessionContext'), st);
+  $('#sessionModel').textContent = modelName(st.model);
+  $('#sessionModel').title = st.model;
+  $('#sessionThinking').textContent = st.thinkingStyle === 'none' ? 'Unavailable' : levelName(st.thinkingLevel);
+  $('#sessionEntries').textContent = n(st.entryCount);
+  $('#sessionId').textContent = st.sessionId;
+  $('#parentLabel').hidden = $('#sessionParent').hidden = !st.parentId;
+  $('#sessionParent').textContent = st.parentId || '';
+  for (const field of ['totalTokens', 'inputTokens', 'outputTokens', 'cachedTokens', 'thoughtTokens']) {
+    $('#' + field).textContent = n(st.totalUsage?.[field]);
+  }
+  sessionPath($('#workspacePath'), st.cwd, 'workspace');
+  sessionPath($('#sessionPath'), st.sessionPath, 'session file');
 }
 
 function section(label, text) {
@@ -145,7 +192,12 @@ export async function inspect(rec, resetTab = false) {
   if (panel.hidden) return;
   const focused = tabs.contains(document.activeElement);
   const scroll = $('.inspect-scroll');
-  if (resetTab) scroll.scrollTop = 0;
+  const session = $('#sessionOverview');
+  if (resetTab || session.hidden !== !!rec) scroll.scrollTop = 0;
+  if (!rec && !session.hidden) return overview();
+  session.hidden = !!rec;
+  $('#inspectEvent').hidden = !rec;
+  $('#inspectTitle').textContent = rec ? 'Inspector' : 'Session overview';
   info.replaceChildren();
   tabs.replaceChildren();
   body.replaceChildren();

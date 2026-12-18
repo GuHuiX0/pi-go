@@ -1,16 +1,12 @@
 // Composer choices use native popovers so they escape the card's clipping and
 // share light dismissal with the rest of the app. Build only the menu in use.
-import { apiPost, el, fmtTokens, showToast, state } from './state.js';
+import { apiPost, el, fmtTokens, levelName, modelName, showToast, state } from './state.js';
 import { openModal } from './modal.js';
 
 const modelMenu = document.getElementById('modelMenu');
 const thinkingMenu = document.getElementById('thinkingMenu');
 const effort = el.thinkingSelect.querySelector('.effort-icon');
 const check = '<svg class="picker-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
-
-function levelName(level) {
-  return level ? level[0].toUpperCase() + level.slice(1) : 'Default';
-}
 
 function setEffort(svg, level) {
   const bars = ['off', 'minimal', 'low', 'medium', 'high'].indexOf(level);
@@ -29,8 +25,7 @@ export function syncPickers() {
   }
   if (!st) return;
 
-  const listed = state.models.find((m) => m.id === st.model);
-  el.modelSelect.querySelector('.picker-value').textContent = listed?.description || st.model || 'Model';
+  el.modelSelect.querySelector('.picker-value').textContent = modelName(st.model);
   el.modelSelect.title = [st.model, st.contextWindow && fmtTokens(st.contextWindow) + ' context'].filter(Boolean).join(' · ');
   el.thinkingSelect.querySelector('.picker-value').textContent = unsupported ? 'Unavailable' : levelName(st.thinkingLevel);
   el.thinkingSelect.title = unsupported ? 'This model does not support thinking' : 'Thinking effort';

@@ -19,8 +19,6 @@ export const el = {
   tbSess: $('tbSess'),
   tbParent: $('tbParent'),
   ctxChip: $('ctxChip'),
-  ctxFill: $('ctxFill'),
-  ctxPct: $('ctxPct'),
   btnFind: $('btnFind'),
   btnThink: $('btnThink'),
   btnExpand: $('btnExpand'),
@@ -62,6 +60,7 @@ export const el = {
 
 export const ICON_SUN = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>';
 export const ICON_MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+export const ICON_COPY = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>';
 export const ICON_CHEV = '<span class="chev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>';
 export const ICON_REWIND = '<svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
 export const ICON_BRANCH = '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>';
@@ -168,6 +167,34 @@ export function fmtTokens(n) {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
   return String(n);
+}
+
+export function levelName(level) {
+  return level ? level[0].toUpperCase() + level.slice(1) : 'Default';
+}
+
+export function modelName(id) {
+  return state.models.find((m) => m.id === id)?.description || id || 'Model';
+}
+
+// Both the session menu and the inspector show the same window, distinct
+// from cumulative token usage across turns.
+export function updateContextMeter(meter, { contextTokens, contextWindow }) {
+  const used = Math.max(0, contextTokens || 0);
+  meter.hidden = !(contextWindow > 0);
+  if (meter.hidden) return;
+  const pct = Math.min(100, 100 * used / contextWindow);
+  // Keep small nonzero sessions visible and reserve 100% for a full window.
+  const label = pct > 0 && pct < 1 ? '<1%' : pct > 99 && pct < 100 ? '>99%' : Math.round(pct) + '%';
+  const count = used.toLocaleString('en-US') + ' of ' + contextWindow.toLocaleString('en-US') + ' tokens';
+  meter.dataset.level = pct >= 80 ? 'high' : pct >= 60 ? 'warn' : 'normal';
+  meter.setAttribute('aria-valuenow', String(pct));
+  meter.setAttribute('aria-valuetext', label + ' used, ' + count);
+  meter.querySelector('.ctx-fill').style.width = pct + '%';
+  meter.querySelector('.ctx-pct').textContent = label;
+  const caption = meter.querySelector('.context-count');
+  if (caption) caption.textContent = count;
+  else meter.title = 'Context used · ' + count;
 }
 
 export function repoName(cwd) {

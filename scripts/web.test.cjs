@@ -33,7 +33,10 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     }
     const send = (text, finishReason) => {
       const content = { role: 'model', parts: [{ text }] };
-      res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }] }) + '\n\n');
+      const usageMetadata = finishReason ? {
+        promptTokenCount: 943650, candidatesTokenCount: 68, thoughtsTokenCount: 2345, totalTokenCount: 946063,
+      } : undefined;
+      res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }], usageMetadata }) + '\n\n');
     };
     send('## ');
     send('Example\n\n```go\nfunc main() {}');
@@ -137,6 +140,61 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   assert.equal(await cover.isVisible(), false);
   assert.equal(await box.inputValue(), 'Unsent draft');
 
+  await t.test('session overview distinguishes context from totals and copies the full path', async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.click('#inspectToggle');
+    const overview = page.locator('#sessionOverview');
+    const meter = overview.getByRole('meter', { name: 'Context used' });
+    assert.equal((await page.locator('#inspector').boundingBox()).width, 336);
+    assert.equal(await meter.locator('.ctx-pct').textContent(), '90%');
+    assert.equal(await meter.getAttribute('data-level'), 'high');
+    assert.equal(await meter.locator('.context-count').textContent(), '943,718 of 1,048,576 tokens');
+    assert.equal(await overview.locator('#totalTokens').textContent(), '946,063');
+    assert.equal(await overview.locator('#thoughtTokens').textContent(), '2,345');
+    assert.equal(await overview.getByText('Thinking tokens', { exact: true }).count(), 1);
+    assert.equal(await overview.locator('#sessionModel').textContent(), 'Gemini 2.5 Pro');
+    assert.equal(await page.locator('#ctxChip').getAttribute('aria-valuenow'), await meter.getAttribute('aria-valuenow'));
+
+    const file = overview.locator('#sessionPath');
+    const name = file.locator('.path-value > span').first();
+    const path = await file.locator('.path-row').getAttribute('title');
+    assert.ok(path.startsWith(join(dir, 'sessions')));
+    assert.equal(await name.textContent(), path.split(/[\\/]/).pop());
+    assert.ok(await name.evaluate((label) => label.scrollWidth <= label.clientWidth));
+    await file.locator('.path-value').press('Enter');
+    assert.equal(await file.locator('.path-full:visible').textContent(), path);
+    await file.locator('.path-value').press('Space');
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await file.getByRole('button', { name: 'Copy session file path' }).click();
+    await page.getByText('Copied session file path', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), path);
+
+    // Exercise the display boundaries without consuming a large real prompt.
+    const states = await meter.evaluate(async (node) => {
+      const { updateContextMeter } = await import('/static/state.js');
+      const probe = node.cloneNode(true);
+      return [0, 1, 590, 600, 800, 999, 1000, 1200].map((contextTokens) => {
+        updateContextMeter(probe, { contextTokens, contextWindow: 1000 });
+        return [probe.dataset.level, probe.querySelector('.ctx-pct').textContent, probe.querySelector('.ctx-fill').style.width];
+      });
+    });
+    assert.deepEqual(states, [
+      ['normal', '0%', '0%'], ['normal', '<1%', '0.1%'], ['normal', '59%', '59%'], ['warn', '60%', '60%'],
+      ['high', '80%', '80%'], ['high', '>99%', '99.9%'], ['high', '100%', '100%'], ['high', '100%', '100%'],
+    ]);
+
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.waitForSelector('#inspectSheet[open] #sessionOverview');
+    await file.locator('.path-value').click();
+    assert.ok(await page.locator('.inspect-scroll').evaluate((el) => el.clientWidth === el.scrollWidth));
+    await overview.getByRole('button', { name: 'Copy workspace path' }).click();
+    await page.waitForFunction(async (cwd) => (await navigator.clipboard.readText()) === cwd, dir);
+    await page.keyboard.press('Escape');
+    await page.locator('#inspector').waitFor({ state: 'hidden' });
+    await page.setViewportSize({ width: 1366, height: 768 });
+    assert.equal(await box.inputValue(), 'Unsent draft');
+  });
+
   await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
     writeFileSync(join(dir, 'first.txt'), 'first result');
     writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
@@ -175,6 +233,9 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await page.click('#consoleTab');
     assert.equal(await page.locator('#transcript .inspected').getAttribute('data-id'),
       await rows.nth(1).getAttribute('data-target'));
+    await page.click('#overview');
+    assert.ok(await page.locator('#sessionOverview').isVisible());
+    assert.ok(await page.locator('#inspectEvent').isHidden());
     await page.click('#closeInspector');
     assert.equal(await box.inputValue(), 'Unsent draft');
   });

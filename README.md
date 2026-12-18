@@ -91,7 +91,8 @@ go build -o pi.exe ./cmd/pi
 - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work.
 - **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
 - Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
-- **Inspector** shows session token totals or a selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
+- **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
+- **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
 
 ### WebUI Shortcuts & Security
@@ -133,7 +134,7 @@ The preview serves the real front-end files from disk on a random loopback port.
 
 The headless commands require Playwright and Chromium, like the browser tests below. For an isolated setup, install them outside the repository and set `NODE_PATH` to that installation's `node_modules`. Set `CHROMIUM_PATH` to use a system Chromium.
 
-The report measures initial application resources, model and thinking menus, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
+The report measures initial application resources, model and thinking menus, the session overview, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
 
 The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 256 KiB JavaScript, 80 KiB CSS, 112 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
 

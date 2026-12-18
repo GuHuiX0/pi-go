@@ -126,9 +126,9 @@
               <span id="connDot" class="conn-dot" role="img" aria-label="Connecting"></span>
               <span id="sbUsage">0 tokens used</span>
             </div>
-            <span id="ctxChip" role="meter" aria-label="Context used" aria-valuenow="0" class="ctx-chip" title="Context window usage">
+            <span id="ctxChip" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" class="ctx-chip" title="Context window usage">
               <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
-              <span id="ctxPct">0%</span>
+              <span id="ctxPct" class="ctx-pct">0%</span>
             </span>
           </div>
         </div>
@@ -254,16 +254,47 @@
     </div>
       </div>
       <aside id="inspector" aria-label="Inspector" hidden>
-        <div class="inspect-head"><strong>Inspector</strong>
-          <button type="button" class="quiet" id="overview">Session</button>
+        <div class="inspect-head">
+          <h2 id="inspectTitle">Session overview</h2>
+          <button type="button" class="quiet" id="overview" hidden>Session</button>
           <button class="icon-btn" type="button" id="closeInspector" aria-label="Close Inspector" title="Close Inspector (Esc)">
             <svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
           </button>
         </div>
         <div class="inspect-scroll">
-          <div id="inspectInfo"></div>
-          <div class="inspect-tabs" role="group" aria-label="Inspector views"></div>
-          <div id="inspectBody"></div>
+          <div id="sessionOverview">
+            <div id="sessionContext" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="context-heading">Context used<span class="ctx-pct"></span></div>
+              <div class="ctx-bar"><span class="ctx-fill"></span></div>
+              <div class="context-count"></div>
+            </div>
+            <dl class="session-stats">
+              <dt>Model</dt><dd id="sessionModel"></dd>
+              <dt>Thinking effort</dt><dd id="sessionThinking"></dd>
+              <dt>Entries</dt><dd id="sessionEntries"></dd>
+              <dt>Session ID</dt><dd id="sessionId"></dd>
+              <dt id="parentLabel">Parent ID</dt><dd id="sessionParent"></dd>
+            </dl>
+            <section class="token-usage">
+              <h3>Token usage</h3>
+              <dl class="session-stats">
+                <dt>Session total</dt><dd id="totalTokens"></dd>
+                <dt>Input</dt><dd id="inputTokens"></dd>
+                <dt>Output</dt><dd id="outputTokens"></dd>
+                <dt>Cached</dt><dd id="cachedTokens"></dd>
+                <dt>Thinking tokens</dt><dd id="thoughtTokens"></dd>
+              </dl>
+            </section>
+            <div class="session-paths">
+              <section id="workspacePath"><h3>Workspace</h3></section>
+              <section id="sessionPath"><h3>Session file</h3></section>
+            </div>
+          </div>
+          <div id="inspectEvent" hidden>
+            <div id="inspectInfo"></div>
+            <div class="inspect-tabs" role="group" aria-label="Inspector views"></div>
+            <div id="inspectBody"></div>
+          </div>
         </div>
       </aside>
     </div>

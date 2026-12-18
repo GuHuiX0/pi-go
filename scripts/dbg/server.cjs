@@ -35,7 +35,12 @@ function snapshot(id) {
   return {
     stats: { sessionId: id, title: session?.title, entryCount: items.length, cwd, model,
       thinkingLevel: 'medium', thinkingStyle: 'budget', allowDisable: false,
-      contextWindow: 1048576, contextTokens: items.length * 50 },
+      sessionPath: session ? '/home/demo/.pi-go/sessions/projects-pi-go/20260403T124631Z_' + id + '.jsonl' : '',
+      contextWindow: 1048576, contextTokens: turns ? (turns === 1 ? 18320 : 905216) : 0,
+      totalUsage: turns ? {
+        inputTokens: turns * 18240, outputTokens: turns * 80, thoughtTokens: turns * 138,
+        cachedTokens: turns * 13025, totalTokens: turns * 18458,
+      } : undefined },
     models: [
       { id: model, description: 'Gemini 2.5 Pro' },
       { id: 'gemini-2.5-flash', description: 'Gemini 2.5 Flash' },

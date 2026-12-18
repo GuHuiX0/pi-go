@@ -593,11 +593,11 @@ header.topbar {
   display: block;
   height: 100%;
   width: 0%;
-  background: var(--accent);
+  background: var(--green);
   border-radius: 6px;
 }
-.ctx-fill.warn { background: var(--text-muted); }
-.ctx-fill.high { background: var(--text); }
+[data-level="warn"] .ctx-fill { background: var(--amber); }
+[data-level="high"] .ctx-fill { background: var(--red); }
 .tb-sep {
   width: 1px;
   height: 16px;
