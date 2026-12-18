@@ -1,0 +1,633 @@
+diff --git a/README.md b/README.md
+index b768951998e066f21fbd8f2c74d8da5878dc3596..03170841391fa0dff75d34171350f063d5e7ca10 100644
+--- a/README.md
++++ b/README.md
+@@ -91,7 +91,8 @@ go build -o pi.exe ./cmd/pi
+ - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work.
+ - **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
+ - Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
+-- **Inspector** shows session token totals or a selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
++- **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
++- **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
+ - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
+
+ ### WebUI Shortcuts & Security
+@@ -133,7 +134,7 @@ The preview serves the real front-end files from disk on a random loopback port.
+
+ The headless commands require Playwright and Chromium, like the browser tests below. For an isolated setup, install them outside the repository and set `NODE_PATH` to that installation's `node_modules`. Set `CHROMIUM_PATH` to use a system Chromium.
+
+-The report measures initial application resources, model and thinking menus, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
++The report measures initial application resources, model and thinking menus, the session overview, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
+
+ The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 256 KiB JavaScript, 80 KiB CSS, 112 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
+
+diff --git a/internal/web/static/app.css b/internal/web/static/app.css
+index 58c40682c19688eea772675166d2d823cdb7ceaa..6758944a19f49d84b17cc0e387b65c999c0ccc56 100644
+--- a/internal/web/static/app.css
++++ b/internal/web/static/app.css
+@@ -593,11 +593,11 @@ header.topbar {
+   display: block;
+   height: 100%;
+   width: 0%;
+-  background: var(--accent);
++  background: var(--green);
+   border-radius: 6px;
+ }
+-.ctx-fill.warn { background: var(--text-muted); }
+-.ctx-fill.high { background: var(--text); }
++[data-level="warn"] .ctx-fill { background: var(--amber); }
++[data-level="high"] .ctx-fill { background: var(--red); }
+ .tb-sep {
+   width: 1px;
+   height: 16px;
+diff --git a/internal/web/static/app.js b/internal/web/static/app.js
+index 571e699e8c2f574bd9f587fa53bc6ae0325ddc8f..e2c5e8d4527d6990ddbe599c1576989d1487ff06 100644
+--- a/internal/web/static/app.js
++++ b/internal/web/static/app.js
+@@ -7,7 +7,7 @@ import {
+   copyText,
+   scoped,
+   autoSizeComposer,
+-  fmtTokens,
++  updateContextMeter,
+   initTheme,
+   isSidebarCollapsed,
+   repoName,
+@@ -77,12 +77,7 @@ function applyStats(st) {
+   el.sbCwd.textContent = st.cwd || '';
+   el.sbCwd.title = st.cwd || '';
+
+-  const pctNum = st.contextWindow > 0 ? Math.min(100, (st.contextTokens * 100) / st.contextWindow) : 0;
+-  el.ctxPct.textContent = pctNum < 10 ? pctNum.toFixed(1) + '%' : Math.round(pctNum) + '%';
+-  el.ctxFill.style.width = pctNum.toFixed(1) + '%';
+-  el.ctxFill.className = 'ctx-fill' + (pctNum >= 80 ? ' high' : pctNum >= 60 ? ' warn' : '');
+-  el.ctxChip.setAttribute('aria-valuenow', pctNum.toFixed(1));
+-  el.ctxChip.title = `Context: ${fmtTokens(st.contextTokens)} / ${fmtTokens(st.contextWindow)} (${pctNum.toFixed(1)}%)`;
++  updateContextMeter(el.ctxChip, st);
+
+   const u = st.totalUsage || {};
+   el.sbUsage.textContent = (u.totalTokens || 0).toLocaleString('en-US') + ' tokens used';
+@@ -91,7 +86,7 @@ function applyStats(st) {
+     `Input: ${(u.inputTokens || 0).toLocaleString()}` +
+     (u.cachedTokens > 0 ? ` (${(u.cachedTokens || 0).toLocaleString()} cached)` : '') + '\n' +
+     `Output: ${(u.outputTokens || 0).toLocaleString()}` +
+-    (u.thoughtTokens > 0 ? `\nThoughts: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
++    (u.thoughtTokens > 0 ? `\nThinking tokens: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
+
+   syncPickers();
+ }
+diff --git a/internal/web/static/cards.js b/internal/web/static/cards.js
+index 0a769244104887102d417fa67faabf2f1a1a2d49..cabaa15d018e0e3e66d7e458eaf055ac566a9f7f 100644
+--- a/internal/web/static/cards.js
++++ b/internal/web/static/cards.js
+@@ -6,6 +6,7 @@ import {
+   state,
+   copyText,
+   ICON_CHEV,
++  ICON_COPY,
+   ICON_REWIND,
+   ICON_BRANCH,
+   apiPost,
+@@ -186,7 +187,7 @@ export function attachCardActions(wrap, item) {
+     copy.className = 'card-act-btn';
+     copy.title = 'Copy message';
+     copy.setAttribute('aria-label', copy.title);
+-    copy.innerHTML = '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>';
++    copy.innerHTML = ICON_COPY;
+     copy.onclick = async () => {
+       if (await copyText(item.text)) showToast('Copied message');
+     };
+diff --git a/internal/web/static/harness.css b/internal/web/static/harness.css
+index 0693d132a03700189f033bd86acfd5811f8b19a5..14fba09192504e19ff256e1d038d1d80e06d0e02 100644
+--- a/internal/web/static/harness.css
++++ b/internal/web/static/harness.css
+@@ -85,13 +85,6 @@
+ .sb-empty { padding-top: 0; font-size: 14px; }
+ .work-area, .stage { display: flex; min-height: 0; min-width: 0; flex: 1; }
+ .stage { flex-direction: column; container: stage / inline-size; }
+-.inspect-head {
+-  height: 40px;
+-  display: flex;
+-  flex: none;
+-  align-items: center;
+-  border-bottom: 1px solid var(--border);
+-}
+ .view-tab { height: 100%; position: relative; }
+ .view-tab[aria-pressed="true"], .view-tab:hover { color: var(--text); }
+ .view-tab::after {
+@@ -304,14 +297,17 @@ details.box-card > summary { padding-right: 104px; }
+
+ /* Inspector */
+ #inspector {
+-  background: var(--sidebar-bg);
++  --gutter: 21px;
+   width: var(--inspector-w);
+   flex: none;
+   display: flex;
+   flex-direction: column;
+-  border-left: 1px solid var(--border);
+   animation: enter-inspector 144ms var(--spring);
+ }
++.work-area > #inspector {
++  margin-block: 12px 22px;
++  border-left: 1px solid var(--border);
++}
+ @keyframes enter-inspector {
+   from { transform: translateX(4px); opacity: 0; }
+   to { transform: translateX(0); opacity: 1; }
+@@ -326,16 +322,27 @@ details.box-card > summary { padding-right: 104px; }
+   height: 100dvh;
+   border: none;
+   padding: 0;
+-  background: var(--sidebar-bg);
++  background: var(--bg);
+   color: var(--text);
+ }
+-#inspectSheet #inspector { width: 100%; height: 100%; }
+-.inspect-head { gap: 6px; padding: 0 10px 0 18px; }
+-.inspect-head strong { font: 550 14px/20px var(--sans); letter-spacing: -.02em; }
+-.inspect-head strong + button { margin-left: auto; }
+-#closeInspector { margin-left: auto; }
+-#overview:not([hidden]) + #closeInspector { margin-left: 0; }
+-.inspect-scroll { overflow: auto; padding: 20px 18px; overscroll-behavior: contain; }
++@media (max-width: 1199px) {
++  #inspector { --gutter: 18px; }
++}
++#inspectSheet #inspector { width: 100%; height: 100%; padding-block: 12px env(safe-area-inset-bottom); }
++.inspect-head {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  padding-inline: var(--gutter) 12px;
++}
++#inspectTitle {
++  margin: 0 auto 0 0;
++  padding-top: 4px;
++  font: 510 24px/30px var(--serif);
++  letter-spacing: -.025em;
++}
++#overview { font-size: 14px; }
++.inspect-scroll { overflow: auto; padding: 18px var(--gutter); overscroll-behavior: contain; }
+ .inspect-scroll h3, .inspect-scroll h4 { display: flex; align-items: center; gap: 8px; margin: 0; }
+ .inspect-scroll h3 { font: 550 16px/22px var(--sans); letter-spacing: -.025em; overflow-wrap: anywhere; }
+ .inspect-scroll h4 { font: 500 13px/20px var(--sans); }
+@@ -355,6 +362,66 @@ details.box-card > summary { padding-right: 104px; }
+ .inspect-scroll .diff-pre { font-size: 12px; overflow-x: auto; }
+ .muted { color: var(--text-muted); font-size: 12px; }
+
++/* Session overview */
++.context-heading {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  font: 600 16px/22px var(--sans);
++}
++#sessionContext .ctx-pct { font: 550 26px/30px var(--sans); letter-spacing: -.035em; }
++#sessionContext[data-level="warn"] .ctx-pct { color: var(--amber); }
++#sessionContext[data-level="high"] .ctx-pct { color: var(--red); }
++#sessionContext .ctx-bar { width: 100%; height: 7px; margin: 10px 0 7px; background: var(--border); }
++#sessionContext .ctx-fill { transition: width 180ms ease-out, background 180ms ease; }
++.context-count { font-size: 14px; color: var(--text-secondary); }
++.session-stats {
++  margin: 20px 0 0;
++  display: grid;
++  grid-template-columns: auto minmax(0, 1fr);
++  align-items: baseline;
++  gap: 9px 12px;
++  line-height: 20px;
++}
++.session-stats dt { color: var(--text-muted); }
++.session-stats dd { margin: 0; text-align: right; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
++#sessionId, #sessionParent { font: 430 13px/20px var(--mono); }
++.token-usage, .session-paths { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 18px; }
++.token-usage h3 { font: 600 17px/22px var(--sans); letter-spacing: -.015em; }
++.token-usage .session-stats { margin-top: 12px; }
++.token-usage dt:first-child, #totalTokens { color: var(--text); font-weight: 600; }
++.session-paths { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
++.session-paths h3 { color: var(--text-muted); font: 480 14px/20px var(--sans); letter-spacing: 0; }
++.path-row { display: flex; align-items: start; gap: 6px; margin: 3px -7px 0 0; }
++.path-value {
++  flex: 1;
++  min-width: 0;
++  padding: 0;
++  background: none;
++  border: 0;
++  border-radius: 3px;
++  text-align: left;
++  font: 510 15px/21px var(--sans);
++}
++.path-value > span {
++  display: block;
++  direction: rtl;
++  white-space: nowrap;
++  text-overflow: ellipsis;
++  overflow: hidden;
++}
++#sessionPath .path-value { font-size: 14px; letter-spacing: -.015em; }
++.path-value > span + span { font: 410 13px/19px var(--sans); color: var(--text-muted); }
++.path-value:hover > span:first-child { text-decoration: underline; text-underline-offset: 3px; }
++.path-full { font: 420 14px/20px var(--sans); overflow-wrap: anywhere; }
++.path-value[aria-expanded="true"] > span, .path-value[aria-expanded="false"] .path-full { display: none; }
++.copy-path { margin-top: -6px; width: 32px; height: 32px; color: var(--text-muted); }
++.copy-path svg { width: 17px; height: 17px; }
++@media (max-width: 620px), (pointer: coarse) {
++  .copy-path { height: 44px; margin-top: -10px; }
++  .path-value, #overview { min-height: 44px; }
++}
++
+ /* Event index, time axis and topology */
+ #trace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+ .trace-controls, .trace-range { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 24px; }
+diff --git a/internal/web/static/index.html b/internal/web/static/index.html
+index da1f5e58d7ca4ed30990f7bdebb0836e53fda795..c8c94011f9c9a448b1df7fa863c1d2ade75582c4 100644
+--- a/internal/web/static/index.html
++++ b/internal/web/static/index.html
+@@ -126,9 +126,9 @@
+               <span id="connDot" class="conn-dot" role="img" aria-label="Connecting"></span>
+               <span id="sbUsage">0 tokens used</span>
+             </div>
+-            <span id="ctxChip" role="meter" aria-label="Context used" aria-valuenow="0" class="ctx-chip" title="Context window usage">
++            <span id="ctxChip" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" class="ctx-chip" title="Context window usage">
+               <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
+-              <span id="ctxPct">0%</span>
++              <span id="ctxPct" class="ctx-pct">0%</span>
+             </span>
+           </div>
+         </div>
+@@ -254,16 +254,47 @@
+     </div>
+       </div>
+       <aside id="inspector" aria-label="Inspector" hidden>
+-        <div class="inspect-head"><strong>Inspector</strong>
+-          <button type="button" class="quiet" id="overview">Session</button>
++        <div class="inspect-head">
++          <h2 id="inspectTitle">Session overview</h2>
++          <button type="button" class="quiet" id="overview" hidden>Session</button>
+           <button class="icon-btn" type="button" id="closeInspector" aria-label="Close Inspector" title="Close Inspector (Esc)">
+             <svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+           </button>
+         </div>
+         <div class="inspect-scroll">
+-          <div id="inspectInfo"></div>
+-          <div class="inspect-tabs" role="group" aria-label="Inspector views"></div>
+-          <div id="inspectBody"></div>
++          <div id="sessionOverview">
++            <div id="sessionContext" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
++              <div class="context-heading">Context used<span class="ctx-pct"></span></div>
++              <div class="ctx-bar"><span class="ctx-fill"></span></div>
++              <div class="context-count"></div>
++            </div>
++            <dl class="session-stats">
++              <dt>Model</dt><dd id="sessionModel"></dd>
++              <dt>Thinking effort</dt><dd id="sessionThinking"></dd>
++              <dt>Entries</dt><dd id="sessionEntries"></dd>
++              <dt>Session ID</dt><dd id="sessionId"></dd>
++              <dt id="parentLabel">Parent ID</dt><dd id="sessionParent"></dd>
++            </dl>
++            <section class="token-usage">
++              <h3>Token usage</h3>
++              <dl class="session-stats">
++                <dt>Session total</dt><dd id="totalTokens"></dd>
++                <dt>Input</dt><dd id="inputTokens"></dd>
++                <dt>Output</dt><dd id="outputTokens"></dd>
++                <dt>Cached</dt><dd id="cachedTokens"></dd>
++                <dt>Thinking tokens</dt><dd id="thoughtTokens"></dd>
++              </dl>
++            </section>
++            <div class="session-paths">
++              <section id="workspacePath"><h3>Workspace</h3></section>
++              <section id="sessionPath"><h3>Session file</h3></section>
++            </div>
++          </div>
++          <div id="inspectEvent" hidden>
++            <div id="inspectInfo"></div>
++            <div class="inspect-tabs" role="group" aria-label="Inspector views"></div>
++            <div id="inspectBody"></div>
++          </div>
+         </div>
+       </aside>
+     </div>
+diff --git a/internal/web/static/inspector.js b/internal/web/static/inspector.js
+index 38b0b10d5d7e36d214743284adef312144e9363f..bcc14f9643c207b6ad2ef56de01dc336cd197934 100644
+--- a/internal/web/static/inspector.js
++++ b/internal/web/static/inspector.js
+@@ -1,4 +1,4 @@
+-import { state, copyText, showToast } from './state.js';
++import { state, copyText, showToast, updateContextMeter, levelName, modelName, ICON_COPY } from './state.js';
+ import { loadBody, mountPreViewer } from './cards.js';
+ import { mountDiffViewer } from './diff.js';
+ import { title, phase, time, duration, icon } from './spans.js';
+@@ -63,20 +63,67 @@ function fields(parent, pairs) {
+   }
+ }
+
++// Only replace the controls when the path changes. Live usage updates must
++// leave focus, the expanded path and clipboard feedback intact.
++function sessionPath(section, path, label) {
++  section.hidden = !path;
++  const previous = section.querySelector('.path-row');
++  if (previous?.title === path) return;
++  previous?.remove();
++  if (!path) return;
++
++  const row = element(section, 'div', '', 'path-row');
++  row.title = path;
++  const value = element(row, 'button', '', 'path-value');
++  value.type = 'button';
++  value.setAttribute('aria-label', path);
++  value.setAttribute('aria-expanded', 'false');
++  const end = path.replace(/[\\/]+$/, '');
++  const split = Math.max(end.lastIndexOf('/'), end.lastIndexOf('\\')) + 1;
++  const parent = end.slice(0, split);
++  // Elide whole folders first, keeping the last directory recognizable.
++  const compact = parent.length > 38 ? parent.replace(/^.*([\\/][^\\/]+[\\/])$/, '…$1') : parent;
++  for (const part of [end.slice(split) || path, compact]) {
++    if (!part) continue;
++    const line = element(value, 'span', '');
++    element(line, 'bdi', part).dir = 'ltr';
++  }
++  const full = element(value, 'bdi', path, 'path-full');
++  full.dir = 'ltr';
++  value.onclick = () => value.setAttribute('aria-expanded', value.getAttribute('aria-expanded') !== 'true');
++
++  const copy = element(row, 'button', '', 'icon-btn copy-path');
++  copy.type = 'button';
++  copy.innerHTML = ICON_COPY;
++  copy.title = 'Copy ' + label + ' path';
++  copy.setAttribute('aria-label', copy.title);
++  let timer;
++  copy.onclick = async () => {
++    if (!await copyText(path)) return;
++    copy.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>';
++    showToast('Copied ' + label + ' path');
++    clearTimeout(timer);
++    timer = setTimeout(() => { copy.innerHTML = ICON_COPY; }, 1500);
++  };
++}
++
+ function overview() {
+   const st = state.stats;
+   if (!st) return;
+-  const u = st.totalUsage || {};
+-  const n = (value) => Number(value || 0).toLocaleString('en-US');
+-  element(info, 'h3', 'Session overview');
+-  fields(info, [['Session ID', st.sessionId], ['Parent', st.parentId], ['Model', st.model],
+-    ['Thinking', st.thinkingLevel], ['Entries', n(st.entryCount)]]);
+-  element(body, 'h4', 'Token usage');
+-  fields(body, [['Session total', n(u.totalTokens)], ['Input', n(u.inputTokens)], ['Output', n(u.outputTokens)],
+-    ['Cached', n(u.cachedTokens)], ['Thinking', n(u.thoughtTokens)],
+-    ['Context', n(st.contextTokens) + ' / ' + n(st.contextWindow)]]);
+-  section('Workspace', st.cwd);
+-  if (st.sessionPath) section('Session file', st.sessionPath);
++  const n = (value) => (value || 0).toLocaleString('en-US');
++  updateContextMeter($('#sessionContext'), st);
++  $('#sessionModel').textContent = modelName(st.model);
++  $('#sessionModel').title = st.model;
++  $('#sessionThinking').textContent = st.thinkingStyle === 'none' ? 'Unavailable' : levelName(st.thinkingLevel);
++  $('#sessionEntries').textContent = n(st.entryCount);
++  $('#sessionId').textContent = st.sessionId;
++  $('#parentLabel').hidden = $('#sessionParent').hidden = !st.parentId;
++  $('#sessionParent').textContent = st.parentId || '';
++  for (const field of ['totalTokens', 'inputTokens', 'outputTokens', 'cachedTokens', 'thoughtTokens']) {
++    $('#' + field).textContent = n(st.totalUsage?.[field]);
++  }
++  sessionPath($('#workspacePath'), st.cwd, 'workspace');
++  sessionPath($('#sessionPath'), st.sessionPath, 'session file');
+ }
+
+ function section(label, text) {
+@@ -145,7 +192,12 @@ export async function inspect(rec, resetTab = false) {
+   if (panel.hidden) return;
+   const focused = tabs.contains(document.activeElement);
+   const scroll = $('.inspect-scroll');
+-  if (resetTab) scroll.scrollTop = 0;
++  const session = $('#sessionOverview');
++  if (resetTab || session.hidden !== !!rec) scroll.scrollTop = 0;
++  if (!rec && !session.hidden) return overview();
++  session.hidden = !!rec;
++  $('#inspectEvent').hidden = !rec;
++  $('#inspectTitle').textContent = rec ? 'Inspector' : 'Session overview';
+   info.replaceChildren();
+   tabs.replaceChildren();
+   body.replaceChildren();
+diff --git a/internal/web/static/pickers.js b/internal/web/static/pickers.js
+index 01296f6023bfe85f2e76f63d14d45ffa81860565..aae81677d0f2b8e38e97bcfc9f75c3d30e9858c2 100644
+--- a/internal/web/static/pickers.js
++++ b/internal/web/static/pickers.js
+@@ -1,6 +1,6 @@
+ // Composer choices use native popovers so they escape the card's clipping and
+ // share light dismissal with the rest of the app. Build only the menu in use.
+-import { apiPost, el, fmtTokens, showToast, state } from './state.js';
++import { apiPost, el, fmtTokens, levelName, modelName, showToast, state } from './state.js';
+ import { openModal } from './modal.js';
+
+ const modelMenu = document.getElementById('modelMenu');
+@@ -8,10 +8,6 @@ const thinkingMenu = document.getElementById('thinkingMenu');
+ const effort = el.thinkingSelect.querySelector('.effort-icon');
+ const check = '<svg class="picker-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
+
+-function levelName(level) {
+-  return level ? level[0].toUpperCase() + level.slice(1) : 'Default';
+-}
+-
+ function setEffort(svg, level) {
+   const bars = ['off', 'minimal', 'low', 'medium', 'high'].indexOf(level);
+   [...svg.children].forEach((bar, i) => bar.classList.toggle('lit', i < bars));
+@@ -29,8 +25,7 @@ export function syncPickers() {
+   }
+   if (!st) return;
+
+-  const listed = state.models.find((m) => m.id === st.model);
+-  el.modelSelect.querySelector('.picker-value').textContent = listed?.description || st.model || 'Model';
++  el.modelSelect.querySelector('.picker-value').textContent = modelName(st.model);
+   el.modelSelect.title = [st.model, st.contextWindow && fmtTokens(st.contextWindow) + ' context'].filter(Boolean).join(' · ');
+   el.thinkingSelect.querySelector('.picker-value').textContent = unsupported ? 'Unavailable' : levelName(st.thinkingLevel);
+   el.thinkingSelect.title = unsupported ? 'This model does not support thinking' : 'Thinking effort';
+diff --git a/internal/web/static/state.js b/internal/web/static/state.js
+index 9cc90931065baeaad89449a3e7da5f734fffa416..41012f0fd16e67cacba43506e7edf54da87cd9f7 100644
+--- a/internal/web/static/state.js
++++ b/internal/web/static/state.js
+@@ -19,8 +19,6 @@ export const el = {
+   tbSess: $('tbSess'),
+   tbParent: $('tbParent'),
+   ctxChip: $('ctxChip'),
+-  ctxFill: $('ctxFill'),
+-  ctxPct: $('ctxPct'),
+   btnFind: $('btnFind'),
+   btnThink: $('btnThink'),
+   btnExpand: $('btnExpand'),
+@@ -62,6 +60,7 @@ export const el = {
+
+ export const ICON_SUN = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>';
+ export const ICON_MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
++export const ICON_COPY = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>';
+ export const ICON_CHEV = '<span class="chev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>';
+ export const ICON_REWIND = '<svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+ export const ICON_BRANCH = '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>';
+@@ -170,6 +169,34 @@ export function fmtTokens(n) {
+   return String(n);
+ }
+
++export function levelName(level) {
++  return level ? level[0].toUpperCase() + level.slice(1) : 'Default';
++}
++
++export function modelName(id) {
++  return state.models.find((m) => m.id === id)?.description || id || 'Model';
++}
++
++// Both the session menu and the inspector show the same window, distinct
++// from cumulative token usage across turns.
++export function updateContextMeter(meter, { contextTokens, contextWindow }) {
++  const used = Math.max(0, contextTokens || 0);
++  meter.hidden = !(contextWindow > 0);
++  if (meter.hidden) return;
++  const pct = Math.min(100, 100 * used / contextWindow);
++  // Keep small nonzero sessions visible and reserve 100% for a full window.
++  const label = pct > 0 && pct < 1 ? '<1%' : pct > 99 && pct < 100 ? '>99%' : Math.round(pct) + '%';
++  const count = used.toLocaleString('en-US') + ' of ' + contextWindow.toLocaleString('en-US') + ' tokens';
++  meter.dataset.level = pct >= 80 ? 'high' : pct >= 60 ? 'warn' : 'normal';
++  meter.setAttribute('aria-valuenow', String(pct));
++  meter.setAttribute('aria-valuetext', label + ' used, ' + count);
++  meter.querySelector('.ctx-fill').style.width = pct + '%';
++  meter.querySelector('.ctx-pct').textContent = label;
++  const caption = meter.querySelector('.context-count');
++  if (caption) caption.textContent = count;
++  else meter.title = 'Context used · ' + count;
++}
++
+ export function repoName(cwd) {
+   if (!cwd) return 'Workspace';
+   const parts = cwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
+diff --git a/scripts/dbg/dbg.js b/scripts/dbg/dbg.js
+index 3dbea81c02e5b9399f9df52bc31b8779fe1ada51..4692b8265bebf92bad616b90cd8c0858e264ba36 100644
+--- a/scripts/dbg/dbg.js
++++ b/scripts/dbg/dbg.js
+@@ -73,6 +73,21 @@ async function benchmark(report) {
+     }, () => menu.hidePopover());
+   }
+
++  await measure('Session overview', async () => {
++    $('#inspectToggle').click();
++    await until(() => !$('#inspector').hidden && $('#sessionContext .context-count').textContent, 'context meter');
++    const scroll = $('.inspect-scroll');
++    check(scroll.scrollWidth <= scroll.clientWidth, 'Inspector overflows horizontally.');
++    check($('#sessionContext').getAttribute('aria-valuenow') === $('#ctxChip').getAttribute('aria-valuenow'),
++      'Context meters disagree.');
++    const file = $('#sessionPath .path-value > span');
++    check(file && file.scrollWidth <= file.clientWidth, 'Session filename is clipped.');
++    if (win.matchMedia('(pointer: coarse)').matches) {
++      const copy = $('#sessionPath .copy-path');
++      check(copy.offsetWidth >= 44 && copy.offsetHeight >= 44, 'Small copy button.');
++    }
++  }, () => $('#closeInspector').click());
++
+   await measure('Folder picker · 2,000 folders', async () => {
+     $('#chooseCwd').click();
+     await until(() => $('#cwdFolders button'), 'folder rows');
+diff --git a/scripts/dbg/server.cjs b/scripts/dbg/server.cjs
+index 6521582c2c6d62def9ea2b3893ef3bfef6eb0a15..8d8accbf6bde90c25dd0e071c53cb8c3d8d083ce 100644
+--- a/scripts/dbg/server.cjs
++++ b/scripts/dbg/server.cjs
+@@ -35,7 +35,12 @@ function snapshot(id) {
+   return {
+     stats: { sessionId: id, title: session?.title, entryCount: items.length, cwd, model,
+       thinkingLevel: 'medium', thinkingStyle: 'budget', allowDisable: false,
+-      contextWindow: 1048576, contextTokens: items.length * 50 },
++      sessionPath: session ? '/home/demo/.pi-go/sessions/projects-pi-go/20260403T124631Z_' + id + '.jsonl' : '',
++      contextWindow: 1048576, contextTokens: turns ? (turns === 1 ? 18320 : 905216) : 0,
++      totalUsage: turns ? {
++        inputTokens: turns * 18240, outputTokens: turns * 80, thoughtTokens: turns * 138,
++        cachedTokens: turns * 13025, totalTokens: turns * 18458,
++      } : undefined },
+     models: [
+       { id: model, description: 'Gemini 2.5 Pro' },
+       { id: 'gemini-2.5-flash', description: 'Gemini 2.5 Flash' },
+diff --git a/scripts/web.test.cjs b/scripts/web.test.cjs
+index f48a00d698e5bdaad1df2cc3921531e15138e242..c397069a23fb225ab0596d81290097c806bd4c96 100644
+--- a/scripts/web.test.cjs
++++ b/scripts/web.test.cjs
+@@ -33,7 +33,10 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+     }
+     const send = (text, finishReason) => {
+       const content = { role: 'model', parts: [{ text }] };
+-      res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }] }) + '\n\n');
++      const usageMetadata = finishReason ? {
++        promptTokenCount: 943650, candidatesTokenCount: 68, thoughtsTokenCount: 2345, totalTokenCount: 946063,
++      } : undefined;
++      res.write('data: ' + JSON.stringify({ candidates: [{ content, finishReason }], usageMetadata }) + '\n\n');
+     };
+     send('## ');
+     send('Example\n\n```go\nfunc main() {}');
+@@ -137,6 +140,61 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+   assert.equal(await cover.isVisible(), false);
+   assert.equal(await box.inputValue(), 'Unsent draft');
+
++  await t.test('session overview distinguishes context from totals and copies the full path', async () => {
++    await page.setViewportSize({ width: 1440, height: 900 });
++    await page.click('#inspectToggle');
++    const overview = page.locator('#sessionOverview');
++    const meter = overview.getByRole('meter', { name: 'Context used' });
++    assert.equal((await page.locator('#inspector').boundingBox()).width, 336);
++    assert.equal(await meter.locator('.ctx-pct').textContent(), '90%');
++    assert.equal(await meter.getAttribute('data-level'), 'high');
++    assert.equal(await meter.locator('.context-count').textContent(), '943,718 of 1,048,576 tokens');
++    assert.equal(await overview.locator('#totalTokens').textContent(), '946,063');
++    assert.equal(await overview.locator('#thoughtTokens').textContent(), '2,345');
++    assert.equal(await overview.getByText('Thinking tokens', { exact: true }).count(), 1);
++    assert.equal(await overview.locator('#sessionModel').textContent(), 'Gemini 2.5 Pro');
++    assert.equal(await page.locator('#ctxChip').getAttribute('aria-valuenow'), await meter.getAttribute('aria-valuenow'));
++
++    const file = overview.locator('#sessionPath');
++    const name = file.locator('.path-value > span').first();
++    const path = await file.locator('.path-row').getAttribute('title');
++    assert.ok(path.startsWith(join(dir, 'sessions')));
++    assert.equal(await name.textContent(), path.split(/[\\/]/).pop());
++    assert.ok(await name.evaluate((label) => label.scrollWidth <= label.clientWidth));
++    await file.locator('.path-value').press('Enter');
++    assert.equal(await file.locator('.path-full:visible').textContent(), path);
++    await file.locator('.path-value').press('Space');
++    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
++    await file.getByRole('button', { name: 'Copy session file path' }).click();
++    await page.getByText('Copied session file path', { exact: true }).waitFor();
++    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), path);
++
++    // Exercise the display boundaries without consuming a large real prompt.
++    const states = await meter.evaluate(async (node) => {
++      const { updateContextMeter } = await import('/static/state.js');
++      const probe = node.cloneNode(true);
++      return [0, 1, 590, 600, 800, 999, 1000, 1200].map((contextTokens) => {
++        updateContextMeter(probe, { contextTokens, contextWindow: 1000 });
++        return [probe.dataset.level, probe.querySelector('.ctx-pct').textContent, probe.querySelector('.ctx-fill').style.width];
++      });
++    });
++    assert.deepEqual(states, [
++      ['normal', '0%', '0%'], ['normal', '<1%', '0.1%'], ['normal', '59%', '59%'], ['warn', '60%', '60%'],
++      ['high', '80%', '80%'], ['high', '>99%', '99.9%'], ['high', '100%', '100%'], ['high', '100%', '100%'],
++    ]);
++
++    await page.setViewportSize({ width: 320, height: 568 });
++    await page.waitForSelector('#inspectSheet[open] #sessionOverview');
++    await file.locator('.path-value').click();
++    assert.ok(await page.locator('.inspect-scroll').evaluate((el) => el.clientWidth === el.scrollWidth));
++    await overview.getByRole('button', { name: 'Copy workspace path' }).click();
++    await page.waitForFunction(async (cwd) => (await navigator.clipboard.readText()) === cwd, dir);
++    await page.keyboard.press('Escape');
++    await page.locator('#inspector').waitFor({ state: 'hidden' });
++    await page.setViewportSize({ width: 1366, height: 768 });
++    assert.equal(await box.inputValue(), 'Unsent draft');
++  });
++
+   await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
+     writeFileSync(join(dir, 'first.txt'), 'first result');
+     writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
+@@ -175,6 +233,9 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
+     await page.click('#consoleTab');
+     assert.equal(await page.locator('#transcript .inspected').getAttribute('data-id'),
+       await rows.nth(1).getAttribute('data-target'));
++    await page.click('#overview');
++    assert.ok(await page.locator('#sessionOverview').isVisible());
++    assert.ok(await page.locator('#inspectEvent').isHidden());
+     await page.click('#closeInspector');
+     assert.equal(await box.inputValue(), 'Unsent draft');
+   });
