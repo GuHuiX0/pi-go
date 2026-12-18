@@ -1,4 +1,5 @@
 import { el, state, setComposerDraft } from './state.js';
+import { syncPickers } from './pickers.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
@@ -279,9 +280,9 @@ export function syncStatus() {
   if (life.textContent !== phaseName) life.textContent = phaseName;
   life.dataset.phase = phaseName;
   $('proceed').hidden = phaseName !== 'Needs input';
-  el.modelSelect.disabled = el.btnFork.disabled = !state.connected || rs.running;
-  el.thinkingSelect.disabled = el.modelSelect.disabled || state.stats?.thinkingStyle === 'none';
-  el.btnUndo.disabled = el.btnCompact.disabled = el.modelSelect.disabled || !state.total;
+  syncPickers();
+  el.btnFork.disabled = !state.connected || rs.running;
+  el.btnUndo.disabled = el.btnCompact.disabled = el.btnFork.disabled || !state.total;
   el.stopBtn.disabled = !state.connected || state.stopping || !rs.running;
   el.runBanner.hidden = !state.connected;
   el.runBanner.dataset.phase = rs.runLabel?.startsWith('Running ') ? 'Tool call' : 'Running';

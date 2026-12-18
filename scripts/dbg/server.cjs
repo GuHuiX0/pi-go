@@ -34,9 +34,18 @@ function snapshot(id) {
   }
   return {
     stats: { sessionId: id, title: session?.title, entryCount: items.length, cwd, model,
-      thinkingLevel: 'medium', contextWindow: 1048576, contextTokens: items.length * 50 },
-    models: [{ id: model, description: 'Gemini 2.5 Pro — local fixture' }],
-    thinkingLevels: ['low', 'medium', 'high'],
+      thinkingLevel: 'medium', thinkingStyle: 'budget', allowDisable: false,
+      contextWindow: 1048576, contextTokens: items.length * 50 },
+    models: [
+      { id: model, description: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.5-flash', description: 'Gemini 2.5 Flash' },
+      { id: 'gemini-2.5-flash-lite', description: 'Gemini 2.5 Flash-Lite' },
+      { id: 'gemini-3-pro-preview', description: 'Gemini 3 Pro Preview' },
+      { id: 'gemini-3-flash-preview', description: 'Gemini 3 Flash Preview' },
+      { id: 'gemini-3.1-pro-preview', description: 'Gemini 3.1 Pro Preview' },
+      { id: 'gemini-3.1-flash-lite-preview', description: 'Gemini 3.1 Flash-Lite Preview' },
+    ],
+    thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'],
     commands: [
       ['help', 'Commands and shortcuts'], ['model', 'Choose a model'], ['thinking', 'Set thinking effort'],
       ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Remove last turn'],

@@ -1504,49 +1504,99 @@ details.box-card.ro-card > summary .tool-name { color: var(--text-secondary); fo
 .cb-right { flex: none; }
 #attachBtn { margin-right: auto; }
 #attachBtn svg { width: 24px; height: 24px; }
-.pill-select {
+.picker-trigger {
   min-width: 0;
-  position: relative;
   display: inline-flex;
   align-items: center;
-}
-.pill-select select {
-  appearance: none;
-  -webkit-appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 8px;
   color: var(--text-secondary);
-  border-radius: 6px;
-  padding: 6px 23px 6px 8px;
   font: 470 15px/20px var(--sans);
-  min-width: 0;
-  max-width: 100%;
-  field-sizing: content;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  outline: none;
-  transition: background 120ms var(--spring), color 120ms var(--spring);
+  background: transparent;
+  border: 0;
+  border-radius: 10px;
+  transition: background 120ms ease, color 120ms ease;
 }
-.pill-select select:hover { background: var(--surface-hover); color: var(--text); }
-.pill-select select:disabled { opacity: 0.4; cursor: not-allowed; }
-.pill-select select option {
-  background: var(--surface-elevated);
+.picker-trigger:is(:enabled:hover, [aria-expanded="true"]) {
   color: var(--text);
+  background: var(--surface-hover);
 }
-.pill-select svg {
-  position: absolute;
-  right: 6px;
-  width: 12px;
-  height: 12px;
-  stroke: var(--text-muted);
+.picker-trigger:disabled { opacity: .55; }
+.picker-trigger[aria-busy="true"] { cursor: progress; }
+.picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#thinkingSelect { flex: none; }
+.picker-trigger svg, .picker-menu svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   fill: none;
-  stroke-width: 2;
-  pointer-events: none;
 }
+.picker-trigger .picker-caret {
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+  transition: transform 140ms var(--spring);
+}
+.picker-trigger[aria-expanded="true"] .picker-caret { transform: rotate(180deg); }
+.picker-trigger .effort-icon { width: 15px; height: 15px; }
+.effort-icon path { stroke-width: 2.5; opacity: .26; }
+.effort-icon .lit { opacity: 1; }
 
-.pill-select:last-child { flex: none; }
-.pill-select .effort-icon { left: 6px; width: 15px; height: 15px; stroke-width: 3; }
-#thinkingSelect { padding-left: 25px; }
+.picker-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: 276px;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: var(--menu-shadow);
+  background: var(--surface);
+  color: var(--text);
+  overscroll-behavior: contain;
+}
+.picker-menu:popover-open { display: flex; flex-direction: column; }
+#thinkingMenu { width: 226px; }
+.picker-heading {
+  padding: 6px 11px 7px;
+  font: 520 14px/20px var(--sans);
+  color: var(--text-muted);
+}
+.picker-list { overflow-y: auto; overscroll-behavior: contain; }
+.picker-menu button {
+  width: 100%;
+  padding: 8px 11px;
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  min-height: 40px;
+  border: none;
+  background: transparent;
+  border-radius: 10px;
+  font: 460 16px/20px var(--sans);
+  text-align: start;
+}
+.picker-menu button:enabled:hover,
+.picker-menu button:focus-visible { background: var(--surface-hover); }
+.picker-menu button:focus-visible { outline-offset: -2px; }
+.picker-menu button:disabled { color: var(--text-muted); cursor: not-allowed; }
+.picker-menu button[aria-checked="true"] { font-weight: 560; }
+.picker-menu button[aria-checked="true"]:not(:hover, :focus-visible) { background: rgb(var(--ink) / 4%); }
+.picker-menu [aria-checked="true"] svg { color: var(--link); }
+.picker-label { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.picker-menu small { color: var(--text-muted); font: 420 14px/18px var(--sans); }
+.picker-menu .picker-check { stroke-width: 2.4; }
+.picker-menu [aria-checked="false"] .picker-check { visibility: hidden; }
+.picker-footer { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--border); }
+.picker-footer button { color: var(--text-secondary); font-size: 15px; gap: 8px; }
+@media (max-width: 620px), (pointer: coarse) {
+  .picker-menu button { min-height: 44px; }
+}
 .send-circle {
   min-width: 35px;
   height: 35px;

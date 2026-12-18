@@ -57,6 +57,22 @@ async function benchmark(report) {
   check(button.right <= win.innerWidth && button.bottom <= win.innerHeight, 'Send is clipped.');
   if (win.matchMedia('(pointer: coarse)').matches) check(button.width >= 44 && button.height >= 44, 'Small touch target.');
 
+  for (const [key, label] of [['model', 'Model menu'], ['thinking', 'Thinking menu']]) {
+    const trigger = $('#' + key + 'Select');
+    const menu = $('#' + key + 'Menu');
+    await measure(label, async () => {
+      trigger.click();
+      await until(() => menu.matches(':popover-open'), label);
+      const rect = menu.getBoundingClientRect();
+      check(rect.left >= 0 && rect.right <= win.innerWidth && rect.top >= 0 && rect.bottom <= win.innerHeight,
+        label + ' is clipped.');
+      check(menu.querySelectorAll('[aria-checked="true"]').length === 1, label + ' has no unique selection.');
+      if (win.matchMedia('(pointer: coarse)').matches) {
+        check([...menu.querySelectorAll('button')].every((item) => item.offsetHeight >= 44), label + ' has small targets.');
+      }
+    }, () => menu.hidePopover());
+  }
+
   await measure('Folder picker · 2,000 folders', async () => {
     $('#chooseCwd').click();
     await until(() => $('#cwdFolders button'), 'folder rows');

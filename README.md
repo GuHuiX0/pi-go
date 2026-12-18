@@ -96,6 +96,7 @@ go build -o pi.exe ./cmd/pi
 
 ### WebUI Shortcuts & Security
 
+- Open the model or thinking menu in the composer to change the active configuration. Use the arrow keys to navigate, Enter to choose and Escape to dismiss. **Custom model ID…** accepts a Gemini or fine-tuned model ID.
 - Select the folder in the top bar, new session screen or **Session actions** menu to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
 - The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
 - Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
@@ -132,7 +133,7 @@ The preview serves the real front-end files from disk on a random loopback port.
 
 The headless commands require Playwright and Chromium, like the browser tests below. For an isolated setup, install them outside the repository and set `NODE_PATH` to that installation's `node_modules`. Set `CHROMIUM_PATH` to use a system Chromium.
 
-The report measures initial application resources, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
+The report measures initial application resources, model and thinking menus, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
 
 The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 256 KiB JavaScript, 80 KiB CSS, 112 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
 

@@ -59,13 +59,13 @@ const DefaultModel = "gemini-2.5-pro"
 
 // DefaultGeminiModels lists the curated Gemini models shown in /model.
 var DefaultGeminiModels = []ModelInfo{
-	{ID: "gemini-2.5-pro", Description: "Gemini 2.5 Pro — strong reasoning & coding", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: false},
-	{ID: "gemini-2.5-flash", Description: "Gemini 2.5 Flash — fast & balanced", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
-	{ID: "gemini-2.5-flash-lite", Description: "Gemini 2.5 Flash-Lite — ultra fast & low cost", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
-	{ID: "gemini-3-pro-preview", Description: "Gemini 3 Pro Preview — next-gen reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
-	{ID: "gemini-3-flash-preview", Description: "Gemini 3 Flash Preview — next-gen fast reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
-	{ID: "gemini-3.1-pro-preview", Description: "Gemini 3.1 Pro Preview — latest flagship reasoning", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
-	{ID: "gemini-3.1-flash-lite-preview", Description: "Gemini 3.1 Flash-Lite Preview — latest fast lightweight", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
+	{ID: "gemini-2.5-pro", Description: "Gemini 2.5 Pro", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: false},
+	{ID: "gemini-2.5-flash", Description: "Gemini 2.5 Flash", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
+	{ID: "gemini-2.5-flash-lite", Description: "Gemini 2.5 Flash-Lite", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleBudget, AllowDisable: true},
+	{ID: "gemini-3-pro-preview", Description: "Gemini 3 Pro Preview", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
+	{ID: "gemini-3-flash-preview", Description: "Gemini 3 Flash Preview", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
+	{ID: "gemini-3.1-pro-preview", Description: "Gemini 3.1 Pro Preview", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: false},
+	{ID: "gemini-3.1-flash-lite-preview", Description: "Gemini 3.1 Flash-Lite Preview", ContextWindow: 1_048_576, ThinkingStyle: ThinkingStyleLevel, AllowDisable: true},
 }
 
 // LookupModel returns metadata for modelID, inferring defaults for custom/newer Gemini IDs.

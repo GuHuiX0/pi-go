@@ -182,16 +182,18 @@ body.is-running .send-circle { padding: 0 10px; gap: 5px; background: var(--prim
   .composer-card textarea { font-size: 16px; padding: 14px 16px 6px; }
   .composer-bar { gap: 4px; padding: 5px 10px 9px; }
   .cb-left { gap: 2px; }
-  .pill-select select { font-size: 14px; padding-left: 4px; }
-  #thinkingSelect { padding-left: 4px; }
-  .effort-icon, #sendLabel, .stop-pill kbd { display: none; }
+  .picker-trigger { font-size: 14px; gap: 3px; padding-inline: 5px; }
+  .picker-trigger .effort-icon, #sendLabel, .stop-pill kbd { display: none; }
   #shellMode { position: absolute; right: 12px; bottom: calc(100% + 6px); }
   .run-status { padding-inline: 14px; }
   .hero h1 { gap: 10px; }
 }
+@container stage (max-width: 360px) {
+  .picker-trigger { padding-inline: 3px; }
+}
 @media (max-width: 620px), (pointer: coarse) {
   .icon-btn, .send-circle, .topbar :is(.view-tab, #inspectToggle) { min-width: 44px; height: 44px; }
-  .menu > button, .pill-select select, .ac-item, .stop-pill, .sb-foot .quiet, .new-chat-btn, .sb-search { min-height: 44px; }
+  .menu > button, .picker-trigger, .ac-item, .stop-pill, .sb-foot .quiet, .new-chat-btn, .sb-search { min-height: 44px; }
   .sess-row .sess-more { height: 44px; }
   .send-circle { border-radius: 12px; }
 }

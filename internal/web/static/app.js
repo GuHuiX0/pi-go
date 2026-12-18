@@ -12,11 +12,11 @@ import {
   isSidebarCollapsed,
   repoName,
   showToast,
-  syncSelectValue,
   updateSendBtn,
 } from './state.js';
+import { initPickers, syncPickers } from './pickers.js';
 import { initDirectoryPicker } from './directories.js';
-import { escHtml, flushIncrementalMarkdown } from './markdown.js';
+import { flushIncrementalMarkdown } from './markdown.js';
 import { initModal, openModal } from './modal.js';
 import {
   addItem,
@@ -50,36 +50,6 @@ import { initHarness, restoreWorkspace, syncStatus, syncUsage, changed, dismissI
 const appName = document.title;
 
 // --- Stats, RunState & Snapshot ---
-
-function syncThinkingOptions(st) {
-  const modelId = st?.model || '';
-  const listed = state.models.find((m) => m.id.toLowerCase() === modelId.toLowerCase());
-  const description = st?.modelDescription || listed?.description || '';
-  const contextWindow = st?.contextWindow || listed?.contextWindow || 1048576;
-  const thinkingStyle = st?.thinkingStyle || listed?.thinkingStyle || 'budget';
-  const allowDisable = st?.allowDisable ?? listed?.allowDisable ?? true;
-
-  el.modelSelect.title = description
-    ? `${description} · ${fmtTokens(contextWindow)} ctx`
-    : (modelId || 'Gemini model');
-
-  const noThinking = thinkingStyle === 'none';
-  for (const opt of el.thinkingSelect.options) {
-    opt.disabled = false;
-    if (opt.value === 'off' && !allowDisable && !noThinking) {
-      opt.disabled = true;
-      opt.textContent = 'Off (unavailable)';
-    } else if (opt.value === 'minimal' && thinkingStyle === 'level' && !allowDisable) {
-      opt.textContent = 'Minimal (low)';
-    } else {
-      opt.textContent = opt.value[0].toUpperCase() + opt.value.slice(1);
-    }
-  }
-  el.thinkingSelect.disabled = Boolean(state.runState.running) || noThinking;
-  el.thinkingSelect.title = noThinking
-    ? 'Thinking config is not used by this model'
-    : (!allowDisable ? 'Thinking effort (Pro models cannot fully disable thinking)' : 'Thinking effort');
-}
 
 function applyStats(st) {
   if (!st) return;
@@ -123,9 +93,7 @@ function applyStats(st) {
     `Output: ${(u.outputTokens || 0).toLocaleString()}` +
     (u.thoughtTokens > 0 ? `\nThoughts: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
 
-  syncSelectValue(el.modelSelect, st.model);
-  syncSelectValue(el.thinkingSelect, st.thinkingLevel);
-  syncThinkingOptions(st);
+  syncPickers();
 }
 
 function renderRunBannerText() {
@@ -193,19 +161,6 @@ function applySnapshot(snap) {
   state.models = snap.models || [];
   state.thinkingLevels = snap.thinkingLevels || [];
   state.commands = snap.commands || [];
-
-  el.modelSelect.innerHTML =
-    state.models
-      .map((m) => {
-        const tip = `${m.description || m.id} (${fmtTokens(m.contextWindow)} ctx)`;
-        const label = m.description?.includes(' — ') ? m.description.split(' — ')[0] : m.id;
-        return `<option value="${escHtml(m.id)}" title="${escHtml(tip)}">${escHtml(label)}</option>`;
-      })
-      .join('') +
-    `<option value="__custom__">Custom model ID...</option>`;
-  el.thinkingSelect.innerHTML = state.thinkingLevels
-    .map((l) => `<option value="${escHtml(l)}">${escHtml(l)}</option>`)
-    .join('');
 
   const sessionChanged = previous !== state.sid || switching;
   applyStats(snap.stats);
@@ -429,21 +384,6 @@ function connectSSE() {
 
 // --- Topbar & Global Controls ---
 
-async function switchToModel(modelId, prev) {
-  const id = String(modelId || '').trim();
-  if (!id) {
-    if (prev) syncSelectValue(el.modelSelect, prev);
-    return;
-  }
-  try {
-    await apiPost('/api/config', { model: id });
-    showToast(`Model: ${id}`);
-  } catch (err) {
-    if (prev) syncSelectValue(el.modelSelect, prev);
-    showToast(err.message);
-  }
-}
-
 function initControls() {
   const actions = document.getElementById('sessionActions');
   // Close before a button opens a dialog, so its return target stays visible.
@@ -466,40 +406,6 @@ function initControls() {
     try {
       await apiPost('/api/activate', { action: 'open', ref: pid });
     } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  el.modelSelect.addEventListener('change', async () => {
-    const prev = state.stats?.model;
-    const chosen = el.modelSelect.value;
-    if (chosen === '__custom__') {
-      if (prev) syncSelectValue(el.modelSelect, prev);
-      openModal({
-        title: 'Custom Gemini model',
-        body: 'Enter a Gemini or fine-tuned model ID.',
-        input: {
-          value: prev || '',
-          placeholder: 'gemini-...',
-          label: 'Model ID',
-        },
-        buttons: [
-          { label: 'Cancel' },
-          { label: 'Switch model', variant: 'primary', onClick: (val) => switchToModel(val, prev) },
-        ],
-      });
-      return;
-    }
-    await switchToModel(chosen, prev);
-  });
-
-  el.thinkingSelect.addEventListener('change', async () => {
-    const prev = state.stats?.thinkingLevel;
-    try {
-      await apiPost('/api/config', { thinking: el.thinkingSelect.value });
-      showToast(`Thinking: ${el.thinkingSelect.value}`);
-    } catch (err) {
-      if (prev) syncSelectValue(el.thinkingSelect, prev);
       showToast(err.message);
     }
   });
@@ -602,6 +508,7 @@ initComposerEvents();
 initHarness();
 initControls();
 initDirectoryPicker();
+initPickers(applyStats);
 
 state.reconnect = connectSSE;
 state.selectSession = (id, extra = '') => {
@@ -610,6 +517,7 @@ state.selectSession = (id, extra = '') => {
   closeAC();
   closeSidebarDrawer();
   state.switching = true;
+  syncPickers();
   state.stopping = false;
   // Keep old controls from acting on the next session while its snapshot loads.
   el.composerCard.inert = el.viewport.inert = el.topbar.inert = true;

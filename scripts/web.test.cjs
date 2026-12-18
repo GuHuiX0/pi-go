@@ -98,6 +98,8 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await box.press('Enter');
   try {
     await page.waitForSelector('.md-tail .hljs-keyword');
+    assert.ok(await page.locator('#modelSelect').isDisabled());
+    assert.ok(await page.locator('#thinkingSelect').isDisabled());
     assert.equal(await page.locator('pre code').textContent(), 'func main() {}');
   } finally {
     closeFence.resolve();
@@ -177,6 +179,89 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
+  await t.test('composer pickers support keyboard navigation, live configuration and custom IDs', async () => {
+    const model = page.locator('#modelSelect');
+    const effort = page.locator('#thinkingSelect');
+    const models = page.locator('#modelMenu');
+    const levels = page.locator('#thinkingMenu');
+    const focused = () => page.evaluate(() => document.activeElement.value || document.activeElement.id);
+    const changed = async (selector, value) => {
+      await page.waitForFunction(([selector, value]) => {
+        const trigger = document.querySelector(selector);
+        return trigger.querySelector('.picker-value').textContent === value && !trigger.hasAttribute('aria-busy');
+      }, [selector, value]);
+    };
+    assert.equal(await page.locator('.composer-bar select').count(), 0);
+    await model.press('Enter');
+    assert.equal(await focused(), 'gemini-2.5-pro');
+    assert.equal(await models.locator('[aria-checked=true]').count(), 1);
+    assert.deepEqual(await models.locator('.picker-label').allTextContents(), [
+      'Gemini 2.5 Pro', 'Gemini 2.5 Flash', 'Gemini 2.5 Flash-Lite',
+      'Gemini 3 Pro Preview', 'Gemini 3 Flash Preview', 'Gemini 3.1 Pro Preview', 'Gemini 3.1 Flash-Lite Preview',
+    ]);
+    await page.keyboard.press('Tab');
+    assert.equal(await focused(), 'thinkingSelect');
+    assert.equal(await models.isVisible(), false);
+    await page.keyboard.press('Space');
+    assert.ok(await levels.locator('[value=off]').isDisabled());
+    await page.keyboard.press('Home');
+    assert.equal(await focused(), 'minimal');
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await focused(), 'high');
+    await page.keyboard.press('Escape');
+    assert.equal(await focused(), 'thinkingSelect');
+    assert.equal(await effort.getAttribute('aria-expanded'), 'false');
+
+    await model.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await changed('#modelSelect', 'Gemini 2.5 Flash');
+    await effort.click();
+    assert.ok(await levels.locator('[value=off]').isEnabled());
+    await page.keyboard.press('h');
+    await page.keyboard.press('Enter');
+    await changed('#thinkingSelect', 'High');
+
+    // Leave the last confirmed value intact when an update is refused.
+    await page.route('**/api/config*', (route) => route.fulfill({
+      status: 409, json: { error: 'Busy fixture' },
+    }), { times: 1 });
+    await effort.click();
+    await levels.locator('[value=low]').click();
+    await page.locator('#toast').getByText('Busy fixture').waitFor();
+    assert.equal(await effort.locator('.picker-value').textContent(), 'High');
+
+    await model.click();
+    await models.locator('[value="gemini-3-pro-preview"]').click();
+    await changed('#modelSelect', 'Gemini 3 Pro Preview');
+    await effort.click();
+    assert.match(await levels.locator('[value=minimal]').textContent(), /Uses Low/);
+    await box.click();
+    assert.equal(await levels.isVisible(), false);
+    await model.click();
+    await models.getByRole('menuitem', { name: /Custom model/ }).click();
+    const id = 'gemini-2.0-' + 'custom-'.repeat(12) + 'example';
+    const field = page.getByLabel('Model ID', { exact: true });
+    await field.fill(id);
+    await field.press('Enter');
+    await changed('#modelSelect', id);
+    assert.ok(await effort.isDisabled());
+    await page.setViewportSize({ width: 320, height: 360 });
+    await model.click();
+    assert.equal(await models.locator('[aria-checked=true]').getAttribute('value'), id);
+    const bounds = await models.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 320 && bounds.y + bounds.height <= 360);
+    await models.locator('[value="gemini-2.5-pro"]').click();
+    await changed('#modelSelect', 'Gemini 2.5 Pro');
+    assert.ok(await effort.isEnabled());
+    assert.ok(await model.locator('.picker-value').evaluate((label) => label.scrollWidth <= label.clientWidth));
+    await effort.click();
+    await levels.locator('[value=medium]').click();
+    await changed('#thinkingSelect', 'Medium');
+    await page.setViewportSize({ width: 1366, height: 768 });
+    assert.equal(await box.inputValue(), 'Unsent draft');
+  });
+
   await t.test('dialogs contain focus, clear stale warnings and reject an empty model ID', async () => {
     const focus = () => page.evaluate(() => document.activeElement.id);
     await page.click('#keys');
@@ -192,7 +277,8 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await page.waitForSelector('#modalWarn');
     assert.match(await page.getAttribute('#modalDialog', 'aria-describedby'), /modalWarn/);
     await page.keyboard.press('Escape');
-    await page.selectOption('#modelSelect', '__custom__');
+    await page.click('#modelSelect');
+    await page.locator('#modelMenu').getByRole('menuitem', { name: /Custom model/ }).click();
     assert.equal(await page.getAttribute('#modalDialog', 'aria-describedby'), 'modalBody');
     assert.equal((await page.textContent('#modalWarn')).trim(), '');
     const model = page.getByLabel('Model ID', { exact: true });

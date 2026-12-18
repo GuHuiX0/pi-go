@@ -176,19 +176,6 @@ export function repoName(cwd) {
   return parts[parts.length - 1] || cwd;
 }
 
-export function syncSelectValue(sel, val) {
-  if (!val) return;
-  if (![...sel.options].some((o) => o.value === val)) {
-    const opt = document.createElement('option');
-    opt.value = val;
-    opt.textContent = val;
-    const customOpt = sel.querySelector('option[value="__custom__"]');
-    if (customOpt) sel.insertBefore(opt, customOpt);
-    else sel.appendChild(opt);
-  }
-  sel.value = val;
-}
-
 export function scoped(path) {
   if (!state.sid) return path;
   const url = new URL(path, location.origin);

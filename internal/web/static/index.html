@@ -221,16 +221,20 @@
               </button>
               <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
 
-              <span class="pill-select">
-                <select id="modelSelect" aria-label="Gemini model" title="Gemini model"></select>
-                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-              </span>
-
-              <span class="pill-select">
-                <svg class="effort-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18v-3m7 3V9m7 9V4"/></svg>
-                <select id="thinkingSelect" aria-label="Thinking effort" title="Thinking effort"></select>
-                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-              </span>
+              <button type="button" class="picker-trigger" id="modelSelect" disabled
+                popovertarget="modelMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="modelMenu">
+                <span class="sr-only">Gemini model, </span><span class="picker-value">Model</span>
+                <svg class="picker-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <button type="button" class="picker-trigger" id="thinkingSelect" disabled
+                popovertarget="thinkingMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="thinkingMenu">
+                <span class="sr-only">Thinking effort, </span>
+                <svg class="effort-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M3 16v-2"/><path d="M8 16v-6"/><path d="M13 16V6"/><path d="M18 16V2"/>
+                </svg>
+                <span class="picker-value">Thinking</span>
+                <svg class="picker-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
             </div>
 
             <div class="cb-right">
@@ -264,6 +268,21 @@
       </aside>
     </div>
   </main>
+</div>
+
+<div id="modelMenu" class="picker-menu" popover role="menu" aria-labelledby="modelHeading">
+  <div class="picker-heading" id="modelHeading">Model</div>
+  <div class="picker-list" role="group" aria-label="Gemini models"></div>
+  <div class="picker-footer" role="none">
+    <button type="button" role="menuitem" tabindex="-1" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+      Custom model ID…
+    </button>
+  </div>
+</div>
+<div id="thinkingMenu" class="picker-menu" popover role="menu" aria-labelledby="thinkingHeading">
+  <div class="picker-heading" id="thinkingHeading">Thinking effort</div>
+  <div class="picker-list" role="group" aria-label="Levels"></div>
 </div>
 
 <dialog id="inspectSheet" aria-label="Inspector"></dialog>
