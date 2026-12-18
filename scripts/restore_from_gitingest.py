@@ -10,15 +10,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import json
 import pathlib
 import sys
 from typing import List, Tuple
 
 SEP = "=" * 48
 FILE_PREFIX = "FILE: "
+SNAPSHOT = "pi-go snapshot v1 sha256: "
 
 
-def parse_gitingest(text: str) -> List[Tuple[str, str]]:
+def parse_gitingest(text: str, *, exact: bool = False) -> List[Tuple[str, str]]:
     """Parse gitingest content into a list of (relative_posix_path, content) tuples."""
     lines = text.splitlines(keepends=True)
     headers: List[Tuple[int, str]] = []
@@ -46,7 +50,11 @@ def parse_gitingest(text: str) -> List[Tuple[str, str]]:
 
         # Strip the single blank separator line inserted between consecutive file blocks.
         if idx + 1 < len(headers):
-            if body.endswith("\r\n\r\n"):
+            if exact:
+                # New snapshots insert exactly one LF between blocks, even
+                # when a source file itself has no final newline.
+                body = body.removesuffix("\n")
+            elif body.endswith("\r\n\r\n"):
                 body = body[:-2]
             elif body.endswith("\n\n"):
                 body = body[:-1]
@@ -54,6 +62,33 @@ def parse_gitingest(text: str) -> List[Tuple[str, str]]:
                 body = ""
 
         entries.append((rel, body))
+    return entries
+
+
+def read_snapshot(text: str):
+    """Validate the full payload before restoring. Also accept legacy text-only bundles."""
+    _, _, after_tree = text.partition("\n\n")
+    header, _, payload = after_tree.partition("\n")
+    if not header.startswith("pi-go snapshot "):
+        return [(name, body.encode("utf-8"), False) for name, body in parse_gitingest(text)]
+    if not header.startswith(SNAPSHOT):
+        raise ValueError("unsupported pi-go snapshot version")
+    if hashlib.sha256(payload.encode("utf-8")).hexdigest() != header[len(SNAPSHOT):]:
+        raise ValueError("snapshot checksum mismatch, download the original gitingest.txt again")
+
+    manifest, _, content = payload.partition("\n\n")
+    metadata = json.loads(manifest)
+    encoded = set(metadata["base64"])
+    executables = set(metadata["executable"])
+    entries = []
+    for name, body in parse_gitingest(content, exact=True):
+        if name in encoded:
+            data = base64.b64decode(body.replace("\n", ""), validate=True)
+        else:
+            data = body.encode("utf-8")
+        entries.append((name, data, name in executables))
+    if (encoded | executables) - {name for name, _, _ in entries}:
+        raise ValueError("snapshot metadata refers to missing files")
     return entries
 
 
@@ -70,7 +105,12 @@ def safe_target_path(root: pathlib.Path, rel_path: str) -> pathlib.Path:
         raise ValueError(f"refusing path traversal: {rel_path!r}")
 
     root_resolved = root.resolve()
-    target = (root_resolved / pathlib.PurePosixPath(*parts)).resolve()
+    target = root_resolved
+    for part in parts:
+        target = target / part
+        if target.is_symlink():
+            raise ValueError(f"refusing to restore through a symlink: {rel_path!r}")
+    target = target.resolve()
     try:
         target.relative_to(root_resolved)
     except ValueError as exc:
@@ -86,24 +126,31 @@ def restore(
     dry_run: bool = False,
 ) -> int:
     raw = input_path.read_text(encoding="utf-8")
-    entries = parse_gitingest(raw)
+    entries = read_snapshot(raw)
     if not entries:
         print(f"error: no file blocks found in {input_path}", file=sys.stderr)
         return 1
 
     # Validate all paths and check collisions before writing anything.
-    resolved_entries: List[Tuple[str, pathlib.Path, str]] = []
+    resolved_entries = []
     existing: List[pathlib.Path] = []
     seen_targets = set()
 
-    for rel, content in entries:
+    for rel, content, executable in entries:
         target = safe_target_path(output_dir, rel)
         if target in seen_targets:
-            print(f"warning: duplicate entry in bundle for {rel}, keeping latest", file=sys.stderr)
+            raise ValueError(f"duplicate entry in bundle for {rel}")
         seen_targets.add(target)
         if target.exists():
+            if not target.is_file():
+                raise ValueError(f"target is not a regular file: {rel}")
             existing.append(target)
-        resolved_entries.append((rel, target, content))
+        resolved_entries.append((rel, target, content, executable))
+
+    for target in seen_targets:
+        for parent in target.parents:
+            if parent in seen_targets or (parent.exists() and not parent.is_dir()):
+                raise ValueError(f"file conflicts with directory: {parent}")
 
     if existing and not force and not dry_run:
         sample = ", ".join(str(p.relative_to(output_dir.resolve())) for p in existing[:5])
@@ -115,13 +162,16 @@ def restore(
         )
         return 1
 
-    for rel, target, content in resolved_entries:
+    for rel, target, content, executable in resolved_entries:
         if dry_run:
-            print(f"[dry-run] {rel} ({len(content.encode('utf-8'))} bytes)")
+            print(f"[dry-run] {rel} ({len(content)} bytes)")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="utf-8", newline="\n") as f:
+        with target.open("wb" if force else "xb") as f:
             f.write(content)
+        if executable:
+            mode = target.stat().st_mode
+            target.chmod(mode | ((mode & 0o444) >> 2))
 
     action = "Would restore" if dry_run else "Restored"
     print(f"{action} {len(resolved_entries)} file(s) from {input_path} -> {output_dir}")
@@ -168,12 +218,16 @@ def main(argv: List[str] | None = None) -> int:
         print(f"error: input file not found: {input_file}", file=sys.stderr)
         return 1
 
-    return restore(
-        input_file,
-        pathlib.Path(args.output),
-        force=args.force,
-        dry_run=args.dry_run,
-    )
+    try:
+        return restore(
+            input_file,
+            pathlib.Path(args.output),
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

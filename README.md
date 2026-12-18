@@ -142,3 +142,26 @@ The CLI returns a nonzero exit code for browser errors, timeouts, incomplete ren
 
 - Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
 - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.
+
+## GitIngest snapshot and recovery
+
+Download the raw `gitingest.txt` and `scripts/restore_from_gitingest.py` from the same revision. Put both in one folder and run these commands there with Python 3.9 or newer. Recovery uses the Python standard library and works offline.
+
+```sh
+python3 restore_from_gitingest.py gitingest.txt --dry-run
+python3 restore_from_gitingest.py gitingest.txt -o restored-pi-go
+cd restored-pi-go
+go build -o pi ./cmd/pi
+```
+
+The script checks the snapshot checksum before writing. Existing files are protected unless you pass `--force`. Older text-only snapshots still work without a checksum. Building requires Go and access to the dependencies listed in `go.mod`.
+
+The snapshot includes source, tests, `go.sum`, `dbg`, and the embedded web assets. The binary fonts are Base64-encoded at the end. It excludes Git history, the `patches/` archive, and `gitingest.txt` itself.
+
+To refresh the snapshot, stage the project files you want to publish and run these commands from the repository root. The generator reads the Git index, so unstaged edits and untracked files stay out of the snapshot.
+
+```sh
+python3 scripts/generate_gitingest.py
+python3 scripts/generate_gitingest.py --check
+git add gitingest.txt
+```
