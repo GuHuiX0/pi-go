@@ -25,7 +25,7 @@ import {
   mountDiffViewer,
 } from './diff.js';
 import { openModal } from './modal.js';
-import { title, duration, icon } from './spans.js';
+import { title, duration, icon, isPathTool } from './spans.js';
 
 export const PRE_INITIAL_MAX_LINES = 250;
 
@@ -268,16 +268,29 @@ function buildCommandBlock(cmdText) {
   return block;
 }
 
-function toolMetaLabel(item) {
+const DURATION = /^([\d.]+(ns|µs|us|ms|s|m|h))+$/;
+
+function toolMetaLabel(item, stats) {
   if (!item.toolDone) return 'running';
   const mp = [];
-  if (item.toolDiff) mp.push('diff');
-  else if (item.isError && (!item.toolMeta || !item.toolMeta.startsWith('exit '))) mp.push('error');
-  // Inspector retains the raw process duration. Show only the full span here.
-  if (item.toolMeta && !(item.span && item.toolName === 'bash' && /^([\d.]+(ms|s|m|h))+$/.test(item.toolMeta))) {
-    mp.push(item.toolMeta);
+  if (item.toolDiff && !stats) mp.push('diff');
+  else if (item.isError && !item.toolMeta?.startsWith('exit ')) mp.push('error');
+  // The span duration has its own slot. The inspector keeps the raw timing.
+  for (const part of (item.toolMeta || '').split(' · ')) {
+    if (part && !(item.span && DURATION.test(part))) mp.push(part);
   }
   return mp.join(' · ');
+}
+
+// The summary shows the span duration once; the inspect button names it.
+export function syncDuration(refs, item) {
+  const timing = item.span && item.span.endOffsetMs != null ? duration(item) : '';
+  if (refs.dur) refs.dur.textContent = timing;
+  if (refs.inspect) {
+    refs.inspect.firstElementChild.textContent = timing;
+    refs.inspect.setAttribute('aria-label', 'Inspect ' + title(item) + (timing ? ', ' + timing : ''));
+    refs.inspect.title = refs.inspect.getAttribute('aria-label');
+  }
 }
 
 function toolStatusHtml(item) {
@@ -308,7 +321,7 @@ function syncToolMeta(item, refs) {
   const stats = toolDiffStatsHtml(item);
   refs.diffStatsEl.innerHTML = stats;
   refs.diffStatsEl.classList.toggle('is-hidden', !stats);
-  refs.metaEl.textContent = toolMetaLabel(item);
+  refs.metaEl.textContent = toolMetaLabel(item, stats);
 }
 
 export function loadBody(item, refs) {
@@ -425,7 +438,8 @@ function hydrateBoxBody(refs) {
   refs.bodyHydrated = true;
   refs.outputPre = null;
   body.replaceChildren();
-  const cmd = item.kind === 'bash' ? (hasBashLongCmd(item) && item.bashCmd) : item.toolCmd;
+  // A command block only appears when the summary line could not hold it.
+  const cmd = item.kind === 'bash' ? hasBashLongCmd(item) && item.bashCmd : item.toolCmd !== item.toolArg && item.toolCmd;
   if (cmd) body.appendChild(buildCommandBlock(cmd));
   if (isDone(item)) renderCompletedOutput(refs);
   else writeLiveOutput(refs, bodyOutput(item));
@@ -467,9 +481,13 @@ function populateBoxCard(wrap, item, refs, expand) {
   const meta = bash
     ? `<span class="meta-tag">${item.bashExcluded ? 'local' : 'context'}</span>`
     : `<span class="diff-stats is-hidden"></span>${ro}<span class="meta-tag"></span>`;
+  // File paths elide from the start, so the file name stays visible.
+  const path = !bash && isPathTool(item);
+  const argHtml = path ? `<bdi dir="ltr">${escHtml(arg)}</bdi>` : escHtml(arg);
   details.innerHTML =
     `<summary>${ICON_CHEV}<span class="st-slot">${status}</span>${name}` +
-    `<span class="tool-arg" title="${escHtml(item.toolCmd || arg)}">${escHtml(arg)}</span>${meta}</summary>`;
+    `<span class="tool-arg${path ? ' path' : ''}" title="${escHtml(item.toolCmd || arg)}">${argHtml}</span>` +
+    `${meta}<span class="dur"></span></summary>`;
 
   const summary = details.firstElementChild;
   const body = document.createElement('div');
@@ -483,6 +501,7 @@ function populateBoxCard(wrap, item, refs, expand) {
   refs.body = body;
   refs.details = details;
   refs.statusSlot = summary.querySelector('.st-slot');
+  refs.dur = summary.querySelector('.dur');
   if (!bash) {
     refs.diffStatsEl = summary.querySelector('.diff-stats');
     refs.metaEl = summary.querySelector('.meta-tag');
@@ -503,7 +522,7 @@ function populateBoxCard(wrap, item, refs, expand) {
 
 function finishBoxCard(refs, item, error, status) {
   refs.item = item;
-  if (refs.inspect && item.span) refs.inspect.querySelector('span').textContent = duration(item);
+  syncDuration(refs, item);
   refs.details.classList.toggle('err-card', Boolean(error));
   refs.statusSlot.innerHTML = status;
   if (!refs.details.open) {
@@ -647,7 +666,7 @@ export function createCard(item, expand = state.expandTools) {
     if (item.compactSummary) {
       const details = document.createElement('details');
       details.open = expand;
-      details.innerHTML = '<summary>Checkpoint summary</summary>';
+      details.innerHTML = `<summary>${ICON_CHEV}Checkpoint summary</summary>`;
       const body = document.createElement('div');
       body.className = 'box-pre';
       details.appendChild(body);
@@ -673,12 +692,9 @@ export function createCard(item, expand = state.expandTools) {
   inspect.type = 'button';
   inspect.className = 'inspect-item';
   inspect.dataset.inspect = item.id;
-  inspect.title = 'Inspect ' + title(item);
-  inspect.setAttribute('aria-label', inspect.title);
-  const timing = item.span?.endOffsetMs == null ? '' : duration(item);
   inspect.innerHTML = '<span></span>' + icon('inspect');
-  inspect.firstElementChild.textContent = timing;
   refs.inspect = inspect;
+  syncDuration(refs, item);
   if (item.kind === 'assistant' || item.kind === 'user') {
     const header = document.createElement('div');
     header.className = 'speaker';

@@ -414,7 +414,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await t.test('a directory switch clears the old selection and keeps sidebar paging stable', async () => {
     await page.setViewportSize({ width: 1366, height: 768 });
     const previous = await page.locator('.sess-row.current').getAttribute('data-session');
-    const cwd = await page.locator('#sbCwd').textContent();
+    const cwd = await page.locator('#heroCwd span').textContent();
     await page.click('#chooseCwd');
     await page.locator('#cwdFolders').getByRole('button', { name: 'sessions', exact: true }).click();
     const next = await page.locator('#cwdPath').inputValue();

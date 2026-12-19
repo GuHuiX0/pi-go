@@ -7,8 +7,17 @@ export function title(item) {
   return { assistant: 'Model', user: 'You', notice: 'Notice', compaction: 'Compaction', bash: 'Shell' }[item.kind] || 'Event';
 }
 
+// Model text reads as prose here: drop emphasis, code ticks and block marks.
+const plain = (text) => text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '').slice(0, 120);
+
 export function detail(item) {
-  return item.toolCmd || item.toolArg || item.bashCmd || item.text?.slice(0, 120) || item.stopReason || '';
+  return item.toolCmd || item.toolArg || item.bashCmd || (item.text && plain(item.text)) || item.stopReason || '';
+}
+
+// Tools whose argument summary is a file path rather than a command.
+const PATH_TOOLS = new Set(['read', 'edit', 'write']);
+export function isPathTool(item) {
+  return item.kind === 'tool' && PATH_TOOLS.has(item.toolName) && !item.toolCmd;
 }
 
 export function phase(item) {

@@ -12,8 +12,10 @@ import {
   isSidebarCollapsed,
   repoName,
   showToast,
+  fmtElapsed,
 } from './state.js';
 import { escHtml } from './markdown.js';
+import { menuKeys } from './pickers.js';
 import { discardDraft, draftPreview } from './composer.js';
 import { openModal } from './modal.js';
 import { focusEntryById } from './find.js';
@@ -199,11 +201,21 @@ function initSessionMenu() {
   menu.id = 'rowMenu';
   menu.className = 'menu';
   menu.popover = 'auto';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Session');
   menu.innerHTML = `
-    <button type="button" data-action="pin">${ICON_PIN}<span></span></button>
-    <button type="button" data-action="rename">${ICON_EDIT}Rename</button>
-    <button type="button" data-action="delete">${ICON_TRASH}Delete</button>`;
+    <button type="button" role="menuitem" tabindex="-1" data-action="pin">${ICON_PIN}<span></span></button>
+    <button type="button" role="menuitem" tabindex="-1" data-action="rename">${ICON_EDIT}Rename</button>
+    <button type="button" role="menuitem" tabindex="-1" data-action="delete">${ICON_TRASH}Delete</button>`;
   el.sidebar.append(menu);
+  const navigate = menuKeys(menu);
+  menu.onkeydown = (e) => {
+    if (e.key === 'Tab') menu.hidePopover();
+    else navigate(e);
+  };
+  menu.ontoggle = (e) => {
+    if (e.newState === 'open') [...menu.children].find((b) => !b.hidden)?.focus({ preventScroll: true });
+  };
   let target, trigger;
   // Safari does not focus buttons on pointer activation.
   el.sessionsList.addEventListener('click', (e) => { trigger = e.target.closest('.sess-more'); });
@@ -218,10 +230,10 @@ function initSessionMenu() {
       b.hidden = session.ephemeral || !session.path;
     }
     const rect = button.getBoundingClientRect();
-    menu.style.left = Math.max(8, rect.right - 164) + 'px';
+    menu.style.left = Math.round(Math.max(8, rect.right - 168)) + 'px';
     const above = rect.bottom + 156 > innerHeight;
-    menu.style.top = above ? 'auto' : rect.bottom + 'px';
-    menu.style.bottom = above ? innerHeight - rect.top + 'px' : 'auto';
+    menu.style.top = above ? 'auto' : Math.round(rect.bottom + 4) + 'px';
+    menu.style.bottom = above ? Math.round(innerHeight - rect.top + 4) + 'px' : 'auto';
   };
   menu.onclick = async (e) => {
     const btn = e.target.closest('button');
@@ -455,8 +467,8 @@ function triggerSidebarSearch() {
 function updateStatus(node) {
   const { status, since, label } = node.dataset;
   if (status === 'Running') {
-    const secs = Number(since) > 0 ? Math.max(0, Math.floor((Date.now() - Number(since)) / 1000)) : 0;
-    node.textContent = label ? `${label} · ${secs}s` : `Running · ${secs}s`;
+    const elapsed = fmtElapsed(Number(since) > 0 ? Date.now() - Number(since) : 0);
+    node.textContent = `${label || 'Running'} · ${elapsed}`;
   } else {
     node.textContent = status;
   }
@@ -554,6 +566,7 @@ async function loadSessions(signal) {
       el.tbSess.hidden = false;
     }
     state.sessionsLoaded = true;
+    state.onSessions?.();
     renderSidebarList();
   } catch (_) {
     if (!signal.aborted && sid === state.sid) {

@@ -5,12 +5,13 @@ import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
 import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
-import { icon, title, detail, duration, phase, endMs, time } from './spans.js';
+import { icon, title, detail, duration, phase, endMs, isPathTool } from './spans.js';
 
 const $ = (id) => document.getElementById(id);
 const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline'), graph = $('graph');
 const sessions = new Map();
-const camera = () => ({ x: 0, y: 20, k: 1 });
+// A fresh camera fits the graph once, never zooming past 100%.
+const camera = () => ({ x: 0, y: 20, k: 1, fit: true });
 const initial = () => ({
   tracing: false, inspector: false, mode: '', run: '', selected: null, stable: null,
   errors: false, camera: camera(), scroll: 0,
@@ -126,8 +127,10 @@ function makeRow(it, timed) {
   b.title = [title(it), hint, status].filter(Boolean).join(' · ');
   b.setAttribute('aria-label', b.title + (it.span ? ' · ' + duration(it) : ''));
   const glyph = status === 'Failed' ? 'error' : it.toolName || it.kind;
+  // Paths keep their file name; the start is elided instead.
+  const path = isPathTool(it);
   b.innerHTML = `<span class="operation">${icon(glyph)}<strong>${escHtml(title(it))}</strong>
-    <span>${escHtml(hint.slice(0, 100))}</span></span>` +
+    <span${path ? ' class="path"><bdi dir="ltr"' : ''}>${escHtml(hint.slice(0, 100))}${path ? '</bdi>' : ''}</span></span>` +
     (timed ? '<span class="track"><i></i></span>' : `<span class="row-state">${status}</span>`) +
     '<span class="latency"></span>';
   const label = b.lastElementChild;
@@ -138,6 +141,27 @@ function makeRow(it, timed) {
   return b;
 }
 
+// Axis steps are 1, 2 or 5 × 10^k, with at most five intervals.
+function niceStep(maximum) {
+  const raw = maximum / 5;
+  const base = Math.pow(10, Math.floor(Math.log10(raw)));
+  return [1, 2, 5, 10].map((m) => m * base).find((step) => step >= raw * (1 - 1e-9));
+}
+
+function axisTime(ms) {
+  return ms < 1000 ? +ms.toPrecision(3) + ' ms' : +(ms / 1000).toPrecision(3) + ' s';
+}
+
+// Interior gridlines for every track, written once per rescale.
+function gridlines(n) {
+  const stops = [];
+  for (let i = 1; i < n; i++) {
+    const p = +(i * 100 / n).toFixed(3);
+    stops.push(`transparent calc(${p}% - 1px)`, `var(--row) calc(${p}% - 1px) ${p}%`, `transparent ${p}%`);
+  }
+  return stops.length ? `linear-gradient(90deg, ${stops.join(', ')})` : 'none';
+}
+
 function tick(now) {
   tickInspector(now);
   if (!view.tracing) return;
@@ -146,19 +170,37 @@ function tick(now) {
   let maximum = 1;
   for (const it of axis.run) maximum = Math.max(maximum, endMs(it.span, now));
   // Keep ticks fixed between scale boundaries, including during long calls.
-  const quantum = Math.pow(10, Math.floor(Math.log10(maximum)) - 1);
-  const scale = Math.ceil(maximum / (4 * quantum)) * 4 * quantum;
+  const step = niceStep(maximum);
+  const n = Math.max(1, Math.ceil(maximum / step - 1e-9));
+  const scale = n * step;
   const rescale = axis.scale !== scale;
   if (rescale) {
     axis.scale = scale;
-    [...axis.children].forEach((label, i) => { label.textContent = i ? time(scale * i / 4) : '0'; });
+    axis.replaceChildren(...Array.from({ length: n }, (_, i) => {
+      const label = document.createElement('span');
+      label.style.left = i * 100 / n + '%';
+      label.textContent = i ? axisTime(i * step) : '0';
+      return label;
+    }));
+    timeline.style.setProperty('--grid', gridlines(n));
   }
   for (const { it, bar } of marks) {
     const s = it.span;
     if (s.status === 'queued') { bar.hidden = true; continue; }
-    if (!rescale && s.endOffsetMs != null) continue;
-    bar.style.left = s.startOffsetMs * 100 / scale + '%';
-    bar.style.width = Math.max(0, endMs(s, now) - s.startOffsetMs) * 100 / scale + '%';
+    const live = s.endOffsetMs == null;
+    if (!rescale && !live) continue;
+    const start = s.startOffsetMs * 100 / scale;
+    const width = Math.max(0, endMs(s, now) - s.startOffsetMs) * 100 / scale;
+    if (rescale) bar.style.left = start + '%';
+    if (live) {
+      // A live bar spans the rest of the track and grows by transform,
+      // so its 125 ms clock never lays out the timeline.
+      if (rescale) bar.style.width = 100 - start + '%';
+      bar.style.transform = `scaleX(${start < 100 ? Math.min(1, width / (100 - start)) : 0})`;
+    } else {
+      bar.style.width = width + '%';
+      bar.style.transform = '';
+    }
   }
 }
 
@@ -235,7 +277,7 @@ function renderTrace() {
     const head = document.createElement('div');
     head.className = 'trace-head';
     head.innerHTML = '<span>Operation</span>' +
-      (timed ? '<div class="ticks"><span></span><span></span><span></span><span></span><span></span></div>' : '<span>State</span>') +
+      (timed ? '<div class="ticks" aria-hidden="true"></div>' : '<span>State</span>') +
       '<span>Duration</span>';
     timeline.append(head);
     axis = head.querySelector('.ticks');
@@ -272,6 +314,8 @@ export function changed(id) {
   });
 }
 
+// The run strip heads the composer card: live runs, a question waiting on
+// the user, or a failure. Screen readers follow #life, which stays mounted.
 export function syncStatus() {
   const rs = state.runState;
   const life = $('life');
@@ -279,13 +323,17 @@ export function syncStatus() {
     rs.running ? 'Running' : rs.outcome || 'Idle';
   if (life.textContent !== phaseName) life.textContent = phaseName;
   life.dataset.phase = phaseName;
-  $('proceed').hidden = phaseName !== 'Needs input';
+  const live = rs.running && state.connected;
+  const waiting = phaseName === 'Needs input', failed = phaseName === 'Failed';
+  el.runStatus.hidden = !(live || waiting || failed);
+  el.runStatus.dataset.phase = live ? (rs.runLabel?.startsWith('Running ') ? 'Tool call' : 'Running') : phaseName;
+  $('proceed').hidden = !waiting;
+  el.stopBtn.hidden = !live;
+  if (!live) el.runBannerMsg.textContent = failed ? 'The last run failed' : 'Waiting for your input';
   syncPickers();
   el.btnFork.disabled = !state.connected || rs.running;
   el.btnUndo.disabled = el.btnCompact.disabled = el.btnFork.disabled || !state.total;
   el.stopBtn.disabled = !state.connected || state.stopping || !rs.running;
-  el.runBanner.hidden = !state.connected;
-  el.runBanner.dataset.phase = rs.runLabel?.startsWith('Running ') ? 'Tool call' : 'Running';
   refreshClock();
 }
 

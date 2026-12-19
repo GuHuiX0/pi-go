@@ -88,17 +88,17 @@ go build -o pi.exe ./cmd/pi
 
 ### Agent Harness
 
-- **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work.
+- **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
 - **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
 - Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
-- **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Esc closes the inspector before stopping a run.
+- **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
 - **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
 
 ### WebUI Shortcuts & Security
 
 - Open the model or thinking menu in the composer to change the active configuration. Use the arrow keys to navigate, Enter to choose and Escape to dismiss. **Custom model ID…** accepts a Gemini or fine-tuned model ID.
-- Select the folder in the top bar, new session screen or **Session actions** menu to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+- Select the folder in the top bar or on the new session screen to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
 - The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
 - Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
@@ -107,11 +107,11 @@ go build -o pi.exe ./cmd/pi
 - `Tab` — autocomplete `/commands` and `@file` paths
 - `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
 - `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
-- `Ctrl+B` — toggle the sessions sidebar. Switch themes from the sidebar or **Session actions**. The first visit follows your system theme. Open **Session actions** for context usage, thinking blocks, tool expansion, undo, fork and compaction. Use the menu beside a session to pin, rename or delete it.
+- `Ctrl+B` — toggle the sessions sidebar. Switch themes from the sidebar or **Session actions**. The first visit follows your system theme. Open **Session actions** to find, show thinking blocks, expand tools, undo, fork or compact. The meter beside **Send** shows context usage. Use the menu beside a session to pin, rename or delete it. In menus, use the arrow keys, Home, End or the first letter of an item.
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions below a message to copy, rewind, branch or inspect it. Hover a prompt or focus its actions to reveal **Edit**. Bash and compaction cards also offer rewind and branch.
+- Use the actions below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 

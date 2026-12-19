@@ -36,7 +36,7 @@ async function benchmark(report) {
   const original = preview.contentDocument;
   preview.src = '/';
   const $ = (selector) => preview.contentDocument.querySelector(selector);
-  await until(() => preview.contentDocument !== original && $('#connDot.live') && $('.msg-assistant'), 'snapshot');
+  await until(() => preview.contentDocument !== original && $('#life[data-phase]:not([data-phase="Offline"])') && $('.msg-assistant'), 'snapshot');
   const win = preview.contentWindow;
   const doc = win.document;
   report.viewport = win.innerWidth + ' × ' + win.innerHeight;

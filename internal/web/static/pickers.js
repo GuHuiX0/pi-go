@@ -84,19 +84,41 @@ function position(menu, trigger) {
   const above = rect.top - y, below = height + y - rect.bottom;
   menu.style.maxWidth = Math.max(0, width - 20) + 'px';
   menu.style.maxHeight = Math.max(0, Math.max(above, below) - 18) + 'px';
-  menu.style.left = Math.max(x + 10, Math.min(rect.right, x + width - 10) - menu.offsetWidth) + 'px';
-  menu.style.top = (above >= below ? rect.top - menu.offsetHeight - 8 : rect.bottom + 8) + 'px';
+  // Whole pixels keep the menu's text on the pixel grid.
+  menu.style.left = Math.round(Math.max(x + 10, Math.min(rect.right, x + width - 10) - menu.offsetWidth)) + 'px';
+  menu.style.top = Math.round(above >= below ? rect.top - menu.offsetHeight - 8 : rect.bottom + 8) + 'px';
+}
+
+// One keyboard model for every menu: wrapping arrows, Home and End, and
+// typeahead on the visible label. Returns a keydown handler.
+export function menuKeys(menu) {
+  let prefix = '', typedAt = 0;
+  return (e) => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const items = [...menu.querySelectorAll('button:enabled')].filter((b) => !b.hidden);
+    const i = items.indexOf(document.activeElement);
+    const n = items.length;
+    let next = { ArrowDown: (i + 1) % n, ArrowUp: i < 0 ? n - 1 : (i - 1 + n) % n, Home: 0, End: n - 1 }[e.key];
+    if (e.key.length === 1 && e.key !== ' ') {
+      const now = performance.now();
+      prefix = (now - typedAt < 650 ? prefix : '') + e.key.toLowerCase();
+      typedAt = now;
+      next = items.findIndex((b) => b.textContent.trim().toLowerCase().startsWith(prefix));
+    }
+    if (next == null) return;
+    e.preventDefault();
+    items[next]?.focus();
+  };
 }
 
 function bindMenu(trigger, menu, choices, select) {
   const list = menu.querySelector('.picker-list');
   const reposition = () => position(menu, trigger);
   const resize = new ResizeObserver(reposition);
-  let prefix = '', typedAt = 0;
+  const navigate = menuKeys(menu);
 
   function open(edge) {
     if (trigger.disabled || trigger.getAttribute('aria-busy') === 'true') return;
-    prefix = '';
     list.replaceChildren(...choices());
     list.scrollTop = 0;
     menu.showPopover();
@@ -147,20 +169,7 @@ function bindMenu(trigger, menu, choices, select) {
       close();
       return;
     }
-    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
-    const items = [...menu.querySelectorAll('button:enabled')];
-    const i = items.indexOf(document.activeElement);
-    const n = items.length;
-    let next = { ArrowDown: (i + 1) % n, ArrowUp: (i - 1 + n) % n, Home: 0, End: n - 1 }[e.key];
-    if (e.key.length === 1 && e.key !== ' ') {
-      const now = performance.now();
-      prefix = (now - typedAt < 650 ? prefix : '') + e.key.toLowerCase();
-      typedAt = now;
-      next = items.findIndex((b) => b.textContent.trimStart().toLowerCase().startsWith(prefix));
-    }
-    if (next == null) return;
-    e.preventDefault();
-    items[next]?.focus();
+    navigate(e);
   };
 }
 

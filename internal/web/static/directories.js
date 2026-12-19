@@ -1,5 +1,5 @@
 // Browse directories on the machine running pi, scoped to the active session.
-import { apiMethod, apiPost, el, state } from './state.js';
+import { apiMethod, apiPost, state } from './state.js';
 import { initDialog } from './modal.js';
 
 export function initDirectoryPicker() {
@@ -81,7 +81,6 @@ export function initDirectoryPicker() {
 
   initDialog(dialog);
   trigger.onclick = open;
-  el.sbCwd.onclick = open;
   up.onclick = () => browse(listing.parent);
   folders.onclick = (e) => {
     const row = e.target.closest('button');

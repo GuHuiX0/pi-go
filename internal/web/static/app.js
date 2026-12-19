@@ -8,16 +8,18 @@ import {
   scoped,
   autoSizeComposer,
   updateContextMeter,
+  fmtElapsed,
   initTheme,
   isSidebarCollapsed,
   repoName,
   showToast,
   updateSendBtn,
 } from './state.js';
-import { initPickers, syncPickers } from './pickers.js';
+import { initPickers, menuKeys, syncPickers } from './pickers.js';
 import { initDirectoryPicker } from './directories.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { initModal, openModal } from './modal.js';
+import { syncDuration } from './cards.js';
 import {
   addItem,
   attachCardActions,
@@ -44,7 +46,6 @@ import {
   submitInput,
 } from './composer.js';
 
-import { duration } from './spans.js';
 import { initHarness, restoreWorkspace, syncStatus, syncUsage, changed, dismissInspector } from './harness.js';
 
 const appName = document.title;
@@ -67,36 +68,28 @@ function applyStats(st) {
   el.tbSess.title = st.ephemeral
     ? 'Ephemeral session (not saved to disk)'
     : `${st.sessionPath} (${st.entryCount || 0} entries) — click to copy path`;
-  if (st.parentId) {
-    el.tbParent.textContent = `↳ #${st.parentId}`;
-    el.tbParent.title = `Branched from session ${st.parentId} — click to open parent`;
-    el.tbParent.classList.remove('is-hidden');
-  } else {
-    el.tbParent.classList.add('is-hidden');
-  }
-  el.sbCwd.textContent = st.cwd || '';
-  el.sbCwd.title = st.cwd || '';
-
+  syncParentPill();
   updateContextMeter(el.ctxChip, st);
-
-  const u = st.totalUsage || {};
-  el.sbUsage.textContent = (u.totalTokens || 0).toLocaleString('en-US') + ' tokens used';
-  el.sbUsage.title =
-    `Total: ${(u.totalTokens || 0).toLocaleString()}\n` +
-    `Input: ${(u.inputTokens || 0).toLocaleString()}` +
-    (u.cachedTokens > 0 ? ` (${(u.cachedTokens || 0).toLocaleString()} cached)` : '') + '\n' +
-    `Output: ${(u.outputTokens || 0).toLocaleString()}` +
-    (u.thoughtTokens > 0 ? `\nThinking tokens: ${(u.thoughtTokens || 0).toLocaleString()}` : '');
-
   syncPickers();
+}
+
+state.onSessions = syncParentPill;
+
+// Name the parent, not its hash. Its row is known only when it shares the
+// folder's session list.
+function syncParentPill() {
+  const pid = state.stats?.parentId;
+  el.tbParent.classList.toggle('is-hidden', !pid);
+  if (!pid) return;
+  const parent = state.sessions.find((s) => s.id === pid);
+  const name = parent?.title || parent?.preview || 'Parent session';
+  el.tbParent.textContent = '↳ ' + name;
+  el.tbParent.title = `Branched from ${name} (#${pid}) · open parent`;
 }
 
 function renderRunBannerText() {
   if (!state.runState.running) return;
-  const secs = state.runState.startedAtMs
-    ? Math.max(0, Math.floor((Date.now() - state.runState.startedAtMs) / 1000))
-    : 0;
-  const elapsed = secs < 60 ? secs + 's' : Math.floor(secs / 60) + 'm ' + (secs % 60) + 's';
+  const elapsed = fmtElapsed(state.runState.startedAtMs ? Date.now() - state.runState.startedAtMs : 0);
   const { queuedCount, queuedPreview, runLabel } = state.runState;
   const preview = (queuedPreview || '').replace(/\s+/g, ' ').trim();
   const queued = queuedCount ? ` · ${queuedCount} queued${preview ? ' · ' + preview : ''}` : '';
@@ -121,7 +114,6 @@ function applyRunState(rs) {
   state.lastStart = rs?.startedAtMs;
   document.body.classList.toggle('is-running', busy);
 
-  el.runBanner.classList.toggle('show', busy);
   syncStatus();
   el.composer.placeholder = busy
     ? (state.runState.runningPrompt
@@ -230,10 +222,6 @@ function setConnection(status) {
   state.connected = status === 'live';
   updateSendBtn();
   syncStatus();
-  el.connDot.className = 'conn-dot ' + status;
-  const label = status === 'live' ? 'Connected' : status === 'error' ? 'Disconnected' : 'Connecting';
-  el.connDot.title = label;
-  el.connDot.setAttribute('aria-label', label);
 }
 
 let es = null;
@@ -297,7 +285,7 @@ function connectSSE() {
     rec.item.streaming = false;
     if (span) {
       rec.item.span = span;
-      rec.refs.inspect.firstElementChild.textContent = duration(rec.item);
+      syncDuration(rec.refs, rec.item);
     }
     rec.node.classList.toggle('tool-request', !rec.item.text && !rec.item.thought);
     rec.node.querySelector('.speaker').dataset.caption = span?.status === 'failed' ? 'Failed' :
@@ -328,7 +316,7 @@ function connectSSE() {
     state.dirtyTools.delete(item.id);
     rec.item = item;
     changed(item.id);
-    if (item.span) rec.refs.inspect.firstElementChild.textContent = duration(item);
+    if (item.span) syncDuration(rec.refs, item);
     updateToolCardInPlace(rec);
     scheduleFrameFlush(true);
   });
@@ -346,7 +334,7 @@ function connectSSE() {
     state.dirtyBashes.delete(item.id);
     rec.item = item;
     changed(item.id);
-    if (item.span) rec.refs.inspect.firstElementChild.textContent = duration(item);
+    if (item.span) syncDuration(rec.refs, item);
     updateBashCardInPlace(rec);
     attachCardActions(rec.node, rec.item);
     scheduleFrameFlush(true);
@@ -387,6 +375,16 @@ function initControls() {
     actions.hidePopover();
     document.getElementById('btnMore').focus({ preventScroll: true });
   }, true);
+  // Menu semantics: focus enters on open, arrows rove, Tab leaves.
+  const navigate = menuKeys(actions);
+  actions.addEventListener('toggle', (e) => {
+    if (e.newState === 'open') actions.querySelector('button:enabled')?.focus({ preventScroll: true });
+  });
+  actions.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return navigate(e);
+    actions.hidePopover();
+    document.getElementById('btnMore').focus({ preventScroll: true });
+  });
 
   document.addEventListener('visibilitychange', syncRunTimer);
   el.btnReconnect.addEventListener('click', connectSSE);
@@ -407,13 +405,13 @@ function initControls() {
 
   el.btnThink.addEventListener('click', () => {
     state.showThinking = !state.showThinking;
-    el.btnThink.setAttribute('aria-pressed', String(state.showThinking));
+    el.btnThink.setAttribute('aria-checked', String(state.showThinking));
     el.transcript.querySelectorAll('details.thought').forEach((d) => { d.open = state.showThinking; });
   });
 
   el.btnExpand.addEventListener('click', () => {
     state.expandTools = !state.expandTools;
-    el.btnExpand.setAttribute('aria-pressed', String(state.expandTools));
+    el.btnExpand.setAttribute('aria-checked', String(state.expandTools));
     setExpandAllTools(state.expandTools);
   });
 

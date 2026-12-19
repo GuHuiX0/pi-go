@@ -34,6 +34,17 @@ export function initInspector(close, reset) {
   sheet.onkeydown = (event) => event.stopPropagation();
   sheet.onclick = (event) => { if (event.target === sheet) close(); };
   narrow.addEventListener('change', () => showPanel(!panel.hidden));
+  // Tabs follow focus: arrows, Home and End select the neighbouring view.
+  tabs.onkeydown = (event) => {
+    const list = [...tabs.children];
+    const i = list.indexOf(document.activeElement);
+    const n = list.length;
+    const next = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[event.key];
+    if (i < 0 || next == null) return;
+    event.preventDefault();
+    list[next].focus();
+    list[next].click();
+  };
 }
 
 function element(parent, tag, text, cls = '') {
@@ -152,7 +163,12 @@ export function tickInspector(now) {
 function renderBody(it) {
   stream = null;
   body.replaceChildren();
-  for (const b of tabs.children) b.setAttribute('aria-pressed', b.textContent === current);
+  for (const b of tabs.children) {
+    const selected = b.textContent === current;
+    b.setAttribute('aria-selected', selected);
+    b.tabIndex = selected ? 0 : -1;
+    if (selected) body.setAttribute('aria-labelledby', b.id);
+  }
   if (current === 'Event') {
     // Exclude output bodies and image URLs. Those are available separately.
     const { toolOutput, bashOutput, toolDiff, imageRefs, text, thought, compactSummary, ...event } = it;
@@ -232,6 +248,9 @@ export async function inspect(rec, resetTab = false) {
   for (const name of names) {
     const b = element(tabs, 'button', name, 'view-tab');
     b.type = 'button';
+    b.id = 'inspectTab' + name;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-controls', 'inspectBody');
     b.onclick = () => { current = name; renderBody(it); };
     if (name === current && focused) b.focus({ preventScroll: true });
   }

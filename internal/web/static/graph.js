@@ -1,4 +1,4 @@
-import { title, phase, duration, detail } from './spans.js';
+import { title, phase, duration, detail, isPathTool } from './spans.js';
 
 const svg = document.getElementById('dag');
 const zoom = document.getElementById('zoomValue');
@@ -49,12 +49,14 @@ function scale(k, x = svg.clientWidth / 2, y = svg.clientHeight / 2) {
   schedule();
 }
 
+function fitted() {
+  return Math.max(0.01, Math.min(1, (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
+}
+
 function control(action) {
   if (!camera) return;
   if (action === 'fit' || action === 'reset') {
-    const k = action === 'reset' ? 1 : Math.max(0.01, Math.min(1,
-      (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
-    Object.assign(camera, { x: 0, y: 20, k });
+    Object.assign(camera, { x: 0, y: 20, k: action === 'reset' ? 1 : fitted(), fit: false });
     schedule();
   } else {
     scale(camera.k * (action === 'in' ? 1.2 : 1 / 1.2));
@@ -64,7 +66,7 @@ function control(action) {
 function updateNode(item) {
   const node = nodes.get(item.span.spanId);
   const status = phase(item);
-  const summary = detail(item).replace(/\s+/g, ' ').trim() || item.span.spanId;
+  const summary = detail(item).replace(/\s+/g, ' ').trim() || status;
   if (node.status === status && node.summary === summary && node.id === item.id) return;
   const label = title(item), elapsed = duration(item);
   Object.assign(node, { status, summary, id: item.id });
@@ -73,7 +75,10 @@ function updateNode(item) {
   node.g.setAttribute('aria-label', [label, summary, status, elapsed].join(', '));
   node.title.textContent = label + ' · ' + summary;
   node.latency.textContent = elapsed;
-  node.caption.textContent = summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
+  // A path shows its file name, elided from the start.
+  const file = isPathTool(item) && item.toolArg?.replace(/ \((offset|limit)=.*\)$/, '').split(/[\\/]/).pop();
+  node.caption.textContent = file ? (file.length > 22 ? '…' + file.slice(-21) : file)
+    : summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
 }
 
 export function drawGraph(items, view) {
@@ -113,6 +118,7 @@ export function drawGraph(items, view) {
       updateNode(item);
     }
   }
+  if (camera.fit && svg.clientWidth) Object.assign(camera, { x: 0, y: 20, k: fitted(), fit: false });
   paint();
 }
 

@@ -4,15 +4,12 @@ const $ = (id) => document.getElementById(id);
 
 export const el = {
   sidebar: $('sidebar'),
-  connDot: $('connDot'),
   btnCollapseSb: $('btnCollapseSb'),
   btnOpenSb: $('btnOpenSb'),
   btnNew: $('btnNew'),
   sbSearch: $('sbSearch'),
   sbSearchClear: $('sbSearchClear'),
   sessionsList: $('sessionsList'),
-  sbCwd: $('sbCwd'),
-  sbUsage: $('sbUsage'),
   topbar: $('topbar'),
   consoleTab: $('consoleTab'),
   tbRepo: $('tbRepo'),
@@ -40,6 +37,7 @@ export const el = {
   jumpBtn: $('jumpBtn'),
   acMenu: $('acMenu'),
   composerCard: $('composerCard'),
+  runStatus: $('runStatus'),
   runBanner: $('runBanner'),
   runBannerMsg: $('runBannerMsg'),
   stopBtn: $('stopBtn'),
@@ -167,6 +165,12 @@ export function fmtTokens(n) {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
   return String(n);
+}
+
+// One elapsed-time format for the run strip and the session list.
+export function fmtElapsed(ms) {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  return secs < 60 ? secs + 's' : Math.floor(secs / 60) + 'm ' + String(secs % 60).padStart(2, '0') + 's';
 }
 
 export function levelName(level) {
