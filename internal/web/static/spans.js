@@ -8,7 +8,10 @@ export function title(item) {
 }
 
 // Model text reads as prose here: drop emphasis, code ticks and block marks.
-const plain = (text) => text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '').slice(0, 120);
+function plain(text) {
+  const sample = text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '');
+  return sample.length > 120 || text.length > 160 ? sample.slice(0, 119).trimEnd() + '…' : sample;
+}
 
 export function detail(item) {
   return item.toolCmd || item.toolArg || item.bashCmd || (item.text && plain(item.text)) || item.stopReason || '';
@@ -18,6 +21,12 @@ export function detail(item) {
 const PATH_TOOLS = new Set(['read', 'edit', 'write']);
 export function isPathTool(item) {
   return item.kind === 'tool' && PATH_TOOLS.has(item.toolName) && !item.toolCmd;
+}
+
+// Keep read ranges in the full description, outside the path that gets elided.
+export function toolPath(item) {
+  const path = item.toolArg || '';
+  return item.toolName === 'read' ? path.replace(/ \((?:offset|limit)=.*\)$/, '') : path;
 }
 
 export function phase(item) {

@@ -7,6 +7,7 @@ import {
   state,
   scoped,
   showToast,
+  syncComposerHint,
 } from './state.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { openImageLightbox } from './modal.js';
@@ -172,7 +173,10 @@ export function addItem(item) {
     return;
   }
   if (state.items.size >= 2 * PAGE_SIZE) trimHistory();
-  if (!state.items.size) el.viewport.classList.remove('empty-mode');
+  if (!state.items.size) {
+    el.viewport.classList.remove('empty-mode');
+    syncComposerHint();
+  }
   const rec = createCard(item);
   state.items.set(item.id, rec);
   el.transcript.appendChild(rec.node);

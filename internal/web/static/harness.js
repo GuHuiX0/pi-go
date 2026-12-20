@@ -1,17 +1,16 @@
-import { el, state, setComposerDraft } from './state.js';
+import { el, state, setComposerDraft, syncComposerHint } from './state.js';
 import { syncPickers } from './pickers.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
 import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
-import { icon, title, detail, duration, phase, endMs, isPathTool } from './spans.js';
+import { icon, title, detail, duration, phase, endMs, isPathTool, toolPath } from './spans.js';
 
 const $ = (id) => document.getElementById(id);
 const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline'), graph = $('graph');
 const sessions = new Map();
-// A fresh camera fits the graph once, never zooming past 100%.
-const camera = () => ({ x: 0, y: 20, k: 1, fit: true });
+const camera = () => ({ x: 0, y: 20, k: 1, fresh: true });
 const initial = () => ({
   tracing: false, inspector: false, mode: '', run: '', selected: null, stable: null,
   errors: false, camera: camera(), scroll: 0,
@@ -63,7 +62,8 @@ function choose(id) {
   if (!item) return;
   rememberSelection(item);
   if (item.span) {
-    if (view.run && item.span.runId !== view.run) view.camera = camera();
+    // A selection made elsewhere should be visible on the next visit to DAG.
+    if (!view.tracing || graph.hidden) view.camera = camera();
     view.run = item.span.runId;
     picker.value = view.run;
   } else view.mode = 'events';
@@ -77,12 +77,12 @@ function setView(tracing, user = true) {
   view.tracing = tracing;
   trace.hidden = !tracing;
   el.viewport.hidden = tracing;
+  syncComposerHint();
   el.consoleTab.setAttribute('aria-pressed', !tracing);
   $('traceTab').setAttribute('aria-pressed', tracing);
   const previous = tracing ? $('traceTab') : el.consoleTab;
   if (document.activeElement === previous) (tracing ? el.consoleTab : $('traceTab')).focus();
   if (tracing) {
-    if (user && innerWidth >= 1024) view.inspector = true;
     renderTrace();
     timeline.scrollTop = view.scroll;
   } else {
@@ -116,7 +116,7 @@ export function restoreWorkspace() {
   setView(view.tracing, false);
 }
 
-function makeRow(it, timed) {
+function makeRow(it, timed, hasTiming) {
   const b = document.createElement('button');
   const status = phase(it);
   const hint = detail(it);
@@ -129,10 +129,14 @@ function makeRow(it, timed) {
   const glyph = status === 'Failed' ? 'error' : it.toolName || it.kind;
   // Paths keep their file name; the start is elided instead.
   const path = isPathTool(it);
+  const excerpt = it.kind === 'assistant' || it.kind === 'user';
+  const summary = path ? toolPath(it) : hint.length > 120 ? hint.slice(0, 119) + '…' : hint;
+  const content = path ? `<bdi dir="ltr">${escHtml(summary)}</bdi>` : escHtml(summary);
   b.innerHTML = `<span class="operation">${icon(glyph)}<strong>${escHtml(title(it))}</strong>
-    <span${path ? ' class="path"><bdi dir="ltr"' : ''}>${escHtml(hint.slice(0, 100))}${path ? '</bdi>' : ''}</span></span>` +
+    <span class="${path ? 'path' : excerpt ? 'excerpt' : ''}">${content}</span></span>` +
     (timed ? '<span class="track"><i></i></span>' : `<span class="row-state">${status}</span>`) +
-    '<span class="latency"></span>';
+    (hasTiming ? '<span class="latency"></span>' : '');
+  if (!hasTiming) return b;
   const label = b.lastElementChild;
   label.textContent = duration(it);
   const mark = { it, label, bar: b.querySelector('.track i') };
@@ -225,10 +229,12 @@ function renderTrace() {
   const events = mode === 'events';
   const dag = mode === 'dag';
   const timed = mode === 'waterfall';
+  // Use the entire loaded window so filtering never changes the columns.
+  const hasTiming = runs.size > 0;
+  trace.querySelector('.trace-controls .segments').hidden = !hasTiming;
+  $('eventsTitle').hidden = hasTiming;
   for (const b of trace.querySelectorAll('[data-mode]')) {
     b.setAttribute('aria-pressed', b.dataset.mode === mode);
-    b.disabled = b.dataset.mode !== 'events' && !runs.size;
-    b.title = b.disabled ? 'Timing unavailable for these events' : '';
   }
   const selectedRun = view.run;
   picker.hidden = events;
@@ -260,6 +266,7 @@ function renderTrace() {
   axis = null;
   timeline.replaceChildren();
   timeline.classList.toggle('timed', timed);
+  timeline.classList.toggle('untimed', !hasTiming);
   timeline.hidden = dag && shown.length > 0;
   graph.hidden = !timeline.hidden;
   if (!shown.length) {
@@ -268,7 +275,7 @@ function renderTrace() {
     empty.textContent = view.errors ? 'No failed events in this view.' : 'Send a prompt or run a shell command to start tracing.';
     timeline.append(empty);
   } else if (dag) {
-    drawGraph(shown, view.camera);
+    drawGraph(shown, view.camera, view.selected);
     graph.querySelectorAll('[data-target]').forEach((node) => {
       const it = state.items.get(node.dataset.target).item;
       if (it.span.endOffsetMs == null) liveRows.push({ it, label: node.querySelector('.latency') });
@@ -278,12 +285,12 @@ function renderTrace() {
     head.className = 'trace-head';
     head.innerHTML = '<span>Operation</span>' +
       (timed ? '<div class="ticks" aria-hidden="true"></div>' : '<span>State</span>') +
-      '<span>Duration</span>';
+      (hasTiming ? '<span>Duration</span>' : '');
     timeline.append(head);
     axis = head.querySelector('.ticks');
     if (axis) axis.run = run;
     const frag = document.createDocumentFragment();
-    for (const it of shown) frag.append(makeRow(it, timed));
+    for (const it of shown) frag.append(makeRow(it, timed, hasTiming));
     timeline.append(frag);
     timeline.scrollTop = scroll;
   }
@@ -318,6 +325,7 @@ export function changed(id) {
 // the user, or a failure. Screen readers follow #life, which stays mounted.
 export function syncStatus() {
   const rs = state.runState;
+  syncComposerHint();
   const life = $('life');
   const phaseName = !state.connected ? 'Offline' : state.stopping ? 'Stopping' :
     rs.running ? 'Running' : rs.outcome || 'Idle';
@@ -391,10 +399,13 @@ export function initHarness() {
     renderTrace();
     inspect(null);
   };
-  $('errorsOnly').onclick = () => { view.errors = !view.errors; renderTrace(); };
+  $('errorsOnly').onclick = () => {
+    view.errors = !view.errors;
+    view.camera = camera();
+    renderTrace();
+  };
   $('past').onclick = () => loadRange({ start: Math.max(0, state.start - 120) });
   $('future').onclick = () => loadRange({ start: state.start + state.items.size });
-  $('heroCwd').onclick = () => $('chooseCwd').click();
   $('proceed').onclick = () => {
     if (el.composer.value.trim()) el.composer.focus();
     else setComposerDraft('continue');

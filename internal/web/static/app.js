@@ -115,11 +115,6 @@ function applyRunState(rs) {
   document.body.classList.toggle('is-running', busy);
 
   syncStatus();
-  el.composer.placeholder = busy
-    ? (state.runState.runningPrompt
-      ? 'Steer this run…'
-      : 'Queue a follow-up…')
-    : 'Ask anything, / for commands, @ for files…';
   el.runBannerMsg.title = state.runState.queuedPreview || '';
   syncRunTimer();
   updateSendBtn();

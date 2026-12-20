@@ -83,7 +83,7 @@
   margin: 14px 0 16px;
 }
 .fields dt { color: var(--text-muted); font: 400 12px/18px var(--sans); }
-.fields dd { margin: 0; font: 400 12px/18px var(--mono); text-align: right; overflow-wrap: anywhere; }
+.fields dd { margin: 0; font: var(--font-data); text-align: right; overflow-wrap: anywhere; }
 :is(dd, .trace-row) [data-phase="Failed"], [data-phase="Failed"] :is(.row-state, .h-icon), dd[data-phase="Failed"] { color: var(--red); }
 [data-phase="Tool call"] :is(.row-state, .h-icon), dd[data-phase="Tool call"] { color: var(--tool); }
 [data-phase="Running"] :is(.row-state, .h-icon), dd[data-phase="Running"] { color: var(--green); }
@@ -110,7 +110,7 @@
 .inspect-pre {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -150,7 +150,7 @@
 .token-usage .session-stats { margin-top: 12px; }
 .token-usage dt:first-child, #totalTokens { color: var(--text); font-weight: 600; }
 .session-paths { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
-.session-paths h3 { color: var(--text-muted); font: 500 13px/20px var(--sans); }
+.session-paths h3 { color: var(--text-muted); font: var(--font-control); }
 .path-row { display: flex; align-items: start; gap: 6px; margin: 4px -8px 0 0; }
 .path-value {
   flex: 1;
@@ -171,7 +171,7 @@
 }
 .path-value > span + span { color: var(--text-muted); font: 400 13px/18px var(--sans); }
 .path-value:hover > span:first-child { text-decoration: underline; text-underline-offset: 3px; }
-.path-full { font: 400 14px/20px var(--sans); overflow-wrap: anywhere; }
+.path-full { font: var(--font-label); overflow-wrap: anywhere; }
 .path-value[aria-expanded="true"] > span, .path-value[aria-expanded="false"] .path-full { display: none; }
 .copy-path { width: 32px; height: 32px; margin-top: -6px; color: var(--text-muted); }
 .copy-path svg { width: 16px; height: 16px; }
@@ -184,32 +184,8 @@
 #trace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .trace-controls, .trace-range { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 24px; }
 .trace-controls { min-height: 52px; padding-block: 10px; flex-wrap: wrap; }
-.segments, .graph-controls {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--sidebar-bg);
-}
-:is(.segments, .graph-controls) button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 26px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: var(--text-secondary);
-  font: 500 13px/20px var(--sans);
-  transition: color var(--ease), background var(--ease);
-}
-.segments button:disabled { opacity: .5; }
-.segments button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--lift), 0 0 0 1px var(--border); }
-.segments button:enabled:hover, .graph-controls button:hover { color: var(--text); }
-.graph-controls output { min-width: 44px; color: var(--text-muted); font: 400 12px/16px var(--mono); text-align: center; }
+#eventsTitle { margin: 0; font: 600 16px/22px var(--sans); }
+#zoomValue { min-width: 54px; font: var(--font-caption); }
 #runPicker {
   min-width: 0;
   height: 30px;
@@ -219,7 +195,7 @@
   border-radius: var(--r);
   background: var(--bg);
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
 }
 #runPicker[hidden] + #errorsOnly { margin-left: auto; }
 #errorsOnly { border: 1px solid var(--border); }
@@ -229,7 +205,7 @@
   min-height: 36px;
   border-block: 1px solid var(--border);
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
 }
 #timeline { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .trace-empty { padding: 20px 24px; color: var(--text-muted); font-size: 13px; }
@@ -251,6 +227,8 @@
   scroll-margin-top: 36px;
 }
 .timed :is(.trace-head, .trace-row) { grid-template-columns: minmax(148px, 33%) 1fr 74px; }
+.untimed :is(.trace-head, .trace-row) { grid-template-columns: minmax(0, 1fr) 88px; }
+.untimed .row-state { text-align: right; }
 .trace-head {
   position: sticky;
   top: 0;
@@ -270,7 +248,9 @@
 .operation strong { flex: none; max-width: 50%; color: var(--text); font: 600 13px/20px var(--sans); }
 .operation :is(strong, span) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .operation :is(.h-icon, span) { color: var(--text-muted); }
-.operation span, .latency { font: 400 12px/18px var(--mono); }
+.operation span, .latency { font: var(--font-data); }
+.operation .excerpt { font: 400 13px/20px var(--sans); color: var(--text-secondary); }
+[data-theme="light"] .trace-row[aria-pressed="true"] .operation span { color: var(--text-secondary); }
 /* Paths lose their start, keeping the file name. */
 .operation span.path { direction: rtl; text-align: left; }
 /* The axis: one label per gridline, set after each gridline. The gridlines
@@ -314,6 +294,18 @@
 #dag [data-phase="Running"] .op { fill: var(--green); }
 #dag [data-phase="Failed"] .op { fill: var(--red); }
 #dag [data-phase="Failed"] rect { stroke: color-mix(in srgb, var(--red) 55%, var(--border-strong)); }
+#graphDetail {
+  position: absolute;
+  inset: auto 194px 12px 12px;
+  font: var(--font-data);
+  overflow-wrap: anywhere;
+  max-height: 35%;
+  overflow: auto;
+  border-radius: var(--r-sm);
+  padding: 6px 10px;
+  background: var(--surface);
+  box-shadow: var(--lift);
+}
 .graph-controls { position: absolute; right: 12px; bottom: 12px; box-shadow: var(--lift); }
 @container stage (max-width: 760px) {
   .trace-controls, .trace-range, .trace-head, .trace-row { gap: 10px; padding-inline: 14px; }
@@ -321,7 +313,7 @@
 }
 @container stage (max-width: 526px) {
   .trace-controls { gap: 6px; }
-  .segments button { padding-inline: 8px; }
+  .trace-controls .segments button { padding-inline: 8px; }
   #runPicker { order: 2; width: 100%; }
   #errorsOnly { margin-left: auto; }
   .operation { gap: 6px; }

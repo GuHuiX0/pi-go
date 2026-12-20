@@ -89,8 +89,8 @@ go build -o pi.exe ./cmd/pi
 ### Agent Harness
 
 - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
-- **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
-- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
+- **Trace** lists the events in the loaded history window. For history without timing data, Trace shows Events and omits the empty Duration column. When timings are present, Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
+- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. The graph opens at 100% on the selected or first operation. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit the graph or click the zoom percentage to restore 100%. Selection follows you back to Console.
 - **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
 - **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
@@ -98,7 +98,7 @@ go build -o pi.exe ./cmd/pi
 ### WebUI Shortcuts & Security
 
 - Open the model or thinking menu in the composer to change the active configuration. Use the arrow keys to navigate, Enter to choose and Escape to dismiss. **Custom model ID…** accepts a Gemini or fine-tuned model ID.
-- Select the folder in the top bar or on the new session screen to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+- On a new desktop session, select the path below the composer to browse folders on the machine running pi. During a conversation, use the folder in the top bar. Starting a session there keeps existing sessions in their original directories.
 - The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
 - Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
@@ -111,7 +111,7 @@ go build -o pi.exe ./cmd/pi
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
+- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
@@ -141,6 +141,7 @@ The CLI returns a nonzero exit code for browser errors, timeouts, incomplete ren
 ## WebUI checks
 
 - Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
+- With Playwright and Chromium, run `node --test scripts/desktop.test.cjs` against the standalone preview to check desktop typography, the folder picker and Trace. Set `CHROMIUM_PATH` to use a system browser.
 - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.
 
 ## GitIngest snapshot and recovery

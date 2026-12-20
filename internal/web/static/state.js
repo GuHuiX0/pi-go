@@ -246,6 +246,18 @@ export function autoSizeComposer() {
   el.composer.style.height = Math.min(220, Math.max(46, el.composer.scrollHeight)) + 'px';
 }
 
+const desktopHero = matchMedia('(min-width: 1024px) and (min-height: 521px)');
+desktopHero.addEventListener('change', syncComposerHint);
+
+export function syncComposerHint() {
+  const hero = desktopHero.matches && !el.viewport.hidden && el.viewport.classList.contains('empty-mode');
+  $('chooseCwd').hidden = hero;
+  const { running, runningPrompt } = state.runState;
+  el.composer.placeholder = running
+    ? (runningPrompt ? 'Steer this run…' : 'Queue a follow-up…')
+    : hero ? 'Ask anything…' : 'Ask anything, / for commands, @ for files…';
+}
+
 export function updateSendBtn() {
   const hasContent = Boolean(el.composer.value.trim() || state.pendingImages.length);
   el.sendBtn.disabled = !hasContent || !state.connected || state.stopping || !state.stats || state.switching || state.submitting || state.serverStopped;

@@ -81,6 +81,7 @@ export function initDirectoryPicker() {
 
   initDialog(dialog);
   trigger.onclick = open;
+  document.getElementById('heroCwd').onclick = open;
   up.onclick = () => browse(listing.parent);
   folders.onclick = (e) => {
     const row = e.target.closest('button');

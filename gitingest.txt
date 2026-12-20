@@ -105,6 +105,7 @@ Directory structure:
     │   │   ├── dbg.js
     │   │   ├── index.html
     │   │   └── server.cjs
+    │   ├── desktop.test.cjs
     │   ├── generate_gitingest.py
     │   ├── highlight.test.mjs
     │   ├── markdown.test.mjs
@@ -117,7 +118,7 @@ Directory structure:
     ├── go.mod
     └── go.sum
 
-pi-go snapshot v1 sha256: 06c8aaca1e032ef8b461133aa02098c79be1dfebb300205d162e11c9c42aa86c
+pi-go snapshot v1 sha256: e82e91908682cb8b49b6bfa455a5665f6cc8557a5ab0065668684f0e0da3b441
 {"base64": ["internal/web/static/geist-mono.woff2", "internal/web/static/newsreader.woff2", "internal/web/static/source-sans-3.woff2", "internal/web/static/stix-two-math.woff2"], "executable": ["dbg"]}
 
 ================================================
@@ -226,8 +227,8 @@ go build -o pi.exe ./cmd/pi
 ### Agent Harness
 
 - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
-- **Trace** lists the events in the loaded history window. Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
-- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit. Selection follows you back to Console.
+- **Trace** lists the events in the loaded history window. For history without timing data, Trace shows Events and omits the empty Duration column. When timings are present, Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
+- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. The graph opens at 100% on the selected or first operation. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit the graph or click the zoom percentage to restore 100%. Selection follows you back to Console.
 - **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
 - **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
@@ -235,7 +236,7 @@ go build -o pi.exe ./cmd/pi
 ### WebUI Shortcuts & Security
 
 - Open the model or thinking menu in the composer to change the active configuration. Use the arrow keys to navigate, Enter to choose and Escape to dismiss. **Custom model ID…** accepts a Gemini or fine-tuned model ID.
-- Select the folder in the top bar or on the new session screen to browse directories on the machine running pi. Starting a session there keeps existing sessions in their original directories.
+- On a new desktop session, select the path below the composer to browse folders on the machine running pi. During a conversation, use the folder in the top bar. Starting a session there keeps existing sessions in their original directories.
 - The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
 - Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
 - Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
@@ -248,7 +249,7 @@ go build -o pi.exe ./cmd/pi
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
+- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
@@ -278,6 +279,7 @@ The CLI returns a nonzero exit code for browser errors, timeouts, incomplete ren
 ## WebUI checks
 
 - Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
+- With Playwright and Chromium, run `node --test scripts/desktop.test.cjs` against the standalone preview to check desktop typography, the folder picker and Trace. Set `CHROMIUM_PATH` to use a system browser.
 - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.
 
 ## GitIngest snapshot and recovery
@@ -19460,6 +19462,11 @@ FILE: internal/web/static/app.css
   --sans: 'Source Sans 3', system-ui, sans-serif;
   --serif: Newsreader, Georgia, serif;
   --mono: 'Geist Mono', ui-monospace, monospace;
+  --font-control: 500 13px/20px var(--sans);
+  --font-caption: 400 12px/16px var(--mono);
+  --font-data: 400 12px/18px var(--mono);
+  --font-label: 400 14px/20px var(--sans);
+  --font-code: 400 13px/20px var(--mono);
   --surface-elevated: var(--surface-hover);
   --code-bg: var(--sidebar-bg);
   --row: rgb(var(--ink) / 7%);
@@ -19490,8 +19497,6 @@ html, body {
   font: 400 14px/1.5 var(--sans);
   font-kerning: normal;
   font-variant-numeric: tabular-nums;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
 }
 button, select, textarea, input { font: inherit; color: inherit; }
@@ -19559,7 +19564,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-:is(.quiet, .view-tab, .inspect-item) {
+:is(.quiet, .view-tab, .inspect-item), .segments > button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -19568,7 +19573,7 @@ button, select, textarea, input { font: inherit; color: inherit; }
   color: var(--text-muted);
   border: 0;
   background: none;
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
   white-space: nowrap;
   transition: color var(--ease), background var(--ease);
 }
@@ -19744,7 +19749,7 @@ button.sess-title, button.search-group-head {
   min-width: 0;
   overflow: hidden;
   color: var(--text);
-  font: 400 14px/20px var(--sans);
+  font: var(--font-label);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -19848,7 +19853,7 @@ button.sess-title, button.search-group-head {
   height: 36px;
   gap: 10px;
   padding: 0 10px;
-  font: 400 14px/20px var(--sans);
+  font: var(--font-label);
 }
 .sb-foot svg { width: 18px; height: 18px; color: var(--text-muted); }
 .rail { display: none; }
@@ -19874,7 +19879,7 @@ header.topbar {
   padding: 0 4px;
 }
 .crumb { color: var(--text-muted); opacity: .7; }
-.tb-title:has(.tb-sess[hidden]) .crumb { display: none; }
+.tb-title:has(.tb-sess[hidden]) .crumb, #chooseCwd[hidden] + .crumb { display: none; }
 .tb-title .cwd-btn { max-width: min(50%, 360px); }
 .tb-title:has(.tb-sess[hidden]) .cwd-btn { max-width: 100%; }
 .tb-repo {
@@ -19935,28 +19940,30 @@ header.topbar {
 }
 .cwd-btn:hover, #cwdFolders button:hover { background: var(--surface-hover); }
 /* Segmented view switch: the current view is always marked. */
-.view-switch {
+.segments {
   display: flex;
+  align-items: center;
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--r);
   background: var(--sidebar-bg);
 }
-.view-switch .view-tab {
-  height: 28px;
+.segments > button {
+  min-height: 26px;
   padding: 0 10px;
   border-radius: var(--r-sm);
   color: var(--text-secondary);
 }
-.view-switch .view-tab:hover { color: var(--text); }
-.view-switch .view-tab[aria-pressed="true"] {
+.view-switch .view-tab { height: 28px; }
+.segments > button:enabled:hover { color: var(--text); }
+.segments > button[aria-pressed="true"] {
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--lift), 0 0 0 1px var(--border);
 }
 .view-tab:focus-visible { outline-offset: -2px; }
-#inspectToggle { height: 34px; padding: 0 10px; font-size: 14px; }
+#inspectToggle { height: 34px; padding: 0 10px; }
 
 /* Popover menus */
 .menu, .ac-menu, .picker-menu {
@@ -19987,7 +19994,7 @@ header.topbar {
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--text);
-  font: 400 14px/20px var(--sans);
+  font: var(--font-label);
   text-align: start;
 }
 .menu > button:is(:hover, :focus-visible) { background: var(--surface-hover); }
@@ -20069,7 +20076,7 @@ header.topbar {
 .find-count {
   padding: 0 4px;
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
   white-space: nowrap;
 }
 .find-bar .icon-btn { width: 32px; height: 32px; }
@@ -20084,7 +20091,7 @@ header.topbar {
   border-bottom: 1px solid var(--border);
   background: var(--surface-elevated);
   color: var(--text-secondary);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
 }
 .conn-banner.show { display: flex; }
 .conn-banner.err { color: var(--red); }
@@ -20155,7 +20162,7 @@ header.topbar {
   justify-content: center;
   gap: 14px;
   font: 450 clamp(26px, 5.5cqi, 38px)/1.2 var(--serif);
-  letter-spacing: -.032em;
+  letter-spacing: -.02em;
   text-align: center;
   text-wrap: balance;
 }
@@ -20183,7 +20190,7 @@ header.topbar {
     max-height: min(240px, 100% - 8px);
   }
 }
-#heroCwd { display: none; max-width: 100%; color: var(--text-muted); font: 400 12px/18px var(--mono); }
+#heroCwd { display: none; max-width: 100%; color: var(--text-muted); font: var(--font-data); }
 .empty-mode:not([hidden]) + .composer-dock #heroCwd {
   display: inline-flex;
   align-self: start;
@@ -20342,6 +20349,26 @@ body.is-running .card-actions { display: none; }
 .speaker :is(.card-act-btn, .inspect-item) svg { width: 16px; height: 16px; }
 .speaker .inspect-item span { display: none; }
 .msg-user .speaker .inspect-item { margin-left: 0; }
+/* Keep prompt actions inside the hover region. Image galleries and
+   narrow panes retain the stacked layout. */
+@media (hover: hover) and (pointer: fine) {
+  @container stage (min-width: 680px) {
+    .msg-user:has(> .user-text):not(:has(.img-thumbs)) {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      max-width: 100%;
+      margin-bottom: 0;
+    }
+    .msg-user .user-text { min-width: 0; }
+    .msg-user:has(> .user-text):not(:has(.img-thumbs)) .speaker {
+      order: -1;
+      flex: none;
+      width: 118px; /* Four 28px controls and three 2px gaps. */
+      margin-top: 8px;
+    }
+  }
+}
 /* Captions lead; actions follow on hover or focus. */
 .tool-request .speaker::before {
   content: attr(data-caption);
@@ -20384,7 +20411,7 @@ details.thought > summary, .card-compact summary {
   gap: 6px;
   min-height: 24px;
   color: var(--text-muted);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
 }
 details.thought > summary:hover, .card-compact summary:hover { color: var(--text-secondary); }
 .chev { display: inline-flex; flex: none; color: var(--text-muted); transition: transform var(--ease); }
@@ -20406,15 +20433,21 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .md-blocks > :last-child, .md-tail > :last-child { margin-bottom: 0; }
 .md-blocks:not(:empty) + .md-tail:not(:empty) { margin-top: 12px; }
 .md p { margin: 0 0 12px; }
+.md-blocks p { text-wrap: pretty; }
+/* The local faces have weights but no italic cut. */
+.md em { font-style: normal; font-weight: 500; }
+.md strong em { font-weight: 600; }
 .md :is(h1, h2, h3, h4) {
-  margin: 22px 0 8px;
+  margin: 24px 0 8px;
   font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: -.015em;
+  letter-spacing: -.01em;
 }
-.md h1 { font-size: 1.3em; }
-.md h2 { font-size: 1.16em; }
-.md h3 { font-size: 1.06em; }
+.md h1 { font-size: 24px; line-height: 32px; }
+.md h2 { font-size: 22px; line-height: 28px; }
+.md h3 { font-size: 20px; line-height: 26px; }
+.md h4 { font-size: 18px; line-height: 24px; }
+.md-blocks > :is(h1, h2, h3, h4):first-child,
+.md-blocks:empty + .md-tail > :is(h1, h2, h3, h4):first-child { margin-top: 0; }
 .md :is(ul, ol) { margin: 6px 0 12px; padding-left: 22px; }
 .md :is(ul, ol) :is(ul, ol) { margin: 2px 0 4px; padding-left: 20px; }
 .md li { margin: 4px 0; padding-left: 2px; }
@@ -20432,20 +20465,20 @@ details[open] > summary .chev { transform: rotate(90deg); }
 }
 .md a:hover { text-decoration-thickness: 2px; }
 .md code.inline {
-  padding: .1em .32em;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
   background: var(--user-bg);
   color: var(--link);
-  font: 400 .78em/1 var(--mono);
+  font: 400 14px/1.2 var(--mono);
 }
+.md table code.inline, .user-text.md code.inline { font-size: 13px; }
 .table-wrap {
   margin: 12px 0;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--r);
 }
-.md table { width: 100%; border-collapse: collapse; font: 400 14px/20px var(--sans); }
+.md table { width: 100%; border-collapse: collapse; font: var(--font-label); }
 .md :is(th, td) { padding: 8px 12px; border-bottom: 1px solid var(--border); text-align: left; }
 .md th { background: var(--code-bg); color: var(--text); font-weight: 600; }
 .md tr:last-child td { border-bottom: none; }
@@ -20469,7 +20502,7 @@ details[open] > summary .chev { transform: rotate(90deg); }
   border-bottom: 1px solid var(--border);
   background: rgb(var(--ink) / 3%);
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
 }
 .code-wrap:has(pre[hidden]) .code-head { border-bottom: 0; }
 .code-fold {
@@ -20510,10 +20543,10 @@ details[open] > summary .chev { transform: rotate(90deg); }
   margin: 0;
   padding: 12px 16px;
   overflow: auto;
-  font: 400 13px/20px var(--mono);
+  font: var(--font-code);
 }
 .code-wrap code { font: inherit; }
-.hljs-comment, .hljs-quote { color: var(--text-secondary); font-style: italic; }
+.hljs-comment, .hljs-quote { color: var(--text-secondary); }
 .hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag .hljs-name, .hljs-operator { color: var(--text); }
 .hljs-title, .hljs-attr, .hljs-type, .hljs-built_in, .hljs-selector-class,
 .hljs-selector-id, .hljs-property, .hljs-section { color: var(--link); }
@@ -20621,13 +20654,13 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   padding: 4px 6px 4px 16px;
   border-bottom: 1px solid var(--border);
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
 }
 .cmd-pre, .box-pre {
   margin: 0;
   padding: 10px 16px;
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -20637,7 +20670,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   padding: 6px 16px 8px;
   border-top: 1px solid var(--border);
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
   overflow-wrap: anywhere;
 }
 
@@ -20648,7 +20681,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   container: diff / inline-size;
   padding: 4px 0;
   overflow-x: auto;
-  font: 400 12px/20px var(--mono);
+  font: var(--font-code);
 }
 .diff-pre > :not(.diff-more-btn) { width: max-content; min-width: 100%; }
 .diff-file {
@@ -20681,6 +20714,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   user-select: none;
 }
 .diff-ln { padding-right: 8px; color: var(--text-muted); text-align: right; }
+[data-theme="light"] :is(.diff-add, .diff-del) > .diff-ln { color: var(--text-secondary); }
 .diff-ln:first-child { left: 0; }
 .diff-ln + .diff-ln { left: var(--ln); }
 .diff-sign { left: calc(2 * var(--ln)); color: var(--text-muted); text-align: center; }
@@ -20720,7 +20754,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   min-width: 0;
   overflow: hidden;
   color: var(--text-secondary);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -20761,7 +20795,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border-radius: var(--r);
   background: var(--surface);
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -20822,7 +20856,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border: 1px solid var(--border-strong);
   border-radius: var(--r-xl);
   background: var(--surface);
-  box-shadow: var(--lift), 0 8px 24px -14px rgb(0 0 0 / 24%);
+  box-shadow: var(--lift);
   transition: border-color var(--ease);
 }
 .composer-card:focus-within { border-color: var(--focus); }
@@ -20839,7 +20873,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border-bottom: 1px solid var(--border);
   background: rgb(var(--ink) / 3%);
   color: var(--text-secondary);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
 }
 .run-banner { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
 .run-dot {
@@ -20865,7 +20899,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border-radius: var(--r);
   background: var(--surface);
   color: var(--text);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
 }
 .stop-pill { padding-right: 6px; }
 .stop-pill:enabled:hover { border-color: var(--red); color: var(--red); }
@@ -20890,7 +20924,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border-radius: var(--r-sm);
   background: var(--surface-elevated);
   color: var(--text-secondary);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
 }
 .img-chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 4px; }
 .img-chip button {
@@ -20936,7 +20970,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
 .cb-right { flex: none; }
 #attachBtn { margin-right: auto; }
 #attachBtn svg { width: 20px; height: 20px; }
-#shellMode { margin-right: 6px; color: var(--text-muted); font: 400 12px/16px var(--mono); }
+#shellMode { margin-right: 6px; color: var(--text-muted); font: var(--font-caption); }
 .picker-trigger {
   min-width: 0;
   height: 32px;
@@ -21002,7 +21036,7 @@ details:is(.box-card, .ro-group) > summary:hover { background: var(--surface-hov
   border: none;
   border-radius: var(--r-sm);
   background: transparent;
-  font: 400 14px/20px var(--sans);
+  font: var(--font-label);
   text-align: start;
 }
 .picker-menu button:is(:enabled:hover, :focus-visible) { background: var(--surface-hover); }
@@ -21066,7 +21100,7 @@ body.is-running .send-circle { padding: 0 10px; background: var(--primary); colo
   gap: 12px;
   padding: 8px 10px;
   border-radius: var(--r-sm);
-  font: 400 13px/20px var(--mono);
+  font: var(--font-code);
   cursor: pointer;
 }
 .ac-item:hover { background: var(--surface-elevated); }
@@ -21075,7 +21109,7 @@ body.is-running .send-circle { padding: 0 10px; background: var(--primary); colo
 .ac-desc {
   overflow: hidden;
   color: var(--text-secondary);
-  font: 400 14px/20px var(--sans);
+  font: var(--font-label);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -21110,7 +21144,7 @@ dialog::backdrop { background: var(--scrim); }
 }
 .modal-title { margin: 0; font: 500 22px/28px var(--serif); letter-spacing: -.02em; }
 .modal-body { margin: 6px 0 0; color: var(--text-secondary); font: 400 15px/22px var(--sans); text-wrap: pretty; }
-.modal-warn { display: flex; gap: 8px; margin-top: 16px; color: var(--text-secondary); font: 400 14px/20px var(--sans); }
+.modal-warn { display: flex; gap: 8px; margin-top: 16px; color: var(--text-secondary); font: var(--font-label); }
 .modal-warn svg { margin-top: 2px; color: var(--amber); }
 .modal-field { display: block; margin-top: 18px; font: 600 14px/20px var(--sans); }
 .modal-field + .modal-body { margin-top: 10px; color: var(--text-muted); font-size: 14px; }
@@ -21178,7 +21212,7 @@ dialog::backdrop { background: var(--scrim); }
   border-radius: var(--r-sm);
   background: var(--bg);
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
   text-align: center;
 }
 
@@ -21284,7 +21318,7 @@ dialog::backdrop { background: var(--scrim); }
   max-width: 100%;
   overflow: hidden;
   color: #e5e7eb;
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
   text-align: center;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -21306,7 +21340,7 @@ dialog::backdrop { background: var(--scrim); }
   background: var(--surface-elevated);
   box-shadow: var(--menu-shadow);
   color: var(--text);
-  font: 500 13px/20px var(--sans);
+  font: var(--font-control);
   overflow-wrap: anywhere;
   opacity: 0;
   pointer-events: none;
@@ -21590,11 +21624,6 @@ function applyRunState(rs) {
   document.body.classList.toggle('is-running', busy);
 
   syncStatus();
-  el.composer.placeholder = busy
-    ? (state.runState.runningPrompt
-      ? 'Steer this run…'
-      : 'Queue a follow-up…')
-    : 'Ask anything, / for commands, @ for files…';
   el.runBannerMsg.title = state.runState.queuedPreview || '';
   syncRunTimer();
   updateSendBtn();
@@ -23587,6 +23616,7 @@ export function initDirectoryPicker() {
 
   initDialog(dialog);
   trigger.onclick = open;
+  document.getElementById('heroCwd').onclick = open;
   up.onclick = () => browse(listing.parent);
   folders.onclick = (e) => {
     const row = e.target.closest('button');
@@ -23975,10 +24005,11 @@ export function initFind() {
 ================================================
 FILE: internal/web/static/graph.js
 ================================================
-import { title, phase, duration, detail, isPathTool } from './spans.js';
+import { title, phase, duration, detail, isPathTool, toolPath } from './spans.js';
 
 const svg = document.getElementById('dag');
 const zoom = document.getElementById('zoomValue');
+const caption = document.getElementById('graphDetail');
 const NS = 'http://www.w3.org/2000/svg';
 const W = 184, H = 50, X = W + 20, Y = H + 32;
 let camera, plane, bounds, dragging, spaceDown = false, frame = 0;
@@ -24030,10 +24061,19 @@ function fitted() {
   return Math.max(0.01, Math.min(1, (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
 }
 
+// Open at reading size. Only an explicit Fit should shrink the labels.
+function resetZoom(selected) {
+  const node = [...nodes.values()].find((n) => n.id === selected) || nodes.values().next().value;
+  if (!node) return;
+  const y = Math.min(20, (svg.clientHeight - H - 48) / 2 - node.y);
+  Object.assign(camera, { x: -node.x, y, k: 1, fresh: false });
+}
+
 function control(action) {
   if (!camera) return;
   if (action === 'fit' || action === 'reset') {
-    Object.assign(camera, { x: 0, y: 20, k: action === 'reset' ? 1 : fitted(), fit: false });
+    if (action === 'reset') resetZoom(svg.querySelector('[aria-pressed="true"]')?.dataset.target);
+    else Object.assign(camera, { x: 0, y: 20, k: fitted(), fresh: false });
     schedule();
   } else {
     scale(camera.k * (action === 'in' ? 1.2 : 1 / 1.2));
@@ -24053,20 +24093,27 @@ function updateNode(item) {
   node.title.textContent = label + ' · ' + summary;
   node.latency.textContent = elapsed;
   // A path shows its file name, elided from the start.
-  const file = isPathTool(item) && item.toolArg?.replace(/ \((offset|limit)=.*\)$/, '').split(/[\\/]/).pop();
+  const file = isPathTool(item) && toolPath(item).split(/[\\/]/).pop();
   node.caption.textContent = file ? (file.length > 22 ? '…' + file.slice(-21) : file)
     : summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
 }
 
-export function drawGraph(items, view) {
+export function drawGraph(items, view, selected) {
   camera = view;
+  // The unpinned "Latest" choice can move to a new run while Trace is open.
+  if (camera.run !== items[0].span.runId) {
+    camera.run = items[0].span.runId;
+    camera.fresh = true;
+  }
   // The scheduler never changes the predecessors of an existing span.
   // Keep geometry, DOM focus and pointer capture across status updates.
   if (nodes.size === items.length && items.every((item) => nodes.has(item.span.spanId))) {
     items.forEach(updateNode);
+    if (camera.fresh) resetZoom(selected);
     paint();
     return;
   }
+  caption.hidden = true;
   nodes.clear();
   const rows = positions(items);
   bounds = { width: Math.max(...rows.map((row) => row.length)) * X - 20, height: rows.length * Y - 32 };
@@ -24088,14 +24135,14 @@ export function drawGraph(items, view) {
       shape('rect', g, { x: .5, y: .5, width: W - 1, height: H - 1, rx: 5, 'vector-effect': 'non-scaling-stroke' });
       shape('text', g, { x: 12, y: 20, class: 'op' }, title(item).slice(0, 13));
       nodes.set(item.span.spanId, {
-        g, title: tooltip,
+        g, x, y, title: tooltip,
         latency: shape('text', g, { x: W - 12, y: 20, 'text-anchor': 'end', class: 'latency' }),
         caption: shape('text', g, { x: 12, y: 38 }),
       });
       updateNode(item);
     }
   }
-  if (camera.fit && svg.clientWidth) Object.assign(camera, { x: 0, y: 20, k: fitted(), fit: false });
+  if (camera.fresh) resetZoom(selected);
   paint();
 }
 
@@ -24141,10 +24188,17 @@ export function initGraph() {
       control(e.key === '0' ? 'fit' : e.key === '-' ? 'out' : 'in');
     }
   });
+  // SVG titles supply hover text. Keep keyboard details outside the zoomed plane.
+  svg.addEventListener('focusout', () => { caption.hidden = true; });
   svg.addEventListener('focusin', (e) => {
     if (e.target === svg || !camera) return;
+    if (e.target.matches(':focus-visible')) {
+      caption.textContent = e.target.getAttribute('aria-label');
+      caption.hidden = false;
+    }
     const node = e.target.getBoundingClientRect(), rect = svg.getBoundingClientRect();
-    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > rect.bottom - 48) {
+    const bottom = rect.bottom - Math.max(48, caption.offsetHeight + 16);
+    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > bottom) {
       camera.x += rect.x + rect.width / 2 - node.x - node.width / 2;
       camera.y += rect.y + rect.height / 2 - node.y - node.height / 2;
       schedule();
@@ -24240,7 +24294,7 @@ FILE: internal/web/static/harness.css
   margin: 14px 0 16px;
 }
 .fields dt { color: var(--text-muted); font: 400 12px/18px var(--sans); }
-.fields dd { margin: 0; font: 400 12px/18px var(--mono); text-align: right; overflow-wrap: anywhere; }
+.fields dd { margin: 0; font: var(--font-data); text-align: right; overflow-wrap: anywhere; }
 :is(dd, .trace-row) [data-phase="Failed"], [data-phase="Failed"] :is(.row-state, .h-icon), dd[data-phase="Failed"] { color: var(--red); }
 [data-phase="Tool call"] :is(.row-state, .h-icon), dd[data-phase="Tool call"] { color: var(--tool); }
 [data-phase="Running"] :is(.row-state, .h-icon), dd[data-phase="Running"] { color: var(--green); }
@@ -24267,7 +24321,7 @@ FILE: internal/web/static/harness.css
 .inspect-pre {
   margin: 0;
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -24307,7 +24361,7 @@ FILE: internal/web/static/harness.css
 .token-usage .session-stats { margin-top: 12px; }
 .token-usage dt:first-child, #totalTokens { color: var(--text); font-weight: 600; }
 .session-paths { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
-.session-paths h3 { color: var(--text-muted); font: 500 13px/20px var(--sans); }
+.session-paths h3 { color: var(--text-muted); font: var(--font-control); }
 .path-row { display: flex; align-items: start; gap: 6px; margin: 4px -8px 0 0; }
 .path-value {
   flex: 1;
@@ -24328,7 +24382,7 @@ FILE: internal/web/static/harness.css
 }
 .path-value > span + span { color: var(--text-muted); font: 400 13px/18px var(--sans); }
 .path-value:hover > span:first-child { text-decoration: underline; text-underline-offset: 3px; }
-.path-full { font: 400 14px/20px var(--sans); overflow-wrap: anywhere; }
+.path-full { font: var(--font-label); overflow-wrap: anywhere; }
 .path-value[aria-expanded="true"] > span, .path-value[aria-expanded="false"] .path-full { display: none; }
 .copy-path { width: 32px; height: 32px; margin-top: -6px; color: var(--text-muted); }
 .copy-path svg { width: 16px; height: 16px; }
@@ -24341,32 +24395,8 @@ FILE: internal/web/static/harness.css
 #trace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .trace-controls, .trace-range { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 24px; }
 .trace-controls { min-height: 52px; padding-block: 10px; flex-wrap: wrap; }
-.segments, .graph-controls {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--sidebar-bg);
-}
-:is(.segments, .graph-controls) button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 26px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: var(--text-secondary);
-  font: 500 13px/20px var(--sans);
-  transition: color var(--ease), background var(--ease);
-}
-.segments button:disabled { opacity: .5; }
-.segments button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--lift), 0 0 0 1px var(--border); }
-.segments button:enabled:hover, .graph-controls button:hover { color: var(--text); }
-.graph-controls output { min-width: 44px; color: var(--text-muted); font: 400 12px/16px var(--mono); text-align: center; }
+#eventsTitle { margin: 0; font: 600 16px/22px var(--sans); }
+#zoomValue { min-width: 54px; font: var(--font-caption); }
 #runPicker {
   min-width: 0;
   height: 30px;
@@ -24376,7 +24406,7 @@ FILE: internal/web/static/harness.css
   border-radius: var(--r);
   background: var(--bg);
   color: var(--text-secondary);
-  font: 400 12px/18px var(--mono);
+  font: var(--font-data);
 }
 #runPicker[hidden] + #errorsOnly { margin-left: auto; }
 #errorsOnly { border: 1px solid var(--border); }
@@ -24386,7 +24416,7 @@ FILE: internal/web/static/harness.css
   min-height: 36px;
   border-block: 1px solid var(--border);
   color: var(--text-muted);
-  font: 400 12px/16px var(--mono);
+  font: var(--font-caption);
 }
 #timeline { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .trace-empty { padding: 20px 24px; color: var(--text-muted); font-size: 13px; }
@@ -24408,6 +24438,8 @@ FILE: internal/web/static/harness.css
   scroll-margin-top: 36px;
 }
 .timed :is(.trace-head, .trace-row) { grid-template-columns: minmax(148px, 33%) 1fr 74px; }
+.untimed :is(.trace-head, .trace-row) { grid-template-columns: minmax(0, 1fr) 88px; }
+.untimed .row-state { text-align: right; }
 .trace-head {
   position: sticky;
   top: 0;
@@ -24427,7 +24459,9 @@ FILE: internal/web/static/harness.css
 .operation strong { flex: none; max-width: 50%; color: var(--text); font: 600 13px/20px var(--sans); }
 .operation :is(strong, span) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .operation :is(.h-icon, span) { color: var(--text-muted); }
-.operation span, .latency { font: 400 12px/18px var(--mono); }
+.operation span, .latency { font: var(--font-data); }
+.operation .excerpt { font: 400 13px/20px var(--sans); color: var(--text-secondary); }
+[data-theme="light"] .trace-row[aria-pressed="true"] .operation span { color: var(--text-secondary); }
 /* Paths lose their start, keeping the file name. */
 .operation span.path { direction: rtl; text-align: left; }
 /* The axis: one label per gridline, set after each gridline. The gridlines
@@ -24471,6 +24505,18 @@ FILE: internal/web/static/harness.css
 #dag [data-phase="Running"] .op { fill: var(--green); }
 #dag [data-phase="Failed"] .op { fill: var(--red); }
 #dag [data-phase="Failed"] rect { stroke: color-mix(in srgb, var(--red) 55%, var(--border-strong)); }
+#graphDetail {
+  position: absolute;
+  inset: auto 194px 12px 12px;
+  font: var(--font-data);
+  overflow-wrap: anywhere;
+  max-height: 35%;
+  overflow: auto;
+  border-radius: var(--r-sm);
+  padding: 6px 10px;
+  background: var(--surface);
+  box-shadow: var(--lift);
+}
 .graph-controls { position: absolute; right: 12px; bottom: 12px; box-shadow: var(--lift); }
 @container stage (max-width: 760px) {
   .trace-controls, .trace-range, .trace-head, .trace-row { gap: 10px; padding-inline: 14px; }
@@ -24478,7 +24524,7 @@ FILE: internal/web/static/harness.css
 }
 @container stage (max-width: 526px) {
   .trace-controls { gap: 6px; }
-  .segments button { padding-inline: 8px; }
+  .trace-controls .segments button { padding-inline: 8px; }
   #runPicker { order: 2; width: 100%; }
   #errorsOnly { margin-left: auto; }
   .operation { gap: 6px; }
@@ -24494,20 +24540,19 @@ FILE: internal/web/static/harness.css
 ================================================
 FILE: internal/web/static/harness.js
 ================================================
-import { el, state, setComposerDraft } from './state.js';
+import { el, state, setComposerDraft, syncComposerHint } from './state.js';
 import { syncPickers } from './pickers.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
 import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
-import { icon, title, detail, duration, phase, endMs, isPathTool } from './spans.js';
+import { icon, title, detail, duration, phase, endMs, isPathTool, toolPath } from './spans.js';
 
 const $ = (id) => document.getElementById(id);
 const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline'), graph = $('graph');
 const sessions = new Map();
-// A fresh camera fits the graph once, never zooming past 100%.
-const camera = () => ({ x: 0, y: 20, k: 1, fit: true });
+const camera = () => ({ x: 0, y: 20, k: 1, fresh: true });
 const initial = () => ({
   tracing: false, inspector: false, mode: '', run: '', selected: null, stable: null,
   errors: false, camera: camera(), scroll: 0,
@@ -24559,7 +24604,8 @@ function choose(id) {
   if (!item) return;
   rememberSelection(item);
   if (item.span) {
-    if (view.run && item.span.runId !== view.run) view.camera = camera();
+    // A selection made elsewhere should be visible on the next visit to DAG.
+    if (!view.tracing || graph.hidden) view.camera = camera();
     view.run = item.span.runId;
     picker.value = view.run;
   } else view.mode = 'events';
@@ -24573,12 +24619,12 @@ function setView(tracing, user = true) {
   view.tracing = tracing;
   trace.hidden = !tracing;
   el.viewport.hidden = tracing;
+  syncComposerHint();
   el.consoleTab.setAttribute('aria-pressed', !tracing);
   $('traceTab').setAttribute('aria-pressed', tracing);
   const previous = tracing ? $('traceTab') : el.consoleTab;
   if (document.activeElement === previous) (tracing ? el.consoleTab : $('traceTab')).focus();
   if (tracing) {
-    if (user && innerWidth >= 1024) view.inspector = true;
     renderTrace();
     timeline.scrollTop = view.scroll;
   } else {
@@ -24612,7 +24658,7 @@ export function restoreWorkspace() {
   setView(view.tracing, false);
 }
 
-function makeRow(it, timed) {
+function makeRow(it, timed, hasTiming) {
   const b = document.createElement('button');
   const status = phase(it);
   const hint = detail(it);
@@ -24625,10 +24671,14 @@ function makeRow(it, timed) {
   const glyph = status === 'Failed' ? 'error' : it.toolName || it.kind;
   // Paths keep their file name; the start is elided instead.
   const path = isPathTool(it);
+  const excerpt = it.kind === 'assistant' || it.kind === 'user';
+  const summary = path ? toolPath(it) : hint.length > 120 ? hint.slice(0, 119) + '…' : hint;
+  const content = path ? `<bdi dir="ltr">${escHtml(summary)}</bdi>` : escHtml(summary);
   b.innerHTML = `<span class="operation">${icon(glyph)}<strong>${escHtml(title(it))}</strong>
-    <span${path ? ' class="path"><bdi dir="ltr"' : ''}>${escHtml(hint.slice(0, 100))}${path ? '</bdi>' : ''}</span></span>` +
+    <span class="${path ? 'path' : excerpt ? 'excerpt' : ''}">${content}</span></span>` +
     (timed ? '<span class="track"><i></i></span>' : `<span class="row-state">${status}</span>`) +
-    '<span class="latency"></span>';
+    (hasTiming ? '<span class="latency"></span>' : '');
+  if (!hasTiming) return b;
   const label = b.lastElementChild;
   label.textContent = duration(it);
   const mark = { it, label, bar: b.querySelector('.track i') };
@@ -24721,10 +24771,12 @@ function renderTrace() {
   const events = mode === 'events';
   const dag = mode === 'dag';
   const timed = mode === 'waterfall';
+  // Use the entire loaded window so filtering never changes the columns.
+  const hasTiming = runs.size > 0;
+  trace.querySelector('.trace-controls .segments').hidden = !hasTiming;
+  $('eventsTitle').hidden = hasTiming;
   for (const b of trace.querySelectorAll('[data-mode]')) {
     b.setAttribute('aria-pressed', b.dataset.mode === mode);
-    b.disabled = b.dataset.mode !== 'events' && !runs.size;
-    b.title = b.disabled ? 'Timing unavailable for these events' : '';
   }
   const selectedRun = view.run;
   picker.hidden = events;
@@ -24756,6 +24808,7 @@ function renderTrace() {
   axis = null;
   timeline.replaceChildren();
   timeline.classList.toggle('timed', timed);
+  timeline.classList.toggle('untimed', !hasTiming);
   timeline.hidden = dag && shown.length > 0;
   graph.hidden = !timeline.hidden;
   if (!shown.length) {
@@ -24764,7 +24817,7 @@ function renderTrace() {
     empty.textContent = view.errors ? 'No failed events in this view.' : 'Send a prompt or run a shell command to start tracing.';
     timeline.append(empty);
   } else if (dag) {
-    drawGraph(shown, view.camera);
+    drawGraph(shown, view.camera, view.selected);
     graph.querySelectorAll('[data-target]').forEach((node) => {
       const it = state.items.get(node.dataset.target).item;
       if (it.span.endOffsetMs == null) liveRows.push({ it, label: node.querySelector('.latency') });
@@ -24774,12 +24827,12 @@ function renderTrace() {
     head.className = 'trace-head';
     head.innerHTML = '<span>Operation</span>' +
       (timed ? '<div class="ticks" aria-hidden="true"></div>' : '<span>State</span>') +
-      '<span>Duration</span>';
+      (hasTiming ? '<span>Duration</span>' : '');
     timeline.append(head);
     axis = head.querySelector('.ticks');
     if (axis) axis.run = run;
     const frag = document.createDocumentFragment();
-    for (const it of shown) frag.append(makeRow(it, timed));
+    for (const it of shown) frag.append(makeRow(it, timed, hasTiming));
     timeline.append(frag);
     timeline.scrollTop = scroll;
   }
@@ -24814,6 +24867,7 @@ export function changed(id) {
 // the user, or a failure. Screen readers follow #life, which stays mounted.
 export function syncStatus() {
   const rs = state.runState;
+  syncComposerHint();
   const life = $('life');
   const phaseName = !state.connected ? 'Offline' : state.stopping ? 'Stopping' :
     rs.running ? 'Running' : rs.outcome || 'Idle';
@@ -24887,10 +24941,13 @@ export function initHarness() {
     renderTrace();
     inspect(null);
   };
-  $('errorsOnly').onclick = () => { view.errors = !view.errors; renderTrace(); };
+  $('errorsOnly').onclick = () => {
+    view.errors = !view.errors;
+    view.camera = camera();
+    renderTrace();
+  };
   $('past').onclick = () => loadRange({ start: Math.max(0, state.start - 120) });
   $('future').onclick = () => loadRange({ start: state.start + state.items.size });
-  $('heroCwd').onclick = () => $('chooseCwd').click();
   $('proceed').onclick = () => {
     if (el.composer.value.trim()) el.composer.focus();
     else setComposerDraft('continue');
@@ -24985,7 +25042,7 @@ FILE: internal/web/static/index.html
       </div>
 
       <div class="tb-right">
-        <div class="view-switch" role="group" aria-label="View">
+        <div class="view-switch segments" role="group" aria-label="View">
           <button type="button" class="view-tab" id="consoleTab" aria-pressed="true" aria-controls="viewport" title="Console">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m10 0h6"/></svg><span>Console</span>
           </button>
@@ -25041,6 +25098,7 @@ FILE: internal/web/static/index.html
         <span id="life" class="sr-only" role="status">Idle</span>
         <section id="trace" aria-label="Execution trace" hidden>
           <div class="trace-controls">
+            <h2 id="eventsTitle" hidden>Events</h2>
             <div class="segments" role="group" aria-label="Trace view">
               <button type="button" data-mode="events">Events</button>
               <button type="button" data-mode="waterfall">Waterfall</button>
@@ -25057,7 +25115,8 @@ FILE: internal/web/static/index.html
           <div id="timeline" aria-label="Trace events"></div>
           <div id="graph" hidden>
             <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
-            <div class="graph-controls" role="group" aria-label="Graph zoom">
+            <div id="graphDetail" aria-hidden="true" hidden></div>
+            <div class="graph-controls segments" role="group" aria-label="Graph zoom">
               <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
               <button type="button" data-zoom="reset" title="Reset zoom" id="zoomValue">100%</button>
               <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
@@ -25152,7 +25211,7 @@ FILE: internal/web/static/index.html
             </div>
           </div>
         </div>
-        <button type="button" id="heroCwd" class="quiet" aria-label="Select working directory">
+        <button type="button" id="heroCwd" class="quiet" aria-label="Select working directory" aria-haspopup="dialog">
           <svg viewBox="0 0 24 24"><path d="M3 6V5h6l3 3h9v11H3Z"/><path d="M3 10h18"/></svg>
           <span></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </button>
@@ -27121,7 +27180,10 @@ export function title(item) {
 }
 
 // Model text reads as prose here: drop emphasis, code ticks and block marks.
-const plain = (text) => text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '').slice(0, 120);
+function plain(text) {
+  const sample = text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '');
+  return sample.length > 120 || text.length > 160 ? sample.slice(0, 119).trimEnd() + '…' : sample;
+}
 
 export function detail(item) {
   return item.toolCmd || item.toolArg || item.bashCmd || (item.text && plain(item.text)) || item.stopReason || '';
@@ -27131,6 +27193,12 @@ export function detail(item) {
 const PATH_TOOLS = new Set(['read', 'edit', 'write']);
 export function isPathTool(item) {
   return item.kind === 'tool' && PATH_TOOLS.has(item.toolName) && !item.toolCmd;
+}
+
+// Keep read ranges in the full description, outside the path that gets elided.
+export function toolPath(item) {
+  const path = item.toolArg || '';
+  return item.toolName === 'read' ? path.replace(/ \((?:offset|limit)=.*\)$/, '') : path;
 }
 
 export function phase(item) {
@@ -27424,6 +27492,18 @@ export function autoSizeComposer() {
   el.composer.style.height = Math.min(220, Math.max(46, el.composer.scrollHeight)) + 'px';
 }
 
+const desktopHero = matchMedia('(min-width: 1024px) and (min-height: 521px)');
+desktopHero.addEventListener('change', syncComposerHint);
+
+export function syncComposerHint() {
+  const hero = desktopHero.matches && !el.viewport.hidden && el.viewport.classList.contains('empty-mode');
+  $('chooseCwd').hidden = hero;
+  const { running, runningPrompt } = state.runState;
+  el.composer.placeholder = running
+    ? (runningPrompt ? 'Steer this run…' : 'Queue a follow-up…')
+    : hero ? 'Ask anything…' : 'Ask anything, / for commands, @ for files…';
+}
+
 export function updateSendBtn() {
   const hasContent = Boolean(el.composer.value.trim() || state.pendingImages.length);
   el.sendBtn.disabled = !hasContent || !state.connected || state.stopping || !state.stats || state.switching || state.submitting || state.serverStopped;
@@ -27460,6 +27540,7 @@ import {
   state,
   scoped,
   showToast,
+  syncComposerHint,
 } from './state.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { openImageLightbox } from './modal.js';
@@ -27625,7 +27706,10 @@ export function addItem(item) {
     return;
   }
   if (state.items.size >= 2 * PAGE_SIZE) trimHistory();
-  if (!state.items.size) el.viewport.classList.remove('empty-mode');
+  if (!state.items.size) {
+    el.viewport.classList.remove('empty-mode');
+    syncComposerHint();
+  }
   const rec = createCard(item);
   state.items.set(item.id, rec);
   el.transcript.appendChild(rec.node);
@@ -28944,6 +29028,125 @@ exports.start = function start() {
   });
   return server.listen(0, '127.0.0.1');
 };
+
+================================================
+FILE: scripts/desktop.test.cjs
+================================================
+// Run with node --test scripts/desktop.test.cjs using Playwright and Chromium.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { chromium } = require('playwright');
+const { start } = require('./dbg/server.cjs');
+
+test('desktop console and trace', async (t) => {
+  const server = start();
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const page = await browser.newPage({
+    viewport: { width: 1366, height: 870 }, reducedMotion: 'reduce', colorScheme: 'light',
+  });
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.goto('http://127.0.0.1:' + server.address().port);
+  await page.waitForSelector('.msg-assistant .md');
+  await page.waitForSelector('.sess-row');
+
+  await t.test('a blank session keeps both marks and one visible workspace picker', async () => {
+    await page.click('#btnNew');
+    await page.waitForSelector('.empty-mode .hero');
+    assert.ok(await page.locator('.sb-top svg').first().isVisible());
+    assert.ok(await page.locator('.hero .brand').isVisible());
+    assert.equal(await page.getAttribute('#composer', 'placeholder'), 'Ask anything…');
+    assert.ok(await page.locator('#chooseCwd').isHidden());
+    await page.click('#heroCwd');
+    await page.waitForSelector('#cwdFolders button');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'heroCwd');
+    await page.click('#traceTab');
+    assert.ok(await page.locator('#chooseCwd').isVisible());
+    assert.match(await page.getAttribute('#composer', 'placeholder'), /commands/);
+    await page.click('#consoleTab');
+    await page.click('[data-session=welcome] .sess-title');
+    await page.waitForSelector('.msg-assistant .md');
+  });
+
+  // Exercise the same rendering path as a loaded history window, without a model.
+  const mount = (items) => page.evaluate(async (items) => {
+    const { mountRange } = await import('/static/transcript.js');
+    const { restoreWorkspace } = await import('/static/harness.js');
+    mountRange(items, 0, items.length);
+    restoreWorkspace();
+    await document.fonts.ready;
+  }, items);
+  const prompt = { kind: 'user', id: 'p', entryId: 'p', text: 'Review the files.' };
+  await t.test('code stays colored and readable in prose and tables', async () => {
+    await mount([prompt, { kind: 'assistant', id: 'a', entryId: 'a',
+      text: '### Files\n\nCheck `a.go` and [docs](https://example.org).\n\n| Source |\n| --- |\n| `a.go` |' }]);
+    for (const theme of ['light', 'dark']) {
+      const result = await page.evaluate(async (theme) => {
+        (await import('/static/state.js')).applyTheme(theme);
+        const css = (s) => getComputedStyle(document.querySelector('.md ' + s));
+        const rect = (s) => document.querySelector('.msg-user ' + s).getBoundingClientRect();
+        return [css('h3').fontSize, css('p code').fontSize, css('td code').fontSize,
+          css('td code').color === css('a').color, css('td code').color !== css('td').color,
+          css('td code').backgroundColor !== 'rgba(0, 0, 0, 0)',
+          rect('.speaker').right <= rect('.user-text').left];
+      }, theme);
+      assert.deepEqual(result, ['20px', '14px', '13px', true, true, true, true]);
+    }
+  });
+
+  await t.test('timing controls follow the window, selection opens Inspector', async () => {
+    await page.click('#traceTab');
+    assert.ok(await page.locator('#inspector').isHidden());
+    assert.ok(await page.locator('#eventsTitle').isVisible());
+    assert.equal(await page.locator('#timeline .latency').count(), 0);
+    assert.ok(await page.locator('[data-mode=dag]').isHidden());
+    const path = 'example/'.repeat(18) + 'SessionInspector.tsx';
+    const reads = Array.from({ length: 12 }, (_, i) => ({
+      kind: 'tool', id: 't' + i, toolName: 'read', toolDone: true,
+      toolArg: i === 10 ? path + ' (offset=9, limit=4)' : 'source' + i + '.go',
+      span: { spanId: 's' + i, runId: 'run', status: 'done', startOffsetMs: i * 10,
+        endOffsetMs: i * 10 + 8, dependsOn: i ? ['s' + (i - 1)] : [] },
+    }));
+    await mount([prompt, ...reads]);
+    await page.click('[data-mode=events]');
+    assert.equal(await page.locator('#timeline .latency').count(), 13);
+    assert.equal(await page.locator('#timeline .latency').first().textContent(), '—');
+    await page.click('[data-mode=waterfall]');
+    const row = page.locator('.trace-row[data-target=t10]');
+    assert.equal(await row.locator('bdi').textContent(), path);
+    assert.match(await row.getAttribute('title'), /offset=9, limit=4/);
+    await row.click();
+    assert.ok(await page.locator('#inspector').isVisible());
+    await page.click('[data-mode=dag]');
+    assert.equal(await page.textContent('#zoomValue'), '100%');
+    const selected = page.locator('#dag [aria-pressed=true]');
+    const graph = await page.locator('#dag').boundingBox();
+    const box = await selected.boundingBox();
+    assert.ok(box.y >= graph.y && box.y + box.height <= graph.y + graph.height);
+    await page.click('[data-zoom=fit]');
+    await page.waitForFunction(() => parseInt(document.getElementById('zoomValue').textContent) < 100);
+    await selected.press('ArrowUp');
+    await page.waitForSelector('#graphDetail');
+    assert.match(await page.textContent('#graphDetail'), /source9\.go/);
+    await page.click('#zoomValue');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '100%');
+    await page.click('[data-mode=events]');
+    await page.locator('.trace-row[data-target=t0]').click();
+    await page.click('[data-mode=dag]');
+    const first = await selected.boundingBox();
+    assert.ok(first.y >= graph.y && first.y + first.height <= graph.y + graph.height);
+    await page.click('#closeInspector');
+    await page.click('#consoleTab');
+    await page.click('#traceTab');
+    assert.ok(await page.locator('#inspector').isHidden());
+  });
+  assert.deepEqual(errors, []);
+});
 
 ================================================
 FILE: scripts/generate_gitingest.py

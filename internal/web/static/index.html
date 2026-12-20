@@ -74,7 +74,7 @@
       </div>
 
       <div class="tb-right">
-        <div class="view-switch" role="group" aria-label="View">
+        <div class="view-switch segments" role="group" aria-label="View">
           <button type="button" class="view-tab" id="consoleTab" aria-pressed="true" aria-controls="viewport" title="Console">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m10 0h6"/></svg><span>Console</span>
           </button>
@@ -130,6 +130,7 @@
         <span id="life" class="sr-only" role="status">Idle</span>
         <section id="trace" aria-label="Execution trace" hidden>
           <div class="trace-controls">
+            <h2 id="eventsTitle" hidden>Events</h2>
             <div class="segments" role="group" aria-label="Trace view">
               <button type="button" data-mode="events">Events</button>
               <button type="button" data-mode="waterfall">Waterfall</button>
@@ -146,7 +147,8 @@
           <div id="timeline" aria-label="Trace events"></div>
           <div id="graph" hidden>
             <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
-            <div class="graph-controls" role="group" aria-label="Graph zoom">
+            <div id="graphDetail" aria-hidden="true" hidden></div>
+            <div class="graph-controls segments" role="group" aria-label="Graph zoom">
               <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
               <button type="button" data-zoom="reset" title="Reset zoom" id="zoomValue">100%</button>
               <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
@@ -241,7 +243,7 @@
             </div>
           </div>
         </div>
-        <button type="button" id="heroCwd" class="quiet" aria-label="Select working directory">
+        <button type="button" id="heroCwd" class="quiet" aria-label="Select working directory" aria-haspopup="dialog">
           <svg viewBox="0 0 24 24"><path d="M3 6V5h6l3 3h9v11H3Z"/><path d="M3 10h18"/></svg>
           <span></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
         </button>

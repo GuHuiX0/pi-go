@@ -1,7 +1,8 @@
-import { title, phase, duration, detail, isPathTool } from './spans.js';
+import { title, phase, duration, detail, isPathTool, toolPath } from './spans.js';
 
 const svg = document.getElementById('dag');
 const zoom = document.getElementById('zoomValue');
+const caption = document.getElementById('graphDetail');
 const NS = 'http://www.w3.org/2000/svg';
 const W = 184, H = 50, X = W + 20, Y = H + 32;
 let camera, plane, bounds, dragging, spaceDown = false, frame = 0;
@@ -53,10 +54,19 @@ function fitted() {
   return Math.max(0.01, Math.min(1, (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
 }
 
+// Open at reading size. Only an explicit Fit should shrink the labels.
+function resetZoom(selected) {
+  const node = [...nodes.values()].find((n) => n.id === selected) || nodes.values().next().value;
+  if (!node) return;
+  const y = Math.min(20, (svg.clientHeight - H - 48) / 2 - node.y);
+  Object.assign(camera, { x: -node.x, y, k: 1, fresh: false });
+}
+
 function control(action) {
   if (!camera) return;
   if (action === 'fit' || action === 'reset') {
-    Object.assign(camera, { x: 0, y: 20, k: action === 'reset' ? 1 : fitted(), fit: false });
+    if (action === 'reset') resetZoom(svg.querySelector('[aria-pressed="true"]')?.dataset.target);
+    else Object.assign(camera, { x: 0, y: 20, k: fitted(), fresh: false });
     schedule();
   } else {
     scale(camera.k * (action === 'in' ? 1.2 : 1 / 1.2));
@@ -76,20 +86,27 @@ function updateNode(item) {
   node.title.textContent = label + ' · ' + summary;
   node.latency.textContent = elapsed;
   // A path shows its file name, elided from the start.
-  const file = isPathTool(item) && item.toolArg?.replace(/ \((offset|limit)=.*\)$/, '').split(/[\\/]/).pop();
+  const file = isPathTool(item) && toolPath(item).split(/[\\/]/).pop();
   node.caption.textContent = file ? (file.length > 22 ? '…' + file.slice(-21) : file)
     : summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
 }
 
-export function drawGraph(items, view) {
+export function drawGraph(items, view, selected) {
   camera = view;
+  // The unpinned "Latest" choice can move to a new run while Trace is open.
+  if (camera.run !== items[0].span.runId) {
+    camera.run = items[0].span.runId;
+    camera.fresh = true;
+  }
   // The scheduler never changes the predecessors of an existing span.
   // Keep geometry, DOM focus and pointer capture across status updates.
   if (nodes.size === items.length && items.every((item) => nodes.has(item.span.spanId))) {
     items.forEach(updateNode);
+    if (camera.fresh) resetZoom(selected);
     paint();
     return;
   }
+  caption.hidden = true;
   nodes.clear();
   const rows = positions(items);
   bounds = { width: Math.max(...rows.map((row) => row.length)) * X - 20, height: rows.length * Y - 32 };
@@ -111,14 +128,14 @@ export function drawGraph(items, view) {
       shape('rect', g, { x: .5, y: .5, width: W - 1, height: H - 1, rx: 5, 'vector-effect': 'non-scaling-stroke' });
       shape('text', g, { x: 12, y: 20, class: 'op' }, title(item).slice(0, 13));
       nodes.set(item.span.spanId, {
-        g, title: tooltip,
+        g, x, y, title: tooltip,
         latency: shape('text', g, { x: W - 12, y: 20, 'text-anchor': 'end', class: 'latency' }),
         caption: shape('text', g, { x: 12, y: 38 }),
       });
       updateNode(item);
     }
   }
-  if (camera.fit && svg.clientWidth) Object.assign(camera, { x: 0, y: 20, k: fitted(), fit: false });
+  if (camera.fresh) resetZoom(selected);
   paint();
 }
 
@@ -164,10 +181,17 @@ export function initGraph() {
       control(e.key === '0' ? 'fit' : e.key === '-' ? 'out' : 'in');
     }
   });
+  // SVG titles supply hover text. Keep keyboard details outside the zoomed plane.
+  svg.addEventListener('focusout', () => { caption.hidden = true; });
   svg.addEventListener('focusin', (e) => {
     if (e.target === svg || !camera) return;
+    if (e.target.matches(':focus-visible')) {
+      caption.textContent = e.target.getAttribute('aria-label');
+      caption.hidden = false;
+    }
     const node = e.target.getBoundingClientRect(), rect = svg.getBoundingClientRect();
-    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > rect.bottom - 48) {
+    const bottom = rect.bottom - Math.max(48, caption.offsetHeight + 16);
+    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > bottom) {
       camera.x += rect.x + rect.width / 2 - node.x - node.width / 2;
       camera.y += rect.y + rect.height / 2 - node.y - node.height / 2;
       schedule();
