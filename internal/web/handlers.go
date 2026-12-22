@@ -369,6 +369,7 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
 	s.mu.Lock()
 	s.historyGen++
 	s.transcript = next
+	s.outcome = ""
 	s.hub.signal()
 	s.activeMetaID = metaID
 	s.activeMeta = meta
@@ -448,9 +449,39 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
 }
 
+func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.rt.Store().History())
+}
+
+func (s *Server) handleSelectLeaf(w http.ResponseWriter, r *http.Request) {
+	// Empty strings identify the root. Omitted IDs must never move the cursor.
+	var req struct {
+		EntryID *string `json:"entryId"`
+		FromID  *string `json:"fromId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.EntryID == nil || req.FromID == nil {
+		writeJSONError(w, http.StatusBadRequest, "entryId and fromId are required")
+		return
+	}
+	code, err := s.runExclusiveSessionOp("cannot switch paths while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+		if err := s.rt.SelectLeaf(*req.EntryID, *req.FromID); err != nil {
+			return http.StatusConflict, nil, err
+		}
+		return http.StatusOK, []sessionOpFollowup{
+			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
+		}, nil
+	})
+	if err != nil {
+		writeJSONError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 type turnCutRequest struct {
-	EntryID string `json:"entryId"`
-	Mode    string `json:"mode"` // "before" or "after"
+	FromID  *string `json:"fromId"`
+	EntryID string  `json:"entryId"`
+	Mode    string  `json:"mode"` // "before" or "after"
 }
 
 func parseCutMode(raw string) (session.CutMode, error) {
@@ -482,6 +513,8 @@ func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"fromId":         res.FromID,
+		"leafId":         res.LeafID,
 		"removedEntries": res.RemovedEntries,
 		"hadSideEffects": res.HadSideEffects,
 		"restoredText":   res.RestoredText,
@@ -503,6 +536,10 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 
 	var res session.RewindResult
 	code, opErr := s.runExclusiveSessionOp("cannot rewind while a run or switch is active", func() (int, []sessionOpFollowup, error) {
+		// Other runs and session changes are excluded until the snapshot is queued.
+		if req.FromID != nil && *req.FromID != s.rt.Store().LeafID() {
+			return http.StatusConflict, nil, errors.New("conversation changed, preview the rewind again")
+		}
 		var rewindErr error
 		res, rewindErr = s.rt.RewindTo(req.EntryID, mode)
 		if rewindErr != nil {
@@ -512,9 +549,9 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
 		}
 		if res.RemovedEntries > 0 {
-			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
+			msg := "Rewound. The previous path is available in History."
 			if res.HadSideEffects {
-				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
+				msg = "Rewound. File changes remain on disk. Resume the previous path in History."
 			}
 			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
 		}
@@ -527,6 +564,8 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
+		"fromId":         res.FromID,
+		"leafId":         res.LeafID,
 		"removedEntries": res.RemovedEntries,
 		"hadSideEffects": res.HadSideEffects,
 		"restoredText":   res.RestoredText,

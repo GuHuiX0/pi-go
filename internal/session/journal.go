@@ -228,8 +228,10 @@ func Open(path string) (*Store, error) {
 		switch e.Type {
 		case EntryHeader:
 			s.id, s.cwd, s.parentID, s.branchFromID, s.createdAt = e.ID, e.CWD, e.ParentID, e.BranchFromID, e.Timestamp
-		case EntryContent, EntryConfig, EntryCompaction, EntryBash:
-			s.entries = append(s.entries, e)
+		case EntryContent, EntryConfig, EntryCompaction, EntryBash, EntryLeaf:
+			if err := s.tree.replay(e); err != nil {
+				return nil, fmt.Errorf("%s at byte %d: %w", path, offset, err)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported record at byte %d", offset)
 		}
@@ -247,7 +249,7 @@ func Open(path string) (*Store, error) {
 	if s.id == "" {
 		return nil, errors.New("missing session header")
 	}
-	s.recomputeStatsLocked()
+	s.rebuildPathLocked()
 	return s, s.refreshDisk()
 }
 

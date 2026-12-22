@@ -1010,6 +1010,13 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 		t.Fatalf("unexpected rewind preview: code=%d body=%+v", code, prev)
 	}
 
+	if prev["fromId"] != entries[3].ID || prev["leafId"] != entries[1].ID {
+		t.Fatalf("missing preview boundary: %+v", prev)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u2ID, "fromId": entries[1].ID}); code != http.StatusConflict || rt.Store().LeafID() != entries[3].ID {
+		t.Fatalf("stale preview status: %d", code)
+	}
+
 	// 2. Branch before turn 2 creates a child session with parentId=origID and leaves orig untouched.
 	code, br := doJSON(http.MethodPost, "/api/turns/branch", map[string]any{"entryId": u2ID, "mode": "before"})
 	if code != http.StatusOK || br["restoredText"] != "second prompt" || br["oldSessionId"] != origID {
@@ -1024,6 +1031,26 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 	code, rw := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u1ID, "mode": "before"})
 	if code != http.StatusOK || rw["restoredText"] != "first prompt" || len(rt.Store().Entries()) != 0 {
 		t.Fatalf("unexpected rewind response: code=%d body=%+v entries=%d", code, rw, len(rt.Store().Entries()))
+	}
+
+	// History still includes the old branch tip after rewinding to the root.
+	code, tree := doJSON(http.MethodGet, "/api/turns/tree", nil)
+	if code != http.StatusOK || tree["leafId"] != "" || len(tree["nodes"].([]any)) != 2 {
+		t.Fatalf("unexpected tree response: %d %+v", code, tree)
+	}
+	selectTip := map[string]any{"fromId": "", "entryId": entries[1].ID}
+	if code, _ := doJSON(http.MethodPost, "/api/turns/select", map[string]any{}); code != http.StatusBadRequest {
+		t.Fatalf("missing target status: %d", code)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/turns/select", selectTip); code != http.StatusOK ||
+		rt.Store().ID() != branchID || len(rt.Store().Entries()) != 2 {
+		t.Fatalf("select tip status: %d", code)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/turns/select", selectTip); code != http.StatusConflict {
+		t.Fatalf("stale selection status: %d", code)
+	}
+	if turn.Load() != 2 {
+		t.Fatal("restoring the previous path unexpectedly ran the model")
 	}
 
 	// 4. Rename & pin original session via PATCH /api/sessions/{id}.

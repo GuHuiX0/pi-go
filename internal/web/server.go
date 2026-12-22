@@ -236,6 +236,8 @@ func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub 
 	mux.HandleFunc("POST /api/sessions/switch", s.withAPIAuth(s.handleSwitchSession))
 	mux.HandleFunc("PATCH /api/sessions/{id}", s.withAPIAuth(s.handlePatchSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.withAPIAuth(s.handleDeleteSession))
+	mux.HandleFunc("GET /api/turns/tree", s.withAPIAuth(s.handleTree))
+	mux.HandleFunc("POST /api/turns/select", s.withAPIAuth(s.handleSelectLeaf))
 	mux.HandleFunc("POST /api/turns/rewind/preview", s.withAPIAuth(s.handleRewindPreview))
 	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
 	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))

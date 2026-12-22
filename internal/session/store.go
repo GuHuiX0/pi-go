@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	SessionVersion    = 2
+	SessionVersion    = 3
 	maxJSONLLineBytes = 32 * 1024 * 1024 // 32MB max per session line
 )
 
@@ -28,6 +28,7 @@ type EntryType string
 
 const (
 	EntryHeader     EntryType = "session"
+	EntryLeaf       EntryType = "leaf"
 	EntryContent    EntryType = "content"
 	EntryBash       EntryType = "bash"
 	EntryCompaction EntryType = "compaction"
@@ -101,24 +102,25 @@ type Span struct {
 
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
-	Spans        []Span            `json:"spans,omitempty"`
-	Type         EntryType         `json:"type"`
-	Version      int               `json:"version,omitempty"`
-	ID           string            `json:"id"`
-	CWD          string            `json:"cwd,omitempty"`
-	ParentID     string            `json:"parent_id,omitempty"`
-	BranchFromID string            `json:"branch_from_id,omitempty"`
-	Timestamp    time.Time         `json:"timestamp"`
-	Content      *genai.Content    `json:"content,omitempty"`
-	Model        string            `json:"model,omitempty"`
-	StopReason   string            `json:"stop_reason,omitempty"`
-	Usage        *llm.Usage        `json:"usage,omitempty"`
-	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
-	ToolMeta     map[string]string `json:"tool_meta,omitempty"`
-	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
-	Bash         *BashRecord       `json:"bash,omitempty"`
-	Compaction   *CompactionRecord `json:"compaction,omitempty"`
-	Config       *ConfigRecord     `json:"config,omitempty"`
+	Spans         []Span            `json:"spans,omitempty"`
+	Type          EntryType         `json:"type"`
+	Version       int               `json:"version,omitempty"`
+	ID            string            `json:"id"`
+	CWD           string            `json:"cwd,omitempty"`
+	ParentID      string            `json:"parent_id,omitempty"`       // parent session (header only)
+	ParentEntryID string            `json:"parent_entry_id,omitempty"` // previous node, or target of a leaf marker
+	BranchFromID  string            `json:"branch_from_id,omitempty"`
+	Timestamp     time.Time         `json:"timestamp"`
+	Content       *genai.Content    `json:"content,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	StopReason    string            `json:"stop_reason,omitempty"`
+	Usage         *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs     map[string]string `json:"tool_diffs,omitempty"`
+	ToolMeta      map[string]string `json:"tool_meta,omitempty"`
+	BlobRefs      map[int]BlobRef   `json:"blob_refs,omitempty"`
+	Bash          *BashRecord       `json:"bash,omitempty"`
+	Compaction    *CompactionRecord `json:"compaction,omitempty"`
+	Config        *ConfigRecord     `json:"config,omitempty"`
 }
 
 // SessionSummary provides metadata for listing, searching, and managing saved sessions.
@@ -160,7 +162,9 @@ const (
 
 // RewindResult reports the outcome of rewinding a session to an earlier entry.
 type RewindResult struct {
-	RemovedEntries int
+	FromID         string
+	LeafID         string
+	RemovedEntries int // entries leaving the active path, retained in the tree
 	RestoredText   string
 	HadSideEffects bool
 }
@@ -188,7 +192,8 @@ type Store struct {
 	disk              os.FileInfo
 	recovery          string
 	createdAt         time.Time
-	entries           []Entry
+	tree              entryTree
+	entries           []Entry // active path only
 	lastCompactionIdx int
 	totalUsage        llm.Usage
 	contextTokens     int
@@ -265,7 +270,7 @@ func (s *Store) Entries() []Entry {
 	return cp
 }
 
-// ForEachEntry visits each stored entry in order under a read lock without deep-cloning.
+// ForEachEntry visits each active entry in order under a read lock without deep-cloning.
 // Callers must treat the visited Entry and its nested pointers as strictly read-only
 // and must not call back into mutating Store methods during iteration.
 func (s *Store) ForEachEntry(fn func(Entry) bool) {
@@ -401,7 +406,7 @@ func cloneNonEmptyStringMap(src map[string]string) map[string]string {
 	return out
 }
 
-// Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
+// Fork clones the current session's active history into a brand-new independent session (leaving the original untouched).
 func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked, _, err := s.ForkAt("", CutAfter, sessionDir)
 	return forked, err
@@ -409,7 +414,7 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 
 // ForkAt clones the session up to entryID into a brand-new independent branch session, recording
 // ParentID and BranchFromID in the new session header while leaving the original session untouched.
-// When entryID is empty, the entire session history is cloned.
+// When entryID is empty, the entire active path is cloned.
 func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store, string, error) {
 	s.mu.RLock()
 	cwd := s.cwd
@@ -446,6 +451,9 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 		entries:           cloned,
 		lastCompactionIdx: -1,
 	}
+	for _, e := range cloned {
+		forked.tree.add(e)
+	}
 	forked.recomputeStatsLocked()
 
 	if !persistent {
@@ -479,10 +487,10 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 	return forked, restoredText, nil
 }
 
-// UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
-// model/tool entries from the session, atomically rewriting the JSONL file if persisted.
+// UndoLastTurn moves the cursor before the last user, bash or compaction turn.
 func (s *Store) UndoLastTurn() (int, error) {
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	targetID := ""
 	for i := len(s.entries) - 1; i >= 0; i-- {
 		e := s.entries[i]
@@ -498,76 +506,56 @@ func (s *Store) UndoLastTurn() (int, error) {
 			break
 		}
 	}
-	s.mu.RUnlock()
-
 	if targetID == "" {
 		return 0, errors.New("nothing to undo")
 	}
-	res, err := s.RewindTo(targetID, CutBefore, nil)
+	res, err := s.rewindLocked(targetID, CutBefore, nil)
 	if err != nil {
 		return 0, err
 	}
 	return res.RemovedEntries, nil
 }
 
-// RewindTo truncates the session before or after entryID and atomically rewrites the JSONL file.
+// RewindTo moves the active leaf, preserving every previous continuation.
 // Conversation history is rewound only; disk edits performed by previous tools are never reverted.
 func (s *Store) RewindTo(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx, err := findEntryIndex(s.entries, entryID)
-	if err != nil {
-		return RewindResult{}, err
-	}
-	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
-	if cutIdx >= len(s.entries) {
-		return RewindResult{}, nil
-	}
-
-	removedSlice := s.entries[cutIdx:]
-	hadSideEffects := entriesHaveSideEffects(removedSlice, isMutatingCall)
-	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
-
-	if s.filePath != "" && s.headerSaved {
-		unlock, err := s.beginWrite()
-		if err != nil {
-			return RewindResult{}, err
-		}
-		defer unlock()
-		if err := writeSessionFile(s.filePath, s.filePath, s.headerEntryLocked(), remaining); err != nil {
-			return RewindResult{}, err
-		}
-		if err := s.refreshDisk(); err != nil {
-			return RewindResult{}, err
-		}
-	}
-
-	s.entries = remaining
-	s.recomputeStatsLocked()
-	return RewindResult{
-		RemovedEntries: len(removedSlice),
-		RestoredText:   restoredText,
-		HadSideEffects: hadSideEffects,
-	}, nil
+	return s.rewindLocked(entryID, mode, isMutatingCall)
 }
 
-// InspectRewind previews how many entries would be removed and whether any discarded turns
-// executed mutating tools or bash commands, without modifying the session.
+func (s *Store) rewindLocked(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	res, err := s.inspectLocked(entryID, mode, isMutatingCall)
+	if err != nil || res.RemovedEntries == 0 {
+		return res, err
+	}
+	if err := s.moveLeafLocked(res.LeafID); err != nil {
+		return RewindResult{}, err
+	}
+	return res, nil
+}
+
+// InspectRewind reports how many entries would leave the active path.
 func (s *Store) InspectRewind(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.inspectLocked(entryID, mode, isMutatingCall)
+}
 
+func (s *Store) inspectLocked(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
 	idx, err := findEntryIndex(s.entries, entryID)
 	if err != nil {
 		return RewindResult{}, err
 	}
 	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
 	if cutIdx >= len(s.entries) {
-		return RewindResult{}, nil
+		return RewindResult{FromID: s.tree.leaf, LeafID: s.tree.leaf}, nil
 	}
 	removedSlice := s.entries[cutIdx:]
 	return RewindResult{
+		FromID:         s.tree.leaf,
+		LeafID:         removedSlice[0].ParentEntryID,
 		RemovedEntries: len(removedSlice),
 		RestoredText:   restoredText,
 		HadSideEffects: entriesHaveSideEffects(removedSlice, isMutatingCall),
@@ -590,6 +578,9 @@ func findEntryIndex(entries []Entry, entryID string) (int, error) {
 func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, restoredText string) {
 	target := entries[targetIdx]
 	if mode == CutBefore {
+		if targetIdx > 0 && isToolPair(entries[targetIdx-1], target) {
+			return targetIdx - 1, ""
+		}
 		if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(target.Content) {
 			restoredText = llm.ContentText(target.Content)
 		}
@@ -598,10 +589,8 @@ func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, 
 	// CutAfter keeps the target entry; if it is a model turn with function calls, keep its
 	// immediately following FunctionResponse entry so tool call/response pairs remain valid.
 	endIdx := targetIdx + 1
-	if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleModel && len(llm.ContentFunctionCalls(target.Content)) > 0 {
-		if endIdx < len(entries) && entries[endIdx].Type == EntryContent && entries[endIdx].Content != nil && llm.IsFunctionResponseContent(entries[endIdx].Content) {
-			endIdx++
-		}
+	if endIdx < len(entries) && isToolPair(target, entries[endIdx]) {
+		endIdx++
 	}
 	return endIdx, ""
 }
@@ -691,11 +680,13 @@ func (s *Store) appendEntry(e Entry) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	e.ParentEntryID = s.tree.leaf
 	if s.filePath != "" {
 		if err := s.persistLocked(e); err != nil {
 			return "", err
 		}
 	}
+	s.tree.add(e)
 	s.entries = append(s.entries, e)
 	if e.Type == EntryCompaction && e.Compaction != nil {
 		s.lastCompactionIdx = len(s.entries) - 1
@@ -835,6 +826,7 @@ func (s *Store) ensureActiveBlobsHydrated() {
 	for i := keptStart; i < len(s.entries); i++ {
 		if i != compIdx && len(s.entries[i].BlobRefs) > 0 {
 			hydrateEntryBlobs(s.filePath, &s.entries[i])
+			s.tree.nodes[s.tree.index[s.entries[i].ID]] = s.entries[i]
 		}
 	}
 }

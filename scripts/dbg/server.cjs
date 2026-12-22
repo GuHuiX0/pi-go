@@ -53,7 +53,7 @@ function snapshot(id) {
     thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'],
     commands: [
       ['help', 'Commands and shortcuts'], ['model', 'Choose a model'], ['thinking', 'Set thinking effort'],
-      ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Remove last turn'],
+      ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Rewind one turn'],
     ].map(([name, description]) => ({ name, description })),
     items, runState: { running: false, outcome: items.length ? 'Done' : 'Idle' },
   };
@@ -113,6 +113,12 @@ async function serve(req, res, host) {
       return;
     }
     if (pathname === '/api/sessions') return json({ sessions });
+    if (pathname === '/api/turns/tree') {
+      const { items } = snapshot(searchParams.get('sid') || 'welcome');
+      const nodes = items.map(({ entryId, kind, text }, i) =>
+        ({ id: entryId, parentId: items[i - 1]?.entryId || '', kind, label: text.slice(0, 96) }));
+      return json({ leafId: nodes.at(-1)?.id || '', nodes });
+    }
     if (pathname === '/api/jobs') return json([]);
     if (pathname === '/api/sessions/search') return json({ results: [] });
     if (pathname === '/api/directories') {

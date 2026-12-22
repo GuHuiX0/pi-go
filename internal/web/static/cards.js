@@ -102,11 +102,11 @@ async function executeBranch(entryId, mode) {
   }
 }
 
-async function executeRewind(entryId, mode) {
+async function executeRewind(entryId, mode, fromId) {
   if (state.switching || state.runState.running) return;
   const sid = state.sid;
   try {
-    const res = await apiPost('/api/turns/rewind', { entryId, mode });
+    const res = await apiPost('/api/turns/rewind', { entryId, mode, fromId });
     if (state.sid === sid && res.restoredText) setComposerDraft(res.restoredText);
   } catch (err) {
     showToast(err.message);
@@ -125,7 +125,7 @@ async function requestRewind(entryId, mode, kind) {
     }
     const isEdit = kind === 'user' && mode === 'before';
     const title = isEdit ? 'Edit and rewind?' : 'Rewind conversation here?';
-    let body = `Remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
+    let body = `Go back ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'}. The current path will stay available in History.`;
     if (isEdit) body += ' Your original prompt will return to the composer.';
     const warn = prev.hadSideEffects
       ? 'This won’t undo file edits or shell commands.'
@@ -136,9 +136,9 @@ async function requestRewind(entryId, mode, kind) {
       body,
       warn,
       buttons: [
-        { label: 'Branch instead', variant: 'branch', onClick: () => executeBranch(entryId, mode) },
+        { label: 'Fork session', variant: 'branch', onClick: () => state.sid === sid && executeBranch(entryId, mode) },
         { label: 'Cancel' },
-        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
+        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'primary', onClick: () => state.sid === sid && executeRewind(entryId, mode, prev.fromId) },
       ],
     });
   } catch (err) {
@@ -174,8 +174,8 @@ export function attachCardActions(wrap, item) {
   const btnBranch = document.createElement('button');
   btnBranch.type = 'button';
   btnBranch.className = 'card-act-btn';
-  btnBranch.title = isUser ? 'Branch new session before this prompt' : 'Branch new session from here';
-  btnBranch.innerHTML = `${ICON_BRANCH}<span>Branch</span>`;
+  btnBranch.title = isUser ? 'Fork a new session before this prompt' : 'Fork a new session from here';
+  btnBranch.innerHTML = `${ICON_BRANCH}<span>Fork</span>`;
   btnBranch.addEventListener('click', (e) => {
     e.stopPropagation();
     executeBranch(item.entryId, mode);

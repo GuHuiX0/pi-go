@@ -20,6 +20,7 @@ import { initDirectoryPicker } from './directories.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { initModal, openModal } from './modal.js';
 import { syncDuration } from './cards.js';
+import { refreshHistory } from './history.js';
 import {
   addItem,
   attachCardActions,
@@ -334,8 +335,17 @@ function connectSSE() {
     attachCardActions(rec.node, rec.item);
     scheduleFrameFlush(true);
   });
-  listen('stats', (e) => applyStats(JSON.parse(e.data)));
-  listen('run_state', (e) => applyRunState(JSON.parse(e.data)));
+  // History is session-wide. Refresh once after a run or idle settings
+  // change, independently of per-item stream updates and transcript paging.
+  listen('stats', (e) => {
+    applyStats(JSON.parse(e.data));
+    if (!state.runState.running) refreshHistory();
+  });
+  listen('run_state', (e) => {
+    const wasRunning = state.runState.running;
+    applyRunState(JSON.parse(e.data));
+    if (wasRunning && !state.runState.running) refreshHistory();
+  });
   listen('restore_draft', (e) => {
     const { text, droppedImages } = JSON.parse(e.data);
     if (text) {
@@ -412,8 +422,8 @@ function initControls() {
 
   el.btnUndo.addEventListener('click', () => openModal({
     title: 'Undo last turn?',
-    body: 'This removes the last turn from the conversation. File changes stay on disk.',
-    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'danger', onClick: () => submitInput('/undo') }],
+    body: 'Move back one turn. You can resume this path in History. File changes stay on disk.',
+    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'primary', onClick: () => submitInput('/undo') }],
   }));
   el.btnFork.addEventListener('click', () => submitInput('/fork'));
   el.btnCompact.addEventListener('click', () => submitInput('/compact'));

@@ -1016,3 +1016,31 @@ func TestConfigureRollbackAndToolPanicRecovery(t *testing.T) {
 		t.Fatalf("expected panicked tool to convert to error response and continue, got %v", err)
 	}
 }
+
+func TestSelectLeafRestoresPathConfigurationAndClearsSteering(t *testing.T) {
+	dir := t.TempDir()
+	store := session.NewMemory(dir)
+	rt := NewRuntime(Config{Store: store, CWD: dir, Model: "base", ThinkingLevel: llm.ThinkingLow})
+	id, err := store.AppendContent(llm.UserContent("old"), "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Configure("branch", llm.ThinkingHigh); err != nil {
+		t.Fatal(err)
+	}
+	tip := store.History().LeafID
+	rt.EnqueueSteeringText("old steering")
+	if _, err := rt.RewindTo(id, session.CutBefore); err != nil {
+		t.Fatal(err)
+	}
+	if rt.PendingSteering() != 0 || rt.Model() != "base" || rt.ThinkingLevel() != llm.ThinkingLow {
+		t.Fatal("old branch configuration leaked into the new path")
+	}
+	rt.EnqueueSteeringText("new steering")
+	if err := rt.SelectLeaf(tip, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rt.PendingSteering() != 0 || rt.Model() != "branch" || rt.ThinkingLevel() != llm.ThinkingHigh {
+		t.Fatal("could not restore branch configuration")
+	}
+}

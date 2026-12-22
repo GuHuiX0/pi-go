@@ -70,7 +70,7 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort", HasArgs: true},
 	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context", HasArgs: true},
 	{Name: "fork", Usage: "/fork", Description: "Clone this session into a new branch"},
-	{Name: "undo", Usage: "/undo", Description: "Remove the last turn from conversation history"},
+	{Name: "undo", Usage: "/undo", Description: "Rewind one turn and keep the previous path in History"},
 	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
@@ -175,7 +175,7 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 		}
 		return CommandOutcome{
 			Action: ActionReloadHistory,
-			Notice: fmt.Sprintf("Undid last turn (%d entries removed; file edits on disk are not reverted).", removed),
+			Notice: fmt.Sprintf("Rewound %d entries. Resume the previous path in History. Files remain unchanged.", removed),
 		}
 
 	case "sessions":

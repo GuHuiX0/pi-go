@@ -76,6 +76,7 @@ export const state = {
   total: 0,
   detached: false,
   selectSession: null,
+  openHistory: null,
   reconnect: null,
   stats: null,
   runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },

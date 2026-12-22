@@ -22,7 +22,8 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             JSONL store, RewindTo, ForkAt (with ParentID lineage), ForEachEntry
+│   ├── store.go             Active conversation, RewindTo, ForkAt and ForEachEntry
+│   ├── tree.go              Parent links, saved paths and active leaf selection
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
 │   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached session summaries
 │   ├── meta.go              Lightweight meta.json for session rename, pin, and delete
@@ -76,8 +77,8 @@ go build -o pi.exe ./cmd/pi
 - `/model [index|id]` — list or switch Gemini model (any valid Gemini model ID works)
 - `/thinking [off|minimal|low|medium|high]` — adjust reasoning effort
 - `/compact [instructions]` — manually compact older conversation turns into a structured summary
-- `/fork` — clone the current session into a new independent branch
-- `/undo` — remove the most recent turn from session history
+- `/fork` — copy the active path into a new independent session
+- `/undo` — rewind one turn and keep the previous path in History
 - `/clear` or `/new` — start a fresh session
 - `/sessions` / `/resume <index|id>` — list and switch between saved sessions
 - `/rename <title>` — set or clear a custom title for the active session
@@ -86,11 +87,20 @@ go build -o pi.exe ./cmd/pi
 - `!<command>` — run a bash command and include its output in the LLM context
 - `!!<command>` — run a bash command locally without sending its output to the LLM
 
+### Conversation history
+
+- Choose **Edit** on a prompt to go back to just before it and return its text to the composer. Choose **Rewind** on an answer, shell command or compaction to continue after it. Sending a new prompt creates another path in the same session.
+- Open **Trace → History** or **Session actions → Conversation history**. Green dots mark the active path. Choose a saved point with a click or ↑ / ↓ and Enter, then select **Continue here**. Choose **Start of conversation** to start a path from the root. Tool calls and their results stay together.
+- **Fork** copies the chosen path into an independent session. Search covers saved paths, including inactive ones. A match on another path opens History so you can decide whether to switch.
+- Rewind changes the conversation available to the model. File edits and shell actions stay in effect. All paths remain in the session log, including messages you edited or undid.
+
+Each new JSONL entry links to its parent with `parent_entry_id`. A `leaf` record selects an existing entry or the empty root. Only the selected path contributes to the transcript, context, compaction, settings and token counters. Older linear logs open as a single path without conversion. After the first rewind, the log contains leaf records that older versions of pi cannot open.
+
 ### Agent Harness
 
 - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
-- **Trace** lists the events in the loaded history window. For history without timing data, Trace shows Events and omits the empty Duration column. When timings are present, Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
-- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. The graph opens at 100% on the selected or first operation. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit the graph or click the zoom percentage to restore 100%. Selection follows you back to Console.
+- **Trace → Events** lists the events in the loaded window. **Waterfall** shows measured calls for the latest or a pinned run when timings are available. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events. **History** shows the whole session tree, including paths without timings.
+- Click a row in Events or Waterfall, or navigate with ↑ / ↓ and Enter, to inspect it. Selection follows you back to Console.
 - **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
 - **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
@@ -111,7 +121,7 @@ go build -o pi.exe ./cmd/pi
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
+- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), fork or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and fork.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 

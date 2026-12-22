@@ -108,7 +108,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		preview, empty := v.transcript.sidebarPreview()
 		out = append(out, jobDTO{
 			CWD:         filepath.ToSlash(v.rt.CWD()),
-			Empty:       empty && !v.running,
+			Empty:       empty && !v.running && !st.HasHistory(),
 			Preview:     preview,
 			ID:          st.ID(),
 			Status:      status,
@@ -191,7 +191,7 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
 			// A never-used worker has no history to lose. Reclaim it, too,
 			// so repeated New clicks cannot exhaust all hidden slots.
 			_, empty := v.transcript.sidebarPreview()
-			if idle && (v.rt.Store().FilePath() != "" || empty) {
+			if idle && (v.rt.Store().FilePath() != "" || (empty && !v.rt.Store().HasHistory())) {
 				v.retired = true
 				victim = v
 			}
