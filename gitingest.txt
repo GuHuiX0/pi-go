@@ -40,9 +40,7 @@ Directory structure:
     │   │   ├── meta.go
     │   │   ├── search.go
     │   │   ├── session_test.go
-    │   │   ├── store.go
-    │   │   ├── tree.go
-    │   │   └── tree_test.go
+    │   │   └── store.go
     │   ├── tool/
     │   │   ├── bash.go
     │   │   ├── bash_unix.go
@@ -66,10 +64,10 @@ Directory structure:
     │       │   ├── directories.js
     │       │   ├── find.js
     │       │   ├── geist-mono.woff2
+    │       │   ├── graph.js
     │       │   ├── harness.css
     │       │   ├── harness.js
     │       │   ├── highlight.min.js
-    │       │   ├── history.js
     │       │   ├── index.html
     │       │   ├── inspector.js
     │       │   ├── katex.min.js
@@ -120,7 +118,7 @@ Directory structure:
     ├── go.mod
     └── go.sum
 
-pi-go snapshot v1 sha256: ad2c182a800fbc4bcd0d723026413963871a628ab43a7dd7003b6d1b446810e3
+pi-go snapshot v1 sha256: e82e91908682cb8b49b6bfa455a5665f6cc8557a5ab0065668684f0e0da3b441
 {"base64": ["internal/web/static/geist-mono.woff2", "internal/web/static/newsreader.woff2", "internal/web/static/source-sans-3.woff2", "internal/web/static/stix-two-math.woff2"], "executable": ["dbg"]}
 
 ================================================
@@ -162,8 +160,7 @@ internal/
 │   ├── diff.go              Replacement-anchored line diff formatter with 1D LCS
 │   └── bash.go              Pre-resolved cross-platform bash, unlocked tail streaming + spill dir, rg/git probe
 ├── session/                 Layer 3: Append-only JSONL persistence, lazy side-file blobs & compaction
-│   ├── store.go             Active conversation, RewindTo, ForkAt and ForEachEntry
-│   ├── tree.go              Parent links, saved paths and active leaf selection
+│   ├── store.go             JSONL store, RewindTo, ForkAt (with ParentID lineage), ForEachEntry
 │   ├── blobs.go             Content-addressed blobs/<sha256> externalization & lazy hydration
 │   ├── discovery.go         Hashed CWD encoding, -c/--session resolution, cached session summaries
 │   ├── meta.go              Lightweight meta.json for session rename, pin, and delete
@@ -217,8 +214,8 @@ go build -o pi.exe ./cmd/pi
 - `/model [index|id]` — list or switch Gemini model (any valid Gemini model ID works)
 - `/thinking [off|minimal|low|medium|high]` — adjust reasoning effort
 - `/compact [instructions]` — manually compact older conversation turns into a structured summary
-- `/fork` — copy the active path into a new independent session
-- `/undo` — rewind one turn and keep the previous path in History
+- `/fork` — clone the current session into a new independent branch
+- `/undo` — remove the most recent turn from session history
 - `/clear` or `/new` — start a fresh session
 - `/sessions` / `/resume <index|id>` — list and switch between saved sessions
 - `/rename <title>` — set or clear a custom title for the active session
@@ -227,20 +224,11 @@ go build -o pi.exe ./cmd/pi
 - `!<command>` — run a bash command and include its output in the LLM context
 - `!!<command>` — run a bash command locally without sending its output to the LLM
 
-### Conversation history
-
-- Choose **Edit** on a prompt to go back to just before it and return its text to the composer. Choose **Rewind** on an answer, shell command or compaction to continue after it. Sending a new prompt creates another path in the same session.
-- Open **Trace → History** or **Session actions → Conversation history**. Green dots mark the active path. Choose a saved point with a click or ↑ / ↓ and Enter, then select **Continue here**. Choose **Start of conversation** to start a path from the root. Tool calls and their results stay together.
-- **Fork** copies the chosen path into an independent session. Search covers saved paths, including inactive ones. A match on another path opens History so you can decide whether to switch.
-- Rewind changes the conversation available to the model. File edits and shell actions stay in effect. All paths remain in the session log, including messages you edited or undid.
-
-Each new JSONL entry links to its parent with `parent_entry_id`. A `leaf` record selects an existing entry or the empty root. Only the selected path contributes to the transcript, context, compaction, settings and token counters. Older linear logs open as a single path without conversion. After the first rewind, the log contains leaf records that older versions of pi cannot open.
-
 ### Agent Harness
 
 - **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
-- **Trace → Events** lists the events in the loaded window. **Waterfall** shows measured calls for the latest or a pinned run when timings are available. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events. **History** shows the whole session tree, including paths without timings.
-- Click a row in Events or Waterfall, or navigate with ↑ / ↓ and Enter, to inspect it. Selection follows you back to Console.
+- **Trace** lists the events in the loaded history window. For history without timing data, Trace shows Events and omits the empty Duration column. When timings are present, Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
+- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. The graph opens at 100% on the selected or first operation. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit the graph or click the zoom percentage to restore 100%. Selection follows you back to Console.
 - **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
 - **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
 - The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
@@ -261,7 +249,7 @@ Each new JSONL entry links to its parent with `parent_entry_id`. A `leaf` record
 - `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
 - `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
 - At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), fork or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and fork.
+- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
 - `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
 - **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
@@ -760,8 +748,6 @@ type Runtime struct {
 	shellProbeOnce     sync.Once
 	shellEnvDone       chan struct{}
 	shellEnv           tool.ShellEnv
-	baseModel          string
-	baseThinking       llm.ThinkingLevel
 	model              string
 	thinking           llm.ThinkingLevel
 	customPrompt       string
@@ -798,7 +784,6 @@ func NewRuntime(cfg Config) *Runtime {
 		store = session.NewMemory(cfg.CWD)
 	}
 
-	baseModel, baseThinking := model, thinking
 	savedModel, savedThinking := store.LastConfig()
 	if cfg.Model == "" && savedModel != "" {
 		model = savedModel
@@ -830,8 +815,6 @@ func NewRuntime(cfg Config) *Runtime {
 		resolvedShell:      resolvedShell,
 		resolvedShellErr:   resolvedShellErr,
 		shellEnvDone:       make(chan struct{}),
-		baseModel:          baseModel,
-		baseThinking:       baseThinking,
 		model:              model,
 		thinking:           thinking,
 		customPrompt:       cfg.CustomPrompt,
@@ -975,9 +958,7 @@ func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
 			cfg.ThinkingLevel = level
 		}
 	}
-	child := NewRuntime(cfg)
-	child.baseModel, child.baseThinking = r.baseModel, r.baseThinking
-	return child
+	return NewRuntime(cfg)
 }
 
 // NewSession resets to a fresh empty session store.
@@ -1047,7 +1028,7 @@ func (r *Runtime) ForkAt(entryID string, mode session.CutMode) (oldID, newID, re
 	return oldID, forked.ID(), restoredText, nil
 }
 
-// UndoLastTurn moves before the most recent user/bash/compaction turn.
+// UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
 func (r *Runtime) UndoLastTurn() (int, error) {
 	store := r.Store()
 	removed, err := store.UndoLastTurn()
@@ -1064,18 +1045,7 @@ func (r *Runtime) InspectRewind(entryID string, mode session.CutMode) (session.R
 	return r.Store().InspectRewind(entryID, mode, r.isMutatingCall)
 }
 
-// SelectLeaf resumes a saved path without replaying any tool calls.
-func (r *Runtime) SelectLeaf(id, fromID string) error {
-	store := r.Store()
-	if err := store.SelectLeaf(id, fromID); err != nil {
-		return err
-	}
-	r.ClearSteering()
-	r.syncConfigFromStore(store)
-	return nil
-}
-
-// RewindTo moves the cursor before or after entryID and syncs runtime config.
+// RewindTo truncates the active session before or after entryID and syncs runtime config.
 func (r *Runtime) RewindTo(entryID string, mode session.CutMode) (session.RewindResult, error) {
 	store := r.Store()
 	res, err := store.RewindTo(entryID, mode, r.isMutatingCall)
@@ -1097,7 +1067,6 @@ func (r *Runtime) isMutatingCall(call *genai.FunctionCall) bool {
 func (r *Runtime) syncConfigFromStore(store *session.Store) {
 	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
-	r.model, r.thinking = r.baseModel, r.baseThinking
 	if savedModel != "" {
 		r.model = savedModel
 	}
@@ -2676,34 +2645,6 @@ func TestConfigureRollbackAndToolPanicRecovery(t *testing.T) {
 	}
 }
 
-func TestSelectLeafRestoresPathConfigurationAndClearsSteering(t *testing.T) {
-	dir := t.TempDir()
-	store := session.NewMemory(dir)
-	rt := NewRuntime(Config{Store: store, CWD: dir, Model: "base", ThinkingLevel: llm.ThinkingLow})
-	id, err := store.AppendContent(llm.UserContent("old"), "", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rt.Configure("branch", llm.ThinkingHigh); err != nil {
-		t.Fatal(err)
-	}
-	tip := store.History().LeafID
-	rt.EnqueueSteeringText("old steering")
-	if _, err := rt.RewindTo(id, session.CutBefore); err != nil {
-		t.Fatal(err)
-	}
-	if rt.PendingSteering() != 0 || rt.Model() != "base" || rt.ThinkingLevel() != llm.ThinkingLow {
-		t.Fatal("old branch configuration leaked into the new path")
-	}
-	rt.EnqueueSteeringText("new steering")
-	if err := rt.SelectLeaf(tip, ""); err != nil {
-		t.Fatal(err)
-	}
-	if rt.PendingSteering() != 0 || rt.Model() != "branch" || rt.ThinkingLevel() != llm.ThinkingHigh {
-		t.Fatal("could not restore branch configuration")
-	}
-}
-
 ================================================
 FILE: internal/agent/prompt.go
 ================================================
@@ -3501,7 +3442,7 @@ var BuiltinCommands = []SlashCommandInfo{
 	{Name: "thinking", Usage: "/thinking [off|minimal|low|medium|high]", Description: "Show or set thinking effort", HasArgs: true},
 	{Name: "compact", Usage: "/compact [instructions]", Description: "Summarize older turns to free context", HasArgs: true},
 	{Name: "fork", Usage: "/fork", Description: "Clone this session into a new branch"},
-	{Name: "undo", Usage: "/undo", Description: "Rewind one turn and keep the previous path in History"},
+	{Name: "undo", Usage: "/undo", Description: "Remove the last turn from conversation history"},
 	{Name: "clear", Usage: "/clear", Description: "Start a fresh session (alias: /new)"},
 	{Name: "new", Usage: "/new", Description: "Start a fresh session"},
 	{Name: "sessions", Usage: "/sessions", Description: "List recent saved sessions for this directory"},
@@ -3606,7 +3547,7 @@ func HandleSlashCommand(rt *agent.Runtime, name, args string) CommandOutcome {
 		}
 		return CommandOutcome{
 			Action: ActionReloadHistory,
-			Notice: fmt.Sprintf("Rewound %d entries. Resume the previous path in History. Files remain unchanged.", removed),
+			Notice: fmt.Sprintf("Undid last turn (%d entries removed; file edits on disk are not reverted).", removed),
 		}
 
 	case "sessions":
@@ -7315,10 +7256,8 @@ func Open(path string) (*Store, error) {
 		switch e.Type {
 		case EntryHeader:
 			s.id, s.cwd, s.parentID, s.branchFromID, s.createdAt = e.ID, e.CWD, e.ParentID, e.BranchFromID, e.Timestamp
-		case EntryContent, EntryConfig, EntryCompaction, EntryBash, EntryLeaf:
-			if err := s.tree.replay(e); err != nil {
-				return nil, fmt.Errorf("%s at byte %d: %w", path, offset, err)
-			}
+		case EntryContent, EntryConfig, EntryCompaction, EntryBash:
+			s.entries = append(s.entries, e)
 		default:
 			return nil, fmt.Errorf("unsupported record at byte %d", offset)
 		}
@@ -7336,7 +7275,7 @@ func Open(path string) (*Store, error) {
 	if s.id == "" {
 		return nil, errors.New("missing session header")
 	}
-	s.rebuildPathLocked()
+	s.recomputeStatsLocked()
 	return s, s.refreshDisk()
 }
 
@@ -9292,7 +9231,7 @@ import (
 )
 
 const (
-	SessionVersion    = 3
+	SessionVersion    = 2
 	maxJSONLLineBytes = 32 * 1024 * 1024 // 32MB max per session line
 )
 
@@ -9301,7 +9240,6 @@ type EntryType string
 
 const (
 	EntryHeader     EntryType = "session"
-	EntryLeaf       EntryType = "leaf"
 	EntryContent    EntryType = "content"
 	EntryBash       EntryType = "bash"
 	EntryCompaction EntryType = "compaction"
@@ -9375,25 +9313,24 @@ type Span struct {
 
 // Entry is one line in a session JSONL file, storing native *genai.Content directly.
 type Entry struct {
-	Spans         []Span            `json:"spans,omitempty"`
-	Type          EntryType         `json:"type"`
-	Version       int               `json:"version,omitempty"`
-	ID            string            `json:"id"`
-	CWD           string            `json:"cwd,omitempty"`
-	ParentID      string            `json:"parent_id,omitempty"`       // parent session (header only)
-	ParentEntryID string            `json:"parent_entry_id,omitempty"` // previous node, or target of a leaf marker
-	BranchFromID  string            `json:"branch_from_id,omitempty"`
-	Timestamp     time.Time         `json:"timestamp"`
-	Content       *genai.Content    `json:"content,omitempty"`
-	Model         string            `json:"model,omitempty"`
-	StopReason    string            `json:"stop_reason,omitempty"`
-	Usage         *llm.Usage        `json:"usage,omitempty"`
-	ToolDiffs     map[string]string `json:"tool_diffs,omitempty"`
-	ToolMeta      map[string]string `json:"tool_meta,omitempty"`
-	BlobRefs      map[int]BlobRef   `json:"blob_refs,omitempty"`
-	Bash          *BashRecord       `json:"bash,omitempty"`
-	Compaction    *CompactionRecord `json:"compaction,omitempty"`
-	Config        *ConfigRecord     `json:"config,omitempty"`
+	Spans        []Span            `json:"spans,omitempty"`
+	Type         EntryType         `json:"type"`
+	Version      int               `json:"version,omitempty"`
+	ID           string            `json:"id"`
+	CWD          string            `json:"cwd,omitempty"`
+	ParentID     string            `json:"parent_id,omitempty"`
+	BranchFromID string            `json:"branch_from_id,omitempty"`
+	Timestamp    time.Time         `json:"timestamp"`
+	Content      *genai.Content    `json:"content,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	StopReason   string            `json:"stop_reason,omitempty"`
+	Usage        *llm.Usage        `json:"usage,omitempty"`
+	ToolDiffs    map[string]string `json:"tool_diffs,omitempty"`
+	ToolMeta     map[string]string `json:"tool_meta,omitempty"`
+	BlobRefs     map[int]BlobRef   `json:"blob_refs,omitempty"`
+	Bash         *BashRecord       `json:"bash,omitempty"`
+	Compaction   *CompactionRecord `json:"compaction,omitempty"`
+	Config       *ConfigRecord     `json:"config,omitempty"`
 }
 
 // SessionSummary provides metadata for listing, searching, and managing saved sessions.
@@ -9435,9 +9372,7 @@ const (
 
 // RewindResult reports the outcome of rewinding a session to an earlier entry.
 type RewindResult struct {
-	FromID         string
-	LeafID         string
-	RemovedEntries int // entries leaving the active path, retained in the tree
+	RemovedEntries int
 	RestoredText   string
 	HadSideEffects bool
 }
@@ -9465,8 +9400,7 @@ type Store struct {
 	disk              os.FileInfo
 	recovery          string
 	createdAt         time.Time
-	tree              entryTree
-	entries           []Entry // active path only
+	entries           []Entry
 	lastCompactionIdx int
 	totalUsage        llm.Usage
 	contextTokens     int
@@ -9543,7 +9477,7 @@ func (s *Store) Entries() []Entry {
 	return cp
 }
 
-// ForEachEntry visits each active entry in order under a read lock without deep-cloning.
+// ForEachEntry visits each stored entry in order under a read lock without deep-cloning.
 // Callers must treat the visited Entry and its nested pointers as strictly read-only
 // and must not call back into mutating Store methods during iteration.
 func (s *Store) ForEachEntry(fn func(Entry) bool) {
@@ -9679,7 +9613,7 @@ func cloneNonEmptyStringMap(src map[string]string) map[string]string {
 	return out
 }
 
-// Fork clones the current session's active history into a brand-new independent session (leaving the original untouched).
+// Fork clones the current session's full history into a brand-new independent session (leaving the original untouched).
 func (s *Store) Fork(sessionDir string) (*Store, error) {
 	forked, _, err := s.ForkAt("", CutAfter, sessionDir)
 	return forked, err
@@ -9687,7 +9621,7 @@ func (s *Store) Fork(sessionDir string) (*Store, error) {
 
 // ForkAt clones the session up to entryID into a brand-new independent branch session, recording
 // ParentID and BranchFromID in the new session header while leaving the original session untouched.
-// When entryID is empty, the entire active path is cloned.
+// When entryID is empty, the entire session history is cloned.
 func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store, string, error) {
 	s.mu.RLock()
 	cwd := s.cwd
@@ -9724,9 +9658,6 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 		entries:           cloned,
 		lastCompactionIdx: -1,
 	}
-	for _, e := range cloned {
-		forked.tree.add(e)
-	}
 	forked.recomputeStatsLocked()
 
 	if !persistent {
@@ -9760,10 +9691,10 @@ func (s *Store) ForkAt(entryID string, mode CutMode, sessionDir string) (*Store,
 	return forked, restoredText, nil
 }
 
-// UndoLastTurn moves the cursor before the last user, bash or compaction turn.
+// UndoLastTurn removes the most recent user turn (or bash/compaction entry) and all subsequent
+// model/tool entries from the session, atomically rewriting the JSONL file if persisted.
 func (s *Store) UndoLastTurn() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	targetID := ""
 	for i := len(s.entries) - 1; i >= 0; i-- {
 		e := s.entries[i]
@@ -9779,56 +9710,76 @@ func (s *Store) UndoLastTurn() (int, error) {
 			break
 		}
 	}
+	s.mu.RUnlock()
+
 	if targetID == "" {
 		return 0, errors.New("nothing to undo")
 	}
-	res, err := s.rewindLocked(targetID, CutBefore, nil)
+	res, err := s.RewindTo(targetID, CutBefore, nil)
 	if err != nil {
 		return 0, err
 	}
 	return res.RemovedEntries, nil
 }
 
-// RewindTo moves the active leaf, preserving every previous continuation.
+// RewindTo truncates the session before or after entryID and atomically rewrites the JSONL file.
 // Conversation history is rewound only; disk edits performed by previous tools are never reverted.
 func (s *Store) RewindTo(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.rewindLocked(entryID, mode, isMutatingCall)
-}
-
-func (s *Store) rewindLocked(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
-	res, err := s.inspectLocked(entryID, mode, isMutatingCall)
-	if err != nil || res.RemovedEntries == 0 {
-		return res, err
-	}
-	if err := s.moveLeafLocked(res.LeafID); err != nil {
-		return RewindResult{}, err
-	}
-	return res, nil
-}
-
-// InspectRewind reports how many entries would leave the active path.
-func (s *Store) InspectRewind(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.inspectLocked(entryID, mode, isMutatingCall)
-}
-
-func (s *Store) inspectLocked(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
 	idx, err := findEntryIndex(s.entries, entryID)
 	if err != nil {
 		return RewindResult{}, err
 	}
 	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
 	if cutIdx >= len(s.entries) {
-		return RewindResult{FromID: s.tree.leaf, LeafID: s.tree.leaf}, nil
+		return RewindResult{}, nil
+	}
+
+	removedSlice := s.entries[cutIdx:]
+	hadSideEffects := entriesHaveSideEffects(removedSlice, isMutatingCall)
+	remaining := append([]Entry(nil), s.entries[:cutIdx]...)
+
+	if s.filePath != "" && s.headerSaved {
+		unlock, err := s.beginWrite()
+		if err != nil {
+			return RewindResult{}, err
+		}
+		defer unlock()
+		if err := writeSessionFile(s.filePath, s.filePath, s.headerEntryLocked(), remaining); err != nil {
+			return RewindResult{}, err
+		}
+		if err := s.refreshDisk(); err != nil {
+			return RewindResult{}, err
+		}
+	}
+
+	s.entries = remaining
+	s.recomputeStatsLocked()
+	return RewindResult{
+		RemovedEntries: len(removedSlice),
+		RestoredText:   restoredText,
+		HadSideEffects: hadSideEffects,
+	}, nil
+}
+
+// InspectRewind previews how many entries would be removed and whether any discarded turns
+// executed mutating tools or bash commands, without modifying the session.
+func (s *Store) InspectRewind(entryID string, mode CutMode, isMutatingCall func(*genai.FunctionCall) bool) (RewindResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	idx, err := findEntryIndex(s.entries, entryID)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	cutIdx, restoredText := computeCutPoint(s.entries, idx, mode)
+	if cutIdx >= len(s.entries) {
+		return RewindResult{}, nil
 	}
 	removedSlice := s.entries[cutIdx:]
 	return RewindResult{
-		FromID:         s.tree.leaf,
-		LeafID:         removedSlice[0].ParentEntryID,
 		RemovedEntries: len(removedSlice),
 		RestoredText:   restoredText,
 		HadSideEffects: entriesHaveSideEffects(removedSlice, isMutatingCall),
@@ -9851,9 +9802,6 @@ func findEntryIndex(entries []Entry, entryID string) (int, error) {
 func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, restoredText string) {
 	target := entries[targetIdx]
 	if mode == CutBefore {
-		if targetIdx > 0 && isToolPair(entries[targetIdx-1], target) {
-			return targetIdx - 1, ""
-		}
 		if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleUser && !llm.IsFunctionResponseContent(target.Content) {
 			restoredText = llm.ContentText(target.Content)
 		}
@@ -9862,8 +9810,10 @@ func computeCutPoint(entries []Entry, targetIdx int, mode CutMode) (cutIdx int, 
 	// CutAfter keeps the target entry; if it is a model turn with function calls, keep its
 	// immediately following FunctionResponse entry so tool call/response pairs remain valid.
 	endIdx := targetIdx + 1
-	if endIdx < len(entries) && isToolPair(target, entries[endIdx]) {
-		endIdx++
+	if target.Type == EntryContent && target.Content != nil && target.Content.Role == genai.RoleModel && len(llm.ContentFunctionCalls(target.Content)) > 0 {
+		if endIdx < len(entries) && entries[endIdx].Type == EntryContent && entries[endIdx].Content != nil && llm.IsFunctionResponseContent(entries[endIdx].Content) {
+			endIdx++
+		}
 	}
 	return endIdx, ""
 }
@@ -9953,13 +9903,11 @@ func (s *Store) appendEntry(e Entry) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	e.ParentEntryID = s.tree.leaf
 	if s.filePath != "" {
 		if err := s.persistLocked(e); err != nil {
 			return "", err
 		}
 	}
-	s.tree.add(e)
 	s.entries = append(s.entries, e)
 	if e.Type == EntryCompaction && e.Compaction != nil {
 		s.lastCompactionIdx = len(s.entries) - 1
@@ -10099,7 +10047,6 @@ func (s *Store) ensureActiveBlobsHydrated() {
 	for i := keptStart; i < len(s.entries); i++ {
 		if i != compIdx && len(s.entries[i].BlobRefs) > 0 {
 			hydrateEntryBlobs(s.filePath, &s.entries[i])
-			s.tree.nodes[s.tree.index[s.entries[i].ID]] = s.entries[i]
 		}
 	}
 }
@@ -10261,405 +10208,6 @@ func (s *Store) CompactionEntries() []Entry {
 		out = append(out, cpEntry)
 	}
 	return out
-}
-
-================================================
-FILE: internal/session/tree.go
-================================================
-package session
-
-import (
-	"errors"
-	"fmt"
-	"slices"
-	"strings"
-	"time"
-
-	"google.golang.org/genai"
-
-	"pi-go/internal/llm"
-)
-
-// The journal is in creation order. entries is the active root-to-leaf path
-// used by the model, compaction, transcript, counters and independent forks.
-// The empty ID is a virtual root, including after undoing the first prompt.
-type entryTree struct {
-	nodes       []Entry
-	index       map[string]int
-	leaf        string
-	hasHistory  bool
-	pairedCalls map[string]bool
-}
-
-func (t *entryTree) add(e Entry) {
-	if t.index == nil {
-		t.index = make(map[string]int)
-	}
-	if e.ParentEntryID != "" && isToolPair(t.nodes[t.index[e.ParentEntryID]], e) {
-		if t.pairedCalls == nil {
-			t.pairedCalls = make(map[string]bool)
-		}
-		t.pairedCalls[e.ParentEntryID] = true
-	}
-	t.index[e.ID] = len(t.nodes)
-	t.nodes = append(t.nodes, e)
-	t.leaf = e.ID
-	if e.Type != EntryConfig {
-		t.hasHistory = true
-	}
-}
-
-// Replay in one pass. Parents must already exist, so cycles are impossible.
-// Older linear logs lack parent_entry_id and continue from the previous entry.
-// A cursor record refers to the selected entry, never becoming a node itself.
-func (t *entryTree) replay(e Entry) error {
-	if e.ParentEntryID != "" {
-		if _, ok := t.index[e.ParentEntryID]; !ok {
-			return fmt.Errorf("unknown parent entry %q", e.ParentEntryID)
-		}
-	}
-	if e.Type == EntryLeaf {
-		t.leaf = e.ParentEntryID
-		return nil
-	}
-	if _, ok := t.index[e.ID]; ok {
-		return fmt.Errorf("duplicate entry %q", e.ID)
-	}
-	if e.ParentEntryID == "" {
-		e.ParentEntryID = t.leaf
-	}
-	t.add(e)
-	return nil
-}
-
-func (s *Store) rebuildPathLocked() {
-	path := s.entries[:0]
-	for id := s.tree.leaf; id != ""; {
-		e := s.tree.nodes[s.tree.index[id]]
-		path = append(path, e)
-		id = e.ParentEntryID
-	}
-	slices.Reverse(path)
-	s.entries = path
-	s.recomputeStatsLocked()
-}
-
-func isToolCall(e Entry) bool {
-	return e.Type == EntryContent && e.Content != nil && e.Content.Role == genai.RoleModel && len(llm.ContentFunctionCalls(e.Content)) != 0
-}
-
-func isToolPair(call, result Entry) bool {
-	return result.Type == EntryContent && result.Content != nil && llm.IsFunctionResponseContent(result.Content) && isToolCall(call)
-}
-
-// LeafID identifies the current path. The root has an empty ID.
-func (s *Store) LeafID() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.tree.leaf
-}
-
-// Persist before publishing the new path. A failed or stale write must leave
-// the live conversation exactly where it was.
-func (s *Store) moveLeafLocked(id string) error {
-	if id == s.tree.leaf {
-		return nil
-	}
-	if id != "" {
-		if _, ok := s.tree.index[id]; !ok {
-			return fmt.Errorf("unknown entry %q", id)
-		}
-		if s.tree.pairedCalls[id] {
-			return errors.New("select the tool result to keep the call and response together")
-		}
-	}
-	if s.filePath != "" {
-		marker := Entry{Type: EntryLeaf, ID: NewID(), ParentEntryID: id, Timestamp: time.Now().UTC()}
-		if err := s.persistLocked(marker); err != nil {
-			return err
-		}
-	}
-	s.tree.leaf = id
-	s.rebuildPathLocked()
-	return nil
-}
-
-// SelectLeaf resumes any saved path in the same session. Reject stale views
-// (e.g. another browser tab appended a turn since the tree was fetched).
-func (s *Store) SelectLeaf(id, fromID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if fromID != s.tree.leaf {
-		return errors.New("conversation changed, refresh history before switching")
-	}
-	return s.moveLeafLocked(id)
-}
-
-// HasHistory includes inactive branches, even if the current path is empty.
-func (s *Store) HasHistory() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.tree.hasHistory
-}
-
-// HistoryNode omits full prompts, attachments, tool payloads and thoughts.
-type HistoryNode struct {
-	ID         string `json:"id"`
-	ParentID   string `json:"parentId"`
-	Kind       string `json:"kind"`
-	Label      string `json:"label"`
-	PairedCall bool   `json:"pairedCall,omitempty"`
-}
-
-type HistoryTree struct {
-	LeafID string        `json:"leafId"`
-	Nodes  []HistoryNode `json:"nodes"`
-}
-
-// History returns all paths, independent of the transcript's loaded window.
-func (s *Store) History() HistoryTree {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := HistoryTree{LeafID: s.tree.leaf, Nodes: make([]HistoryNode, len(s.tree.nodes))}
-	for i, e := range s.tree.nodes {
-		n := HistoryNode{ID: e.ID, ParentID: e.ParentEntryID, Kind: string(e.Type)}
-		switch {
-		case e.Content != nil:
-			n.Kind = "assistant"
-			switch {
-			case llm.IsFunctionResponseContent(e.Content):
-				n.Kind, n.Label = "result", "Tool results"
-			case e.Content.Role == genai.RoleUser:
-				n.Kind = "user"
-			case isToolCall(e):
-				n.PairedCall = s.tree.pairedCalls[e.ID]
-				for _, c := range llm.ContentFunctionCalls(e.Content) {
-					if n.Label != "" {
-						n.Label += ", "
-					}
-					n.Label += c.Name
-					if len(n.Label) >= 96 {
-						break
-					}
-				}
-			}
-			if n.Label == "" {
-				for _, p := range e.Content.Parts {
-					if p != nil && !p.Thought && p.Text != "" {
-						n.Label = p.Text
-						break
-					}
-				}
-			}
-		case e.Bash != nil:
-			n.Label = e.Bash.Command
-		case e.Compaction != nil:
-			n.Label = e.Compaction.Summary
-		case e.Config != nil:
-			n.Label = e.Config.Model + " " + string(e.Config.ThinkingLevel)
-		}
-		n.Label = historyLabel(n.Label)
-		out.Nodes[i] = n
-	}
-	return out
-}
-
-func historyLabel(text string) string {
-	// Bound work even for very large model messages.
-	r := []rune(strings.Join(strings.Fields(text[:min(len(text), 512)]), " "))
-	if len(r) > 96 {
-		return string(r[:95]) + "…"
-	}
-	return string(r)
-}
-
-================================================
-FILE: internal/session/tree_test.go
-================================================
-package session
-
-import (
-	"bytes"
-	"errors"
-	"os"
-	"slices"
-	"testing"
-
-	"google.golang.org/genai"
-
-	"pi-go/internal/llm"
-)
-
-func assertPath(t *testing.T, s *Store, ids ...string) {
-	t.Helper()
-	var got []string
-	s.ForEachEntry(func(e Entry) bool {
-		got = append(got, e.ID)
-		return true
-	})
-	leaf := ""
-	if len(ids) > 0 {
-		leaf = ids[len(ids)-1]
-	}
-	if !slices.Equal(got, ids) || s.History().LeafID != leaf || s.Stats().EntryCount != len(ids) {
-		t.Fatalf("path=%v leaf=%q, want %v", got, s.History().LeafID, ids)
-	}
-}
-
-func TestRewindKeepsSiblingPathsAcrossRestart(t *testing.T) {
-	s := newTestStore(t)
-	a := saveTestMessage(t, s, "shared")
-	b := saveTestMessage(t, s, "original prompt")
-	c, err := s.AppendContent(genai.NewContentFromText("old answer", genai.RoleModel), "old-model", "stop", &llm.Usage{TotalTokens: 50})
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(s.FilePath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev, err := s.InspectRewind(b, CutBefore, nil)
-	if err != nil || prev.RestoredText != "original prompt" || prev.RemovedEntries != 2 {
-		t.Fatalf("preview = %+v, %v", prev, err)
-	}
-	assertPath(t, s, a, b, c)
-	if got, err := s.RewindTo(b, CutBefore, nil); got != prev || err != nil {
-		t.Fatalf("rewind = %+v, %v", got, err)
-	}
-	after, err := os.ReadFile(s.FilePath())
-	if err != nil || !bytes.HasPrefix(after, before) || bytes.Count(after[len(before):], []byte("\n")) != 1 {
-		t.Fatalf("rewind must only append one cursor record: %v", err)
-	}
-	s = reopenTestStore(t, s)
-	assertPath(t, s, a)
-	d := saveTestMessage(t, s, "new prompt")
-	e, err := s.AppendCompaction(CompactionRecord{Summary: "new summary", FirstKeptID: d})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s = reopenTestStore(t, s)
-	assertPath(t, s, a, d, e)
-	tree := s.History()
-	if len(tree.Nodes) != 5 || tree.Nodes[1].ParentID != a || tree.Nodes[3].ParentID != a ||
-		!s.BuildContext().HasCompaction || s.Stats().TotalUsage.TotalTokens != 0 {
-		t.Fatalf("incorrect branch state: %+v", tree)
-	}
-	if err := s.SelectLeaf(c, e); err != nil {
-		t.Fatal(err)
-	}
-	s = reopenTestStore(t, s)
-	assertPath(t, s, a, b, c)
-	api := s.BuildAPIContents()
-	// PrepareContentsForAPI merges consecutive user messages into one turn.
-	if len(api) != 2 || llm.ContentText(api[0]) != "sharedoriginal prompt" || llm.ContentText(api[1]) != "old answer" ||
-		s.BuildContext().HasCompaction || s.Stats().TotalUsage.TotalTokens != 50 {
-		t.Fatalf("incorrect model context on original: %+v", s.BuildContext())
-	}
-	fork, err := s.Fork("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fork = reopenTestStore(t, fork)
-	assertPath(t, fork, a, b, c)
-	if fork.ParentID() != s.ID() || len(fork.History().Nodes) != 3 || fork.SelectLeaf(e, c) == nil {
-		t.Fatal("independent fork included a sibling")
-	}
-	if err := s.SelectLeaf(e, c); err != nil {
-		t.Fatal(err)
-	}
-	assertPath(t, s, a, d, e)
-	if api := s.BuildAPIContents(); len(api) != 1 || llm.ContentText(api[0]) != FormatCompactionContextMessage(*s.Entries()[2].Compaction)+"new prompt" {
-		t.Fatalf("incorrect compacted context: %+v", api)
-	}
-}
-
-func TestLegacyLogUndoRootAndStaleSelection(t *testing.T) {
-	s := newTestStore(t)
-	const old = `{"type":"session","id":"old","version":2,"cwd":"x"}
-{"type":"content","id":"a","content":{"role":"user","parts":[{"text":"hello"}]}}
-{"type":"content","id":"b","content":{"role":"model","parts":[{"text":"answer"}]}}
-`
-	if err := os.WriteFile(s.FilePath(), []byte(old), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s = reopenTestStore(t, s)
-	assertPath(t, s, "a", "b")
-	if n, err := s.UndoLastTurn(); err != nil || n != 2 {
-		t.Fatalf("undo = %d, %v", n, err)
-	}
-	s = reopenTestStore(t, s)
-	assertPath(t, s)
-	if !s.HasHistory() {
-		t.Fatal("saved path missing at root")
-	}
-	c := saveTestMessage(t, s, "different start")
-	s = reopenTestStore(t, s)
-	assertPath(t, s, c)
-	if s.SelectLeaf("b", "a") == nil || s.SelectLeaf("missing", c) == nil {
-		t.Fatal("accepted stale or missing target")
-	}
-	assertPath(t, s, c)
-	stale := reopenTestStore(t, s)
-	if err := s.SelectLeaf("b", c); err != nil {
-		t.Fatal(err)
-	}
-	if err := stale.SelectLeaf("", c); !errors.Is(err, ErrConflict) {
-		t.Fatalf("stale move error = %v", err)
-	}
-	assertPath(t, stale, c)
-	s = reopenTestStore(t, s)
-	assertPath(t, s, "a", "b")
-	if err := s.SelectLeaf("", "b"); err != nil {
-		t.Fatal(err)
-	}
-	assertPath(t, reopenTestStore(t, s))
-}
-
-func TestTreeRejectsMalformedLinks(t *testing.T) {
-	for _, line := range []string{
-		`{"type":"content","id":"dup"}`,
-		`{"type":"leaf","id":"cursor","parent_entry_id":"gone"}`,
-		`{"type":"bash","id":"loop","parent_entry_id":"loop"}`,
-	} {
-		s := newTestStore(t)
-		log := "{\"type\":\"session\",\"id\":\"s\"}\n{\"type\":\"content\",\"id\":\"dup\"}\n" + line + "\n"
-		if err := os.WriteFile(s.FilePath(), []byte(log), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(s.FilePath()); err == nil {
-			t.Fatalf("accepted malformed tree: %s", line)
-		}
-	}
-}
-
-func TestHistoryPreservesToolBoundaryInMemory(t *testing.T) {
-	s := NewMemory(t.TempDir())
-	a := saveTestMessage(t, s, "read")
-	call := &genai.FunctionCall{ID: "c1", Name: "read"}
-	m, err := s.AppendContent(genai.NewContentFromParts([]*genai.Part{{FunctionCall: call}}, genai.RoleModel), "", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := s.AppendContent(genai.NewContentFromParts([]*genai.Part{llm.NewFunctionResponsePart(call, "ok", nil)}, genai.RoleUser), "", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := saveTestMessage(t, s, "later")
-	if _, err := s.RewindTo(m, CutAfter, nil); err != nil {
-		t.Fatal(err)
-	}
-	assertPath(t, s, a, m, r)
-	if s.SelectLeaf(m, r) == nil || !s.History().Nodes[1].PairedCall {
-		t.Fatal("allowed an unpaired tool call")
-	}
-	if _, err := s.RewindTo(r, CutBefore, nil); err != nil {
-		t.Fatal(err)
-	}
-	assertPath(t, s, a)
-	if err := s.SelectLeaf(b, a); err != nil {
-		t.Fatal(err)
-	}
-	assertPath(t, s, a, m, r, b)
 }
 
 ================================================
@@ -15929,7 +15477,6 @@ func (s *Server) commitReloadedTranscript(released *bool, baseSeq uint64, follow
 	s.mu.Lock()
 	s.historyGen++
 	s.transcript = next
-	s.outcome = ""
 	s.hub.signal()
 	s.activeMetaID = metaID
 	s.activeMeta = meta
@@ -16009,39 +15556,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": deletedID})
 }
 
-func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.rt.Store().History())
-}
-
-func (s *Server) handleSelectLeaf(w http.ResponseWriter, r *http.Request) {
-	// Empty strings identify the root. Omitted IDs must never move the cursor.
-	var req struct {
-		EntryID *string `json:"entryId"`
-		FromID  *string `json:"fromId"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || req.EntryID == nil || req.FromID == nil {
-		writeJSONError(w, http.StatusBadRequest, "entryId and fromId are required")
-		return
-	}
-	code, err := s.runExclusiveSessionOp("cannot switch paths while a run or switch is active", func() (int, []sessionOpFollowup, error) {
-		if err := s.rt.SelectLeaf(*req.EntryID, *req.FromID); err != nil {
-			return http.StatusConflict, nil, err
-		}
-		return http.StatusOK, []sessionOpFollowup{
-			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
-		}, nil
-	})
-	if err != nil {
-		writeJSONError(w, code, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 type turnCutRequest struct {
-	FromID  *string `json:"fromId"`
-	EntryID string  `json:"entryId"`
-	Mode    string  `json:"mode"` // "before" or "after"
+	EntryID string `json:"entryId"`
+	Mode    string `json:"mode"` // "before" or "after"
 }
 
 func parseCutMode(raw string) (session.CutMode, error) {
@@ -16073,8 +15590,6 @@ func (s *Server) handleRewindPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"fromId":         res.FromID,
-		"leafId":         res.LeafID,
 		"removedEntries": res.RemovedEntries,
 		"hadSideEffects": res.HadSideEffects,
 		"restoredText":   res.RestoredText,
@@ -16096,10 +15611,6 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 
 	var res session.RewindResult
 	code, opErr := s.runExclusiveSessionOp("cannot rewind while a run or switch is active", func() (int, []sessionOpFollowup, error) {
-		// Other runs and session changes are excluded until the snapshot is queued.
-		if req.FromID != nil && *req.FromID != s.rt.Store().LeafID() {
-			return http.StatusConflict, nil, errors.New("conversation changed, preview the rewind again")
-		}
 		var rewindErr error
 		res, rewindErr = s.rt.RewindTo(req.EntryID, mode)
 		if rewindErr != nil {
@@ -16109,9 +15620,9 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
 		}
 		if res.RemovedEntries > 0 {
-			msg := "Rewound. The previous path is available in History."
+			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
 			if res.HadSideEffects {
-				msg = "Rewound. File changes remain on disk. Resume the previous path in History."
+				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
 			}
 			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
 		}
@@ -16124,8 +15635,6 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
-		"fromId":         res.FromID,
-		"leafId":         res.LeafID,
 		"removedEntries": res.RemovedEntries,
 		"hadSideEffects": res.HadSideEffects,
 		"restoredText":   res.RestoredText,
@@ -16621,7 +16130,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		preview, empty := v.transcript.sidebarPreview()
 		out = append(out, jobDTO{
 			CWD:         filepath.ToSlash(v.rt.CWD()),
-			Empty:       empty && !v.running && !st.HasHistory(),
+			Empty:       empty && !v.running,
 			Preview:     preview,
 			ID:          st.ID(),
 			Status:      status,
@@ -16704,7 +16213,7 @@ func (s *Server) selectWorker(a activationRequest) (*Server, string, error) {
 			// A never-used worker has no history to lose. Reclaim it, too,
 			// so repeated New clicks cannot exhaust all hidden slots.
 			_, empty := v.transcript.sidebarPreview()
-			if idle && (v.rt.Store().FilePath() != "" || (empty && !v.rt.Store().HasHistory())) {
+			if idle && (v.rt.Store().FilePath() != "" || empty) {
 				v.retired = true
 				victim = v
 			}
@@ -17072,8 +16581,7 @@ func TestEmptySavedSessionSummary(t *testing.T) {
 	if _, err := st.UndoLastTurn(); err != nil {
 		t.Fatal(err)
 	}
-	// Undo keeps the saved path reachable from the sidebar.
-	check(false)
+	check(true)
 }
 
 ================================================
@@ -17469,8 +16977,6 @@ func newWorker(rt *agent.Runtime, token, allowedHost string, onQuit func(), hub 
 	mux.HandleFunc("POST /api/sessions/switch", s.withAPIAuth(s.handleSwitchSession))
 	mux.HandleFunc("PATCH /api/sessions/{id}", s.withAPIAuth(s.handlePatchSession))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.withAPIAuth(s.handleDeleteSession))
-	mux.HandleFunc("GET /api/turns/tree", s.withAPIAuth(s.handleTree))
-	mux.HandleFunc("POST /api/turns/select", s.withAPIAuth(s.handleSelectLeaf))
 	mux.HandleFunc("POST /api/turns/rewind/preview", s.withAPIAuth(s.handleRewindPreview))
 	mux.HandleFunc("POST /api/turns/rewind", s.withAPIAuth(s.handleRewind))
 	mux.HandleFunc("POST /api/turns/branch", s.withAPIAuth(s.handleBranch))
@@ -18954,13 +18460,6 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 		t.Fatalf("unexpected rewind preview: code=%d body=%+v", code, prev)
 	}
 
-	if prev["fromId"] != entries[3].ID || prev["leafId"] != entries[1].ID {
-		t.Fatalf("missing preview boundary: %+v", prev)
-	}
-	if code, _ := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u2ID, "fromId": entries[1].ID}); code != http.StatusConflict || rt.Store().LeafID() != entries[3].ID {
-		t.Fatalf("stale preview status: %d", code)
-	}
-
 	// 2. Branch before turn 2 creates a child session with parentId=origID and leaves orig untouched.
 	code, br := doJSON(http.MethodPost, "/api/turns/branch", map[string]any{"entryId": u2ID, "mode": "before"})
 	if code != http.StatusOK || br["restoredText"] != "second prompt" || br["oldSessionId"] != origID {
@@ -18975,26 +18474,6 @@ func TestWebRewindBranchSearchAndSessionManagement(t *testing.T) {
 	code, rw := doJSON(http.MethodPost, "/api/turns/rewind", map[string]any{"entryId": u1ID, "mode": "before"})
 	if code != http.StatusOK || rw["restoredText"] != "first prompt" || len(rt.Store().Entries()) != 0 {
 		t.Fatalf("unexpected rewind response: code=%d body=%+v entries=%d", code, rw, len(rt.Store().Entries()))
-	}
-
-	// History still includes the old branch tip after rewinding to the root.
-	code, tree := doJSON(http.MethodGet, "/api/turns/tree", nil)
-	if code != http.StatusOK || tree["leafId"] != "" || len(tree["nodes"].([]any)) != 2 {
-		t.Fatalf("unexpected tree response: %d %+v", code, tree)
-	}
-	selectTip := map[string]any{"fromId": "", "entryId": entries[1].ID}
-	if code, _ := doJSON(http.MethodPost, "/api/turns/select", map[string]any{}); code != http.StatusBadRequest {
-		t.Fatalf("missing target status: %d", code)
-	}
-	if code, _ := doJSON(http.MethodPost, "/api/turns/select", selectTip); code != http.StatusOK ||
-		rt.Store().ID() != branchID || len(rt.Store().Entries()) != 2 {
-		t.Fatalf("select tip status: %d", code)
-	}
-	if code, _ := doJSON(http.MethodPost, "/api/turns/select", selectTip); code != http.StatusConflict {
-		t.Fatalf("stale selection status: %d", code)
-	}
-	if turn.Load() != 2 {
-		t.Fatal("restoring the previous path unexpectedly ran the model")
 	}
 
 	// 4. Rename & pin original session via PATCH /api/sessions/{id}.
@@ -22050,7 +21529,6 @@ import { initDirectoryPicker } from './directories.js';
 import { flushIncrementalMarkdown } from './markdown.js';
 import { initModal, openModal } from './modal.js';
 import { syncDuration } from './cards.js';
-import { refreshHistory } from './history.js';
 import {
   addItem,
   attachCardActions,
@@ -22365,17 +21843,8 @@ function connectSSE() {
     attachCardActions(rec.node, rec.item);
     scheduleFrameFlush(true);
   });
-  // History is session-wide. Refresh once after a run or idle settings
-  // change, independently of per-item stream updates and transcript paging.
-  listen('stats', (e) => {
-    applyStats(JSON.parse(e.data));
-    if (!state.runState.running) refreshHistory();
-  });
-  listen('run_state', (e) => {
-    const wasRunning = state.runState.running;
-    applyRunState(JSON.parse(e.data));
-    if (wasRunning && !state.runState.running) refreshHistory();
-  });
+  listen('stats', (e) => applyStats(JSON.parse(e.data)));
+  listen('run_state', (e) => applyRunState(JSON.parse(e.data)));
   listen('restore_draft', (e) => {
     const { text, droppedImages } = JSON.parse(e.data);
     if (text) {
@@ -22452,8 +21921,8 @@ function initControls() {
 
   el.btnUndo.addEventListener('click', () => openModal({
     title: 'Undo last turn?',
-    body: 'Move back one turn. You can resume this path in History. File changes stay on disk.',
-    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'primary', onClick: () => submitInput('/undo') }],
+    body: 'This removes the last turn from the conversation. File changes stay on disk.',
+    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'danger', onClick: () => submitInput('/undo') }],
   }));
   el.btnFork.addEventListener('click', () => submitInput('/fork'));
   el.btnCompact.addEventListener('click', () => submitInput('/compact'));
@@ -22685,11 +22154,11 @@ async function executeBranch(entryId, mode) {
   }
 }
 
-async function executeRewind(entryId, mode, fromId) {
+async function executeRewind(entryId, mode) {
   if (state.switching || state.runState.running) return;
   const sid = state.sid;
   try {
-    const res = await apiPost('/api/turns/rewind', { entryId, mode, fromId });
+    const res = await apiPost('/api/turns/rewind', { entryId, mode });
     if (state.sid === sid && res.restoredText) setComposerDraft(res.restoredText);
   } catch (err) {
     showToast(err.message);
@@ -22708,7 +22177,7 @@ async function requestRewind(entryId, mode, kind) {
     }
     const isEdit = kind === 'user' && mode === 'before';
     const title = isEdit ? 'Edit and rewind?' : 'Rewind conversation here?';
-    let body = `Go back ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'}. The current path will stay available in History.`;
+    let body = `Remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
     if (isEdit) body += ' Your original prompt will return to the composer.';
     const warn = prev.hadSideEffects
       ? 'This won’t undo file edits or shell commands.'
@@ -22719,9 +22188,9 @@ async function requestRewind(entryId, mode, kind) {
       body,
       warn,
       buttons: [
-        { label: 'Fork session', variant: 'branch', onClick: () => state.sid === sid && executeBranch(entryId, mode) },
+        { label: 'Branch instead', variant: 'branch', onClick: () => executeBranch(entryId, mode) },
         { label: 'Cancel' },
-        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'primary', onClick: () => state.sid === sid && executeRewind(entryId, mode, prev.fromId) },
+        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
       ],
     });
   } catch (err) {
@@ -22757,8 +22226,8 @@ export function attachCardActions(wrap, item) {
   const btnBranch = document.createElement('button');
   btnBranch.type = 'button';
   btnBranch.className = 'card-act-btn';
-  btnBranch.title = isUser ? 'Fork a new session before this prompt' : 'Fork a new session from here';
-  btnBranch.innerHTML = `${ICON_BRANCH}<span>Fork</span>`;
+  btnBranch.title = isUser ? 'Branch new session before this prompt' : 'Branch new session from here';
+  btnBranch.innerHTML = `${ICON_BRANCH}<span>Branch</span>`;
   btnBranch.addEventListener('click', (e) => {
     e.stopPropagation();
     executeBranch(item.entryId, mode);
@@ -24534,6 +24003,210 @@ export function initFind() {
 }
 
 ================================================
+FILE: internal/web/static/graph.js
+================================================
+import { title, phase, duration, detail, isPathTool, toolPath } from './spans.js';
+
+const svg = document.getElementById('dag');
+const zoom = document.getElementById('zoomValue');
+const caption = document.getElementById('graphDetail');
+const NS = 'http://www.w3.org/2000/svg';
+const W = 184, H = 50, X = W + 20, Y = H + 32;
+let camera, plane, bounds, dragging, spaceDown = false, frame = 0;
+const nodes = new Map();
+
+function shape(type, parent, attrs, text) {
+  const node = document.createElementNS(NS, type);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+// Spans come in scheduling order. An absent predecessor (e.g. an earlier
+// history window) is deliberately left disconnected.
+export function positions(items) {
+  const seen = new Map(), rows = [];
+  for (const item of items) {
+    const parents = (item.span.dependsOn || []).map((id) => seen.get(id)).filter(Boolean);
+    const depth = parents.reduce((rank, p) => Math.max(rank, p.depth + 1), 0);
+    const node = { item, parents, depth, y: depth * Y };
+    (rows[depth] ??= []).push(node);
+    seen.set(item.span.spanId, node);
+  }
+  for (const row of rows) row.forEach((node, i) => { node.x = (i - (row.length - 1) / 2) * X; });
+  return rows;
+}
+
+function paint() {
+  if (!plane || !camera) return;
+  const { x, y, k } = camera;
+  plane.setAttribute('transform', `translate(${Math.round(svg.clientWidth / 2 + x)} ${Math.round(y)}) scale(${k})`);
+  zoom.textContent = Math.round(k * 100) + '%';
+}
+
+function schedule() {
+  if (!frame) frame = requestAnimationFrame(() => { frame = 0; paint(); });
+}
+
+function scale(k, x = svg.clientWidth / 2, y = svg.clientHeight / 2) {
+  const next = Math.max(0.05, Math.min(3, k));
+  const ratio = next / camera.k;
+  x -= svg.clientWidth / 2;
+  Object.assign(camera, { x: x + (camera.x - x) * ratio, y: y + (camera.y - y) * ratio, k: next });
+  schedule();
+}
+
+function fitted() {
+  return Math.max(0.01, Math.min(1, (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
+}
+
+// Open at reading size. Only an explicit Fit should shrink the labels.
+function resetZoom(selected) {
+  const node = [...nodes.values()].find((n) => n.id === selected) || nodes.values().next().value;
+  if (!node) return;
+  const y = Math.min(20, (svg.clientHeight - H - 48) / 2 - node.y);
+  Object.assign(camera, { x: -node.x, y, k: 1, fresh: false });
+}
+
+function control(action) {
+  if (!camera) return;
+  if (action === 'fit' || action === 'reset') {
+    if (action === 'reset') resetZoom(svg.querySelector('[aria-pressed="true"]')?.dataset.target);
+    else Object.assign(camera, { x: 0, y: 20, k: fitted(), fresh: false });
+    schedule();
+  } else {
+    scale(camera.k * (action === 'in' ? 1.2 : 1 / 1.2));
+  }
+}
+
+function updateNode(item) {
+  const node = nodes.get(item.span.spanId);
+  const status = phase(item);
+  const summary = detail(item).replace(/\s+/g, ' ').trim() || status;
+  if (node.status === status && node.summary === summary && node.id === item.id) return;
+  const label = title(item), elapsed = duration(item);
+  Object.assign(node, { status, summary, id: item.id });
+  node.g.dataset.target = item.id;
+  node.g.dataset.phase = status;
+  node.g.setAttribute('aria-label', [label, summary, status, elapsed].join(', '));
+  node.title.textContent = label + ' · ' + summary;
+  node.latency.textContent = elapsed;
+  // A path shows its file name, elided from the start.
+  const file = isPathTool(item) && toolPath(item).split(/[\\/]/).pop();
+  node.caption.textContent = file ? (file.length > 22 ? '…' + file.slice(-21) : file)
+    : summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
+}
+
+export function drawGraph(items, view, selected) {
+  camera = view;
+  // The unpinned "Latest" choice can move to a new run while Trace is open.
+  if (camera.run !== items[0].span.runId) {
+    camera.run = items[0].span.runId;
+    camera.fresh = true;
+  }
+  // The scheduler never changes the predecessors of an existing span.
+  // Keep geometry, DOM focus and pointer capture across status updates.
+  if (nodes.size === items.length && items.every((item) => nodes.has(item.span.spanId))) {
+    items.forEach(updateNode);
+    if (camera.fresh) resetZoom(selected);
+    paint();
+    return;
+  }
+  caption.hidden = true;
+  nodes.clear();
+  const rows = positions(items);
+  bounds = { width: Math.max(...rows.map((row) => row.length)) * X - 20, height: rows.length * Y - 32 };
+  svg.replaceChildren();
+  plane = shape('g', svg, {});
+  for (const row of rows) {
+    for (const { x, y, item, parents } of row) {
+      for (const p of parents) {
+        const middle = y - 16;
+        shape('path', plane, {
+          d: `M${p.x} ${p.y + H} C${p.x} ${middle + 8} ${x} ${middle - 8} ${x} ${y}`,
+          'vector-effect': 'non-scaling-stroke',
+        });
+      }
+      const g = shape('g', plane, {
+        transform: `translate(${x - W / 2} ${y})`, role: 'button', tabindex: '-1',
+      });
+      const tooltip = shape('title', g, {});
+      shape('rect', g, { x: .5, y: .5, width: W - 1, height: H - 1, rx: 5, 'vector-effect': 'non-scaling-stroke' });
+      shape('text', g, { x: 12, y: 20, class: 'op' }, title(item).slice(0, 13));
+      nodes.set(item.span.spanId, {
+        g, x, y, title: tooltip,
+        latency: shape('text', g, { x: W - 12, y: 20, 'text-anchor': 'end', class: 'latency' }),
+        caption: shape('text', g, { x: 12, y: 38 }),
+      });
+      updateNode(item);
+    }
+  }
+  if (camera.fresh) resetZoom(selected);
+  paint();
+}
+
+export function initGraph() {
+  new ResizeObserver(schedule).observe(svg);
+  document.querySelectorAll('[data-zoom]').forEach((b) => { b.onclick = () => control(b.dataset.zoom); });
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.isComposing || !svg.matches(':hover') ||
+        (e.target !== document.body && !svg.contains(e.target))) return;
+    spaceDown = true;
+    e.preventDefault();
+  }, true);
+  window.addEventListener('keyup', (e) => { if (e.code === 'Space') spaceDown = false; });
+  window.addEventListener('blur', () => { spaceDown = false; });
+  svg.addEventListener('wheel', (e) => {
+    if (!camera) return;
+    e.preventDefault();
+    const rect = svg.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) scale(camera.k * Math.exp(-e.deltaY / 260), e.clientX - rect.left, e.clientY - rect.top);
+    else {
+      camera.x -= e.deltaX;
+      camera.y -= e.deltaY;
+      schedule();
+    }
+  }, { passive: false });
+  svg.addEventListener('pointerdown', (e) => {
+    if (e.button || (!spaceDown && e.target.closest('[data-target]')) || !camera) return;
+    svg.focus({ preventScroll: true });
+    svg.setPointerCapture(e.pointerId);
+    dragging = { id: e.pointerId, x: e.clientX - camera.x, y: e.clientY - camera.y };
+  });
+  svg.addEventListener('pointermove', (e) => {
+    if (dragging?.id !== e.pointerId) return;
+    camera.x = e.clientX - dragging.x;
+    camera.y = e.clientY - dragging.y;
+    schedule();
+  });
+  svg.addEventListener('lostpointercapture', () => { dragging = null; });
+  svg.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (['+', '=', '-', '0'].includes(e.key)) {
+      e.preventDefault();
+      control(e.key === '0' ? 'fit' : e.key === '-' ? 'out' : 'in');
+    }
+  });
+  // SVG titles supply hover text. Keep keyboard details outside the zoomed plane.
+  svg.addEventListener('focusout', () => { caption.hidden = true; });
+  svg.addEventListener('focusin', (e) => {
+    if (e.target === svg || !camera) return;
+    if (e.target.matches(':focus-visible')) {
+      caption.textContent = e.target.getAttribute('aria-label');
+      caption.hidden = false;
+    }
+    const node = e.target.getBoundingClientRect(), rect = svg.getBoundingClientRect();
+    const bottom = rect.bottom - Math.max(48, caption.offsetHeight + 16);
+    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > bottom) {
+      camera.x += rect.x + rect.width / 2 - node.x - node.width / 2;
+      camera.y += rect.y + rect.height / 2 - node.y - node.height / 2;
+      schedule();
+    }
+  });
+}
+
+================================================
 FILE: internal/web/static/harness.css
 ================================================
 /* Inspector and trace surfaces. The console shares primitives from app.css;
@@ -24718,10 +24391,12 @@ FILE: internal/web/static/harness.css
   .path-value, #overview { min-height: 44px; }
 }
 
-/* Event index, time axis and conversation history */
+/* Event index, time axis and topology */
 #trace { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .trace-controls, .trace-range { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 24px; }
 .trace-controls { min-height: 52px; padding-block: 10px; flex-wrap: wrap; }
+#eventsTitle { margin: 0; font: 600 16px/22px var(--sans); }
+#zoomValue { min-width: 54px; font: var(--font-caption); }
 #runPicker {
   min-width: 0;
   height: 30px;
@@ -24814,86 +24489,35 @@ FILE: internal/web/static/harness.css
 [data-phase="Tool call"] .track i { background: var(--tool); }
 [data-phase="Running"] .track i { background: var(--green); }
 :is([data-phase="Running"], [data-phase="Tool call"]) .track i { animation: breathe 1.6s ease-in-out infinite; }
-#historyPanel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.history-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  border-block: 1px solid var(--row);
-  padding: 6px 20px;
-  color: var(--text-muted);
-  font: var(--font-control);
-}
-#historyCurrent { flex: none; }
-#historyList {
-  --indent: 20px;
-  flex: 1;
-  min-height: 0;
-  padding: 12px 16px 28px;
+#graph { position: relative; flex: 1; min-height: 0; border-top: 1px solid var(--row); }
+#dag { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; user-select: none; cursor: grab; }
+#dag:active { cursor: grabbing; }
+#dag:focus-visible { outline-offset: -2px; }
+#dag [role="button"] { cursor: pointer; }
+#dag rect { fill: var(--surface); stroke: var(--border-strong); }
+#dag path { fill: none; stroke: var(--text-muted); }
+#dag text { fill: var(--text-muted); font: 400 11px/16px var(--mono); }
+#dag .op { fill: var(--text); font: 600 13px/20px var(--sans); }
+#dag [role="button"]:hover rect { fill: var(--surface-hover); }
+#dag [aria-pressed="true"] rect { fill: var(--tint); stroke: var(--text-secondary); }
+#dag [role="button"]:focus-visible rect { stroke: var(--link); stroke-width: 2; }
+#dag [data-phase="Tool call"] .op { fill: var(--tool); }
+#dag [data-phase="Running"] .op { fill: var(--green); }
+#dag [data-phase="Failed"] .op { fill: var(--red); }
+#dag [data-phase="Failed"] rect { stroke: color-mix(in srgb, var(--red) 55%, var(--border-strong)); }
+#graphDetail {
+  position: absolute;
+  inset: auto 194px 12px 12px;
+  font: var(--font-data);
+  overflow-wrap: anywhere;
+  max-height: 35%;
   overflow: auto;
-  overscroll-behavior: contain;
+  border-radius: var(--r-sm);
+  padding: 6px 10px;
+  background: var(--surface);
+  box-shadow: var(--lift);
 }
-.history-row {
-  position: relative;
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 6px 12px 6px 30px;
-  text-align: left;
-  border: 0;
-  border-radius: var(--r);
-  background: none;
-  color: var(--text-secondary);
-}
-.history-row::before, .history-branch::before {
-  content: "";
-  position: absolute;
-  left: 13px;
-  top: 0;
-  bottom: 0;
-  border-left: 1px solid var(--border-strong);
-}
-.history-row[data-entry=""]::before { top: 50%; }
-.history-row:last-child::before { bottom: 50%; }
-.history-row::after {
-  content: "";
-  position: absolute;
-  left: 9px;
-  width: 7px;
-  height: 7px;
-  background: var(--bg);
-  border: 1px solid var(--text-muted);
-  border-radius: 50%;
-}
-.history-branch { position: relative; padding-left: var(--indent); }
-.history-branch.last::before { bottom: auto; height: 22px; }
-.history-branch > .history-row:first-child::before {
-  top: 50%;
-  left: calc(13px - var(--indent));
-  width: var(--indent);
-  border: 0;
-  border-top: 1px solid var(--border-strong);
-  border-right: 1px solid var(--border-strong);
-}
-.history-row strong { font: 600 14px/20px var(--sans); }
-.history-label { font: var(--font-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.history-row small { color: var(--text-muted); font: var(--font-caption); }
-.history-row small:last-child { margin-left: auto; }
-.history-row.on-path { color: var(--text); }
-.history-row.on-path::after { border-color: var(--green); background: var(--green); }
-.history-row:enabled:hover { background: var(--surface-hover); }
-.history-row:disabled { color: var(--text-muted); }
-.history-row[aria-current] { background: var(--diff-add-bg); }
-.history-row[aria-current] small { color: var(--green); }
-.history-row[aria-current]::after { box-shadow: 0 0 0 3px var(--bg), 0 0 0 4px var(--green); }
-@container stage (max-width: 526px) {
-  #historyList { --indent: 10px; padding-inline: 5px; }
-  .history-head { padding-inline: 12px; }
-  .history-row { gap: 6px; padding-right: 6px; }
-}
+.graph-controls { position: absolute; right: 12px; bottom: 12px; box-shadow: var(--lift); }
 @container stage (max-width: 760px) {
   .trace-controls, .trace-range, .trace-head, .trace-row { gap: 10px; padding-inline: 14px; }
   .ticks span:nth-child(even) { display: none; }
@@ -24921,16 +24545,17 @@ import { syncPickers } from './pickers.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
-import { showHistory, hideHistory } from './history.js';
+import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
 import { icon, title, detail, duration, phase, endMs, isPathTool, toolPath } from './spans.js';
 
 const $ = (id) => document.getElementById(id);
-const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline');
+const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline'), graph = $('graph');
 const sessions = new Map();
+const camera = () => ({ x: 0, y: 20, k: 1, fresh: true });
 const initial = () => ({
   tracing: false, inspector: false, mode: '', run: '', selected: null, stable: null,
-  errors: false, scroll: 0,
+  errors: false, camera: camera(), scroll: 0,
 });
 let view = initial(), activeSid, structuralFrame, clock, liveRows = [], marks = [], axis, shown = [];
 let selectedNode;
@@ -24950,7 +24575,7 @@ function highlight() {
   selectedNode?.classList.remove('inspected');
   selectedNode = state.items.get(view.selected)?.node;
   if (view.inspector) selectedNode?.classList.add('inspected');
-  const targets = timeline.querySelectorAll('[data-target]');
+  const targets = (graph.hidden ? timeline : graph).querySelectorAll('[data-target]');
   let current = null;
   for (const target of targets) {
     const selected = target.dataset.target === view.selected;
@@ -24979,13 +24604,15 @@ function choose(id) {
   if (!item) return;
   rememberSelection(item);
   if (item.span) {
+    // A selection made elsewhere should be visible on the next visit to DAG.
+    if (!view.tracing || graph.hidden) view.camera = camera();
     view.run = item.span.runId;
     picker.value = view.run;
   } else view.mode = 'events';
   toggleInspector(true, true);
 }
 
-function setView(tracing, user = true, focusId) {
+function setView(tracing, user = true) {
   if (tracing && state.find.open) closeFindBar();
   if (tracing && user) rememberPosition();
   if (view.tracing && !tracing) view.scroll = timeline.scrollTop;
@@ -24998,10 +24625,9 @@ function setView(tracing, user = true, focusId) {
   const previous = tracing ? $('traceTab') : el.consoleTab;
   if (document.activeElement === previous) (tracing ? el.consoleTab : $('traceTab')).focus();
   if (tracing) {
-    renderTrace(focusId);
+    renderTrace();
     timeline.scrollTop = view.scroll;
   } else {
-    hideHistory();
     liveRows = [];
     if (!user && state.followTail) scrollToBottom(false);
     if (user) {
@@ -25129,7 +24755,7 @@ function refreshClock() {
   if (state.runState.running && state.connected && !document.hidden) clock = setInterval(() => tick(Date.now()), 125);
 }
 
-function renderTrace(focusId) {
+function renderTrace() {
   const previous = document.activeElement.closest('[data-target]')?.dataset.target;
   const items = [...state.items.values()].map((r) => r.item);
   const runs = new Map();
@@ -25141,29 +24767,19 @@ function renderTrace(focusId) {
   const ids = [...runs.keys()].reverse();
   if (view.run && !runs.has(view.run)) view.run = '';
   const run = runs.get(view.run || ids[0]) || [];
-  const history = view.mode === 'history';
-  const mode = history || run.length ? view.mode || 'waterfall' : 'events';
+  const mode = !run.length ? 'events' : view.mode || 'waterfall';
   const events = mode === 'events';
+  const dag = mode === 'dag';
   const timed = mode === 'waterfall';
   // Use the entire loaded window so filtering never changes the columns.
   const hasTiming = runs.size > 0;
-  trace.querySelector('[data-mode="waterfall"]').hidden = !hasTiming;
+  trace.querySelector('.trace-controls .segments').hidden = !hasTiming;
+  $('eventsTitle').hidden = hasTiming;
   for (const b of trace.querySelectorAll('[data-mode]')) {
     b.setAttribute('aria-pressed', b.dataset.mode === mode);
   }
-  picker.hidden = events || history;
-  $('errorsOnly').hidden = history;
-  trace.querySelector('.trace-range').hidden = history;
-  timeline.hidden = history;
-  if (history) {
-    liveRows = [];
-    marks = [];
-    axis = null;
-    showHistory(focusId);
-    return;
-  }
-  hideHistory();
   const selectedRun = view.run;
+  picker.hidden = events;
   picker.replaceChildren(new Option('Latest · ' + (ids[0] || '').slice(0, 8), ''));
   for (const id of ids) picker.add(new Option('Run · ' + id, id));
   picker.value = selectedRun;
@@ -25184,7 +24800,7 @@ function renderTrace(focusId) {
   $('past').hidden = !state.start;
   $('future').hidden = !state.detached;
   const windowLabel = paged ? ` · Events ${state.start + 1}–${state.start + items.length} of ${state.total}` : '';
-  const count = events ? 'events' : 'spans';
+  const count = events ? 'events' : dag ? 'nodes' : 'spans';
   $('range').textContent = `${shown.length} ${count} · ${failures.length} failed${windowLabel}`;
   const scroll = timeline.scrollTop;
   liveRows = [];
@@ -25193,11 +24809,19 @@ function renderTrace(focusId) {
   timeline.replaceChildren();
   timeline.classList.toggle('timed', timed);
   timeline.classList.toggle('untimed', !hasTiming);
+  timeline.hidden = dag && shown.length > 0;
+  graph.hidden = !timeline.hidden;
   if (!shown.length) {
     const empty = document.createElement('div');
     empty.className = 'trace-empty';
     empty.textContent = view.errors ? 'No failed events in this view.' : 'Send a prompt or run a shell command to start tracing.';
     timeline.append(empty);
+  } else if (dag) {
+    drawGraph(shown, view.camera, view.selected);
+    graph.querySelectorAll('[data-target]').forEach((node) => {
+      const it = state.items.get(node.dataset.target).item;
+      if (it.span.endOffsetMs == null) liveRows.push({ it, label: node.querySelector('.latency') });
+    });
   } else {
     const head = document.createElement('div');
     head.className = 'trace-head';
@@ -25215,27 +24839,27 @@ function renderTrace(focusId) {
   tick(Date.now());
   highlight();
   if (previous) {
-    const list = timeline.querySelectorAll('[data-target]');
+    const list = (dag ? graph : timeline).querySelectorAll('[data-target]');
     [...list].find((n) => n.dataset.target === previous)?.focus({ preventScroll: true });
   }
 }
 
 // Structure changes are coalesced independently of token flushes. A delta can
-// only touch the selected inspector leaf, never history or the session list.
+// only touch the selected inspector leaf, never the graph or the session list.
 export function changed(id) {
   if (view.selected === id) {
     const rec = state.items.get(id);
     rememberSelection(rec?.item);
     inspect(rec);
   }
-  if (!view.tracing || view.mode === 'history' || structuralFrame) return;
+  if (!view.tracing || structuralFrame) return;
   structuralFrame = requestAnimationFrame(() => {
     structuralFrame = 0;
     if (view.selected && !state.items.has(view.selected)) {
       rememberSelection(null);
       inspect(null);
     }
-    if (view.tracing && view.mode !== 'history') renderTrace();
+    if (view.tracing) renderTrace();
   });
 }
 
@@ -25271,9 +24895,14 @@ export function syncUsage() {
 function handleKeys(e) {
   if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
   const target = e.target.closest('[data-target]');
-  if (!target) return;
-  const nodes = [...timeline.querySelectorAll('[data-target]')];
+  if (!target && e.target !== $('dag')) return;
+  const nodes = [...(graph.hidden ? timeline : graph).querySelectorAll('[data-target]')];
   const i = nodes.indexOf(target);
+  if (!graph.hidden && target && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    choose(target.dataset.target);
+    return;
+  }
   const index = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: nodes.length - 1 }[e.key];
   if (index == null) return;
   e.preventDefault();
@@ -25281,13 +24910,7 @@ function handleKeys(e) {
 }
 
 export function initHarness() {
-  state.openHistory = (entryId) => {
-    view.mode = 'history';
-    rememberSelection(null);
-    dismissInspector();
-    setView(true, !view.tracing, entryId);
-  };
-  $('btnHistory').onclick = () => state.openHistory();
+  initGraph();
   initInspector(dismissInspector, () => { rememberSelection(null); toggleInspector(true, true); });
   state.onStream = updateStream;
   state.onRange = restoreWorkspace;
@@ -25304,7 +24927,6 @@ export function initHarness() {
     const target = e.target.closest('[data-target]');
     if (target) { choose(target.dataset.target); return; }
     const mode = e.target.closest('[data-mode]')?.dataset.mode;
-    if (mode === 'history') { state.openHistory(); return; }
     if (mode) {
       if (mode !== 'events' && !state.items.get(view.selected)?.item.span) rememberSelection(null);
       view.mode = mode;
@@ -25314,12 +24936,14 @@ export function initHarness() {
   });
   picker.onchange = () => {
     view.run = picker.value;
+    view.camera = camera();
     rememberSelection(null);
     renderTrace();
     inspect(null);
   };
   $('errorsOnly').onclick = () => {
     view.errors = !view.errors;
+    view.camera = camera();
     renderTrace();
   };
   $('past').onclick = () => loadRange({ start: Math.max(0, state.start - 120) });
@@ -25338,170 +24962,6 @@ export function initHarness() {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
 }
-
-================================================
-FILE: internal/web/static/history.js
-================================================
-// Conversation history uses entry IDs across the whole session. The event
-// timeline has a separate, windowed set of transient display IDs.
-import { apiMethod, apiPost, el, state, showToast } from './state.js';
-import { openModal } from './modal.js';
-
-const panel = document.getElementById('historyPanel');
-const list = document.getElementById('historyList');
-const status = document.getElementById('historyStatus');
-const roles = { root: 'Start', user: 'You', assistant: 'Model', result: 'Tools',
-  bash: 'Shell', compaction: 'Summary', config: 'Settings' };
-let request;
-let switching = false;
-
-function select(node, leafId, sid) {
-  if (state.switching || state.sid !== sid || switching) return;
-  if (node.id === leafId) { el.consoleTab.click(); return; }
-  if (state.runState.running) { showToast('Stop the active run before switching paths.'); return; }
-  openModal({
-    title: 'Continue from here?',
-    body: 'Your current path will stay in History. Resume at “' + (node.label || roles[node.kind]) + '”?',
-    warn: 'File edits and shell actions stay in effect.',
-    buttons: [
-      { label: 'Cancel' },
-      { label: 'Continue here', variant: 'primary', onClick: async () => {
-        if (state.switching || state.sid !== sid || switching) return;
-        switching = true;
-        try {
-          await apiPost('/api/turns/select', { entryId: node.id, fromId: leafId });
-          if (state.sid === sid) el.consoleTab.click();
-        } catch (err) {
-          if (state.sid === sid) { showToast(err.message); refreshHistory(); }
-        } finally {
-          switching = false;
-        }
-      } },
-    ],
-  });
-}
-
-// Indent only at forks: long conversations stay readable on narrow screens.
-// Walk iteratively so long linear logs cannot exhaust the JS call stack.
-function render({ nodes, leafId }, sid, focusId) {
-  const root = { id: '', kind: 'root', label: 'Start of conversation', children: [] };
-  const byId = new Map([['', root]]);
-  for (const node of nodes) {
-    node.children = [];
-    byId.set(node.id, node);
-    byId.get(node.parentId).children.push(node);
-  }
-  for (let node = byId.get(leafId); node; node = byId.get(node.parentId)) node.active = true;
-
-  const frag = document.createDocumentFragment();
-  const stack = [{ node: root, parent: frag, depth: 0 }];
-  let tips = 0, current, match;
-  while (stack.length) {
-    const { node, parent, depth, branch } = stack.pop();
-    const row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'history-row';
-    row.dataset.entry = node.id;
-    row.classList.toggle('on-path', !!node.active);
-    row.tabIndex = -1;
-    const role = document.createElement('strong');
-    role.textContent = roles[node.kind] || 'Entry';
-    const label = document.createElement('span');
-    label.className = 'history-label';
-    label.textContent = node.label || (node.kind === 'user' ? 'Attachment' : 'Message');
-    const tag = document.createElement('small');
-    if (node.id === leafId) {
-      current = row;
-      row.setAttribute('aria-current', 'true');
-      tag.textContent = 'Current';
-    } else if (node.pairedCall) {
-      row.disabled = true;
-      tag.textContent = 'Call';
-    } else if (!node.children.length) {
-      tag.textContent = 'Tip';
-    }
-    if (node.id === focusId) {
-      if (node.pairedCall) focusId = node.children.find((child) => child.kind === 'result')?.id;
-      else match = row;
-    }
-    if (!node.children.length && node !== root) tips++;
-    row.title = node.pairedCall ? 'Select the tool results to keep the call and response together.' : label.textContent;
-    if (branch) {
-      const badge = document.createElement('small');
-      badge.className = 'branch-number';
-      badge.textContent = branch;
-      row.append(badge);
-    }
-    row.append(role, label, tag);
-    row.onclick = () => select(node, leafId, sid);
-    parent.append(row);
-    const split = node.children.length > 1;
-    const children = node.children.map((child, i) => {
-      let group = parent;
-      if (split && depth < 8) {
-        group = document.createElement('div');
-        group.className = 'history-branch';
-        if (i === node.children.length - 1) group.classList.add('last');
-        parent.append(group);
-      }
-      return { node: child, parent: group, depth: depth + Number(split),
-        branch: split ? (i + 1) + '/' + node.children.length : '' };
-    });
-    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
-  }
-  const focus = match || current;
-  focus.tabIndex = 0;
-  list.replaceChildren(frag);
-  status.textContent = nodes.length ? tips + (tips === 1 ? ' path' : ' paths') + ' · Select a point to continue' : 'No saved messages yet';
-  focus.scrollIntoView({ block: 'center' });
-  if (match) match.focus({ preventScroll: true });
-}
-
-export function hideHistory() {
-  request?.abort();
-  panel.hidden = true;
-}
-
-export async function refreshHistory(focusId) {
-  if (panel.hidden || state.switching) return;
-  request?.abort();
-  request = new AbortController();
-  const { signal } = request;
-  const sid = state.sid;
-  if (panel.dataset.sid !== sid) {
-    list.replaceChildren();
-    status.textContent = 'Loading history…';
-    panel.dataset.sid = sid;
-  }
-  try {
-    const tree = await apiMethod('GET', '/api/turns/tree', undefined, signal);
-    if (signal.aborted || sid !== state.sid) return;
-    render(tree, sid, focusId);
-  } catch (err) {
-    if (signal.aborted || sid !== state.sid) return;
-    list.replaceChildren();
-    status.textContent = err.message;
-  }
-}
-
-export function showHistory(focusId) {
-  panel.hidden = false;
-  refreshHistory(focusId);
-}
-
-document.getElementById('historyCurrent').onclick = () => {
-  const row = list.querySelector('[aria-current="true"]');
-  row?.focus();
-  row?.scrollIntoView({ block: 'center' });
-};
-list.addEventListener('keydown', (e) => {
-  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-  const rows = [...list.querySelectorAll('button:enabled')];
-  const index = rows.indexOf(e.target);
-  const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: rows.length - 1 }[e.key];
-  e.preventDefault();
-  rows[Math.max(0, Math.min(rows.length - 1, next))]?.focus();
-});
 
 ================================================
 FILE: internal/web/static/index.html
@@ -25610,10 +25070,6 @@ FILE: internal/web/static/index.html
             <span>Expand tools</span>
           </button>
           <span class="menu-sep" role="separator"></span>
-          <button id="btnHistory" role="menuitem" tabindex="-1" type="button" aria-controls="historyPanel">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 7.5v9M6 9c0 6 12 0 12 7.5"/></svg>
-            <span>Conversation history</span>
-          </button>
           <button id="btnUndo" role="menuitem" tabindex="-1" type="button" title="/undo">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
             <span>Undo last turn</span>
@@ -25640,12 +25096,13 @@ FILE: internal/web/static/index.html
     <div class="work-area">
       <div class="stage">
         <span id="life" class="sr-only" role="status">Idle</span>
-        <section id="trace" aria-label="Trace and conversation history" hidden>
+        <section id="trace" aria-label="Execution trace" hidden>
           <div class="trace-controls">
+            <h2 id="eventsTitle" hidden>Events</h2>
             <div class="segments" role="group" aria-label="Trace view">
               <button type="button" data-mode="events">Events</button>
               <button type="button" data-mode="waterfall">Waterfall</button>
-              <button type="button" data-mode="history" aria-controls="historyPanel">History</button>
+              <button type="button" data-mode="dag">DAG</button>
             </div>
             <select id="runPicker" aria-label="Run"></select>
             <button class="quiet" type="button" id="errorsOnly" aria-pressed="false">Errors</button>
@@ -25656,13 +25113,16 @@ FILE: internal/web/static/index.html
             <button class="quiet" id="future" type="button" hidden>Later</button>
           </div>
           <div id="timeline" aria-label="Trace events"></div>
-          <section id="historyPanel" aria-label="Conversation history" hidden>
-            <div class="history-head">
-              <span id="historyStatus" role="status"></span>
-              <button id="historyCurrent" class="quiet" type="button">Jump to current</button>
+          <div id="graph" hidden>
+            <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
+            <div id="graphDetail" aria-hidden="true" hidden></div>
+            <div class="graph-controls segments" role="group" aria-label="Graph zoom">
+              <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
+              <button type="button" data-zoom="reset" title="Reset zoom" id="zoomValue">100%</button>
+              <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
+              <button type="button" data-zoom="fit" title="Fit graph (0)">Fit</button>
             </div>
-            <div id="historyList" role="group" aria-label="Saved paths"></div>
-          </section>
+          </div>
         </section>
     <div id="findBar" role="search" class="find-bar is-hidden">
       <div class="find-inner">
@@ -25876,7 +25336,7 @@ FILE: internal/web/static/index.html
     <div>Find in conversation<span><kbd>Ctrl</kbd> <kbd>F</kbd></span></div>
     <div>Move between events<span><kbd>↑</kbd> / <kbd>↓</kbd></span></div>
     <div>Inspect event<span><kbd>Enter</kbd></span></div>
-    <div>Choose a point in History<span><kbd>↑</kbd> / <kbd>↓</kbd> / <kbd>Enter</kbd></span></div>
+    <div>Zoom in, out or fit<span><kbd>+</kbd> / <kbd>−</kbd> / <kbd>0</kbd></span></div>
     <div>Dismiss a panel or stop the run<span><kbd>Esc</kbd></span></div>
   </div>
 </dialog>
@@ -27862,7 +27322,6 @@ export const state = {
   total: 0,
   detached: false,
   selectSession: null,
-  openHistory: null,
   reconnect: null,
   stats: null,
   runState: { running: false, runningPrompt: false, runLabel: '', startedAtMs: 0, queuedCount: 0 },
@@ -28501,11 +27960,6 @@ export async function loadRange(params, pos = null, signal) {
       credentials: 'same-origin',
       signal: request.signal,
     });
-    // Full-session search can also match an inactive path.
-    if (res.status === 404 && params.entry && !request.signal.aborted && sid === state.sid) {
-      state.openHistory?.(params.entry);
-      return;
-    }
     if (!res.ok) throw new Error('History moved. Try again.');
     const page = await res.json();
     if (request.signal.aborted || sid !== state.sid) return;
@@ -29483,7 +28937,7 @@ function snapshot(id) {
     thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'],
     commands: [
       ['help', 'Commands and shortcuts'], ['model', 'Choose a model'], ['thinking', 'Set thinking effort'],
-      ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Rewind one turn'],
+      ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Remove last turn'],
     ].map(([name, description]) => ({ name, description })),
     items, runState: { running: false, outcome: items.length ? 'Done' : 'Idle' },
   };
@@ -29543,12 +28997,6 @@ async function serve(req, res, host) {
       return;
     }
     if (pathname === '/api/sessions') return json({ sessions });
-    if (pathname === '/api/turns/tree') {
-      const { items } = snapshot(searchParams.get('sid') || 'welcome');
-      const nodes = items.map(({ entryId, kind, text }, i) =>
-        ({ id: entryId, parentId: items[i - 1]?.entryId || '', kind, label: text.slice(0, 96) }));
-      return json({ leafId: nodes.at(-1)?.id || '', nodes });
-    }
     if (pathname === '/api/jobs') return json([]);
     if (pathname === '/api/sessions/search') return json({ results: [] });
     if (pathname === '/api/directories') {
@@ -29654,17 +29102,9 @@ test('desktop console and trace', async (t) => {
   await t.test('timing controls follow the window, selection opens Inspector', async () => {
     await page.click('#traceTab');
     assert.ok(await page.locator('#inspector').isHidden());
-    assert.ok(await page.locator('[data-mode=events]').isVisible());
+    assert.ok(await page.locator('#eventsTitle').isVisible());
     assert.equal(await page.locator('#timeline .latency').count(), 0);
-    assert.ok(await page.locator('[data-mode=waterfall]').isHidden());
-    assert.equal(await page.locator('[data-mode=dag]').count(), 0);
-    await page.click('[data-mode=history]');
-    await page.waitForSelector('#historyList [aria-current=true]');
-    assert.equal(await page.locator('.history-row').count(), 3);
-    await page.click('#historyCurrent');
-    await page.keyboard.press('ArrowUp');
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.entry), '1');
-    await page.click('[data-mode=events]');
+    assert.ok(await page.locator('[data-mode=dag]').isHidden());
     const path = 'example/'.repeat(18) + 'SessionInspector.tsx';
     const reads = Array.from({ length: 12 }, (_, i) => ({
       kind: 'tool', id: 't' + i, toolName: 'read', toolDone: true,
@@ -29682,8 +29122,24 @@ test('desktop console and trace', async (t) => {
     assert.match(await row.getAttribute('title'), /offset=9, limit=4/);
     await row.click();
     assert.ok(await page.locator('#inspector').isVisible());
+    await page.click('[data-mode=dag]');
+    assert.equal(await page.textContent('#zoomValue'), '100%');
+    const selected = page.locator('#dag [aria-pressed=true]');
+    const graph = await page.locator('#dag').boundingBox();
+    const box = await selected.boundingBox();
+    assert.ok(box.y >= graph.y && box.y + box.height <= graph.y + graph.height);
+    await page.click('[data-zoom=fit]');
+    await page.waitForFunction(() => parseInt(document.getElementById('zoomValue').textContent) < 100);
+    await selected.press('ArrowUp');
+    await page.waitForSelector('#graphDetail');
+    assert.match(await page.textContent('#graphDetail'), /source9\.go/);
+    await page.click('#zoomValue');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '100%');
     await page.click('[data-mode=events]');
-    assert.equal(await page.locator('.trace-row[aria-pressed=true]').getAttribute('data-target'), 't10');
+    await page.locator('.trace-row[data-target=t0]').click();
+    await page.click('[data-mode=dag]');
+    const first = await selected.boundingBox();
+    assert.ok(first.y >= graph.y && first.y + first.height <= graph.y + graph.height);
     await page.click('#closeInspector');
     await page.click('#consoleTab');
     await page.click('#traceTab');
@@ -30519,7 +29975,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
-  await t.test('parallel calls share selection and timings across Console, Waterfall and Events', async () => {
+  await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
     writeFileSync(join(dir, 'first.txt'), 'first result');
     writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
     traceTurn = 1;
@@ -30542,8 +29998,12 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await rows.nth(2).click();
     await page.locator('#inspectBody').getByText(/second result/).first().waitFor();
     const id = await rows.nth(2).getAttribute('data-target');
-    await page.click('[data-mode="events"]');
-    assert.equal(await page.locator('#timeline [aria-pressed="true"]').getAttribute('data-target'), id);
+    await page.click('[data-mode="dag"]');
+    assert.equal(await page.locator('#dag [data-target]').count(), 4);
+    assert.equal(await page.locator('#dag path').count(), 4);
+    assert.equal(await page.locator('#dag [aria-pressed="true"]').getAttribute('data-target'), id);
+    await page.click('[data-zoom="in"]');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '120%');
     await page.click('[data-mode="waterfall"]');
     assert.equal(await rows.nth(2).getAttribute('tabindex'), '0');
     await rows.nth(2).focus();
@@ -30676,65 +30136,6 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await page.click('#rowMenu [data-action="rename"]');
     await page.locator('.sess-rename-input').press('Escape');
     assert.equal(await page.locator('.sess-rename-input').count(), 0);
-  });
-
-  await t.test('edit preserves the previous path and History can switch back in the same session', async () => {
-    const sid = await page.evaluate(() => sessionStorage.getItem('selected'));
-    const prompt = page.locator('.msg-user').filter({ hasText: 'Read both files' });
-    await box.fill('');
-    await prompt.hover();
-    await prompt.locator('[title^="Rewind"]').click();
-    await page.getByRole('button', { name: 'Edit & rewind' }).click();
-    await page.waitForFunction(() => document.getElementById('composer').value === 'Read both files');
-    await prompt.waitFor({ state: 'detached' });
-    await box.fill('Alternate request');
-    await box.press('Enter');
-    await page.waitForSelector('#life[data-phase="Done"]');
-    await page.click('#btnMore');
-    await page.click('#btnHistory');
-    await page.waitForSelector('#historyList [aria-current=true]');
-    assert.match(await page.textContent('#historyStatus'), /2 paths/);
-    const original = page.locator('.history-row').filter({ hasText: 'Read both files.' });
-    const alternate = await page.locator('.history-row[aria-current=true]').getAttribute('data-entry');
-    assert.equal(await page.locator('.history-row:disabled').count(), 1);
-    await page.setViewportSize({ width: 320, height: 640 });
-    assert.ok(await page.locator('#historyList').evaluate((el) => el.scrollWidth <= el.clientWidth));
-    await original.click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
-    assert.equal(await page.locator('#transcript').getByText('Alternate request').count(), 0);
-    await page.setViewportSize({ width: 1366, height: 768 });
-    await page.click('#traceTab');
-    await page.locator('.history-row[data-entry="' + alternate + '"]').click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Alternate request', { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => sessionStorage.getItem('selected')), sid);
-    await box.fill('Unsent draft');
-  });
-
-  await t.test('undo, search across paths and resume from an empty root', async () => {
-    await page.click('#btnMore');
-    await page.click('#btnUndo');
-    await page.getByRole('button', { name: 'Undo turn' }).click();
-    await page.locator('#transcript').getByText('Alternate request', { exact: true }).waitFor({ state: 'detached' });
-    await page.fill('#sbSearch', 'Alternate request');
-    await page.locator('.search-snippet').filter({ hasText: 'Alternate request' }).click();
-    await page.waitForSelector('.history-row:focus');
-    assert.match(await page.textContent('.history-row:focus'), /Alternate request/);
-    await page.click('#sbSearchClear');
-    await page.locator('.history-row[data-entry=""]').click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await cover.waitFor();
-    await page.reload();
-    await cover.waitFor();
-    await page.waitForSelector('.sess-row.current');
-    await page.click('#traceTab');
-    await page.click('[data-mode=history]');
-    await page.waitForSelector('.history-row[data-entry=""][aria-current=true]');
-    await page.locator('.history-row').filter({ hasText: 'Read both files.' }).click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
-    await box.fill('Unsent draft');
   });
 
   await t.test('directory paging, keyboard navigation and short viewports', async () => {

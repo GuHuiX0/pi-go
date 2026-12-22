@@ -102,10 +102,6 @@
             <span>Expand tools</span>
           </button>
           <span class="menu-sep" role="separator"></span>
-          <button id="btnHistory" role="menuitem" tabindex="-1" type="button" aria-controls="historyPanel">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 7.5v9M6 9c0 6 12 0 12 7.5"/></svg>
-            <span>Conversation history</span>
-          </button>
           <button id="btnUndo" role="menuitem" tabindex="-1" type="button" title="/undo">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
             <span>Undo last turn</span>
@@ -132,12 +128,13 @@
     <div class="work-area">
       <div class="stage">
         <span id="life" class="sr-only" role="status">Idle</span>
-        <section id="trace" aria-label="Trace and conversation history" hidden>
+        <section id="trace" aria-label="Execution trace" hidden>
           <div class="trace-controls">
+            <h2 id="eventsTitle" hidden>Events</h2>
             <div class="segments" role="group" aria-label="Trace view">
               <button type="button" data-mode="events">Events</button>
               <button type="button" data-mode="waterfall">Waterfall</button>
-              <button type="button" data-mode="history" aria-controls="historyPanel">History</button>
+              <button type="button" data-mode="dag">DAG</button>
             </div>
             <select id="runPicker" aria-label="Run"></select>
             <button class="quiet" type="button" id="errorsOnly" aria-pressed="false">Errors</button>
@@ -148,13 +145,16 @@
             <button class="quiet" id="future" type="button" hidden>Later</button>
           </div>
           <div id="timeline" aria-label="Trace events"></div>
-          <section id="historyPanel" aria-label="Conversation history" hidden>
-            <div class="history-head">
-              <span id="historyStatus" role="status"></span>
-              <button id="historyCurrent" class="quiet" type="button">Jump to current</button>
+          <div id="graph" hidden>
+            <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
+            <div id="graphDetail" aria-hidden="true" hidden></div>
+            <div class="graph-controls segments" role="group" aria-label="Graph zoom">
+              <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
+              <button type="button" data-zoom="reset" title="Reset zoom" id="zoomValue">100%</button>
+              <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
+              <button type="button" data-zoom="fit" title="Fit graph (0)">Fit</button>
             </div>
-            <div id="historyList" role="group" aria-label="Saved paths"></div>
-          </section>
+          </div>
         </section>
     <div id="findBar" role="search" class="find-bar is-hidden">
       <div class="find-inner">
@@ -368,7 +368,7 @@
     <div>Find in conversation<span><kbd>Ctrl</kbd> <kbd>F</kbd></span></div>
     <div>Move between events<span><kbd>↑</kbd> / <kbd>↓</kbd></span></div>
     <div>Inspect event<span><kbd>Enter</kbd></span></div>
-    <div>Choose a point in History<span><kbd>↑</kbd> / <kbd>↓</kbd> / <kbd>Enter</kbd></span></div>
+    <div>Zoom in, out or fit<span><kbd>+</kbd> / <kbd>−</kbd> / <kbd>0</kbd></span></div>
     <div>Dismiss a panel or stop the run<span><kbd>Esc</kbd></span></div>
   </div>
 </dialog>

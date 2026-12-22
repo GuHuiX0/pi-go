@@ -195,7 +195,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
-  await t.test('parallel calls share selection and timings across Console, Waterfall and Events', async () => {
+  await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
     writeFileSync(join(dir, 'first.txt'), 'first result');
     writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
     traceTurn = 1;
@@ -218,8 +218,12 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await rows.nth(2).click();
     await page.locator('#inspectBody').getByText(/second result/).first().waitFor();
     const id = await rows.nth(2).getAttribute('data-target');
-    await page.click('[data-mode="events"]');
-    assert.equal(await page.locator('#timeline [aria-pressed="true"]').getAttribute('data-target'), id);
+    await page.click('[data-mode="dag"]');
+    assert.equal(await page.locator('#dag [data-target]').count(), 4);
+    assert.equal(await page.locator('#dag path').count(), 4);
+    assert.equal(await page.locator('#dag [aria-pressed="true"]').getAttribute('data-target'), id);
+    await page.click('[data-zoom="in"]');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '120%');
     await page.click('[data-mode="waterfall"]');
     assert.equal(await rows.nth(2).getAttribute('tabindex'), '0');
     await rows.nth(2).focus();
@@ -352,65 +356,6 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await page.click('#rowMenu [data-action="rename"]');
     await page.locator('.sess-rename-input').press('Escape');
     assert.equal(await page.locator('.sess-rename-input').count(), 0);
-  });
-
-  await t.test('edit preserves the previous path and History can switch back in the same session', async () => {
-    const sid = await page.evaluate(() => sessionStorage.getItem('selected'));
-    const prompt = page.locator('.msg-user').filter({ hasText: 'Read both files' });
-    await box.fill('');
-    await prompt.hover();
-    await prompt.locator('[title^="Rewind"]').click();
-    await page.getByRole('button', { name: 'Edit & rewind' }).click();
-    await page.waitForFunction(() => document.getElementById('composer').value === 'Read both files');
-    await prompt.waitFor({ state: 'detached' });
-    await box.fill('Alternate request');
-    await box.press('Enter');
-    await page.waitForSelector('#life[data-phase="Done"]');
-    await page.click('#btnMore');
-    await page.click('#btnHistory');
-    await page.waitForSelector('#historyList [aria-current=true]');
-    assert.match(await page.textContent('#historyStatus'), /2 paths/);
-    const original = page.locator('.history-row').filter({ hasText: 'Read both files.' });
-    const alternate = await page.locator('.history-row[aria-current=true]').getAttribute('data-entry');
-    assert.equal(await page.locator('.history-row:disabled').count(), 1);
-    await page.setViewportSize({ width: 320, height: 640 });
-    assert.ok(await page.locator('#historyList').evaluate((el) => el.scrollWidth <= el.clientWidth));
-    await original.click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
-    assert.equal(await page.locator('#transcript').getByText('Alternate request').count(), 0);
-    await page.setViewportSize({ width: 1366, height: 768 });
-    await page.click('#traceTab');
-    await page.locator('.history-row[data-entry="' + alternate + '"]').click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Alternate request', { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => sessionStorage.getItem('selected')), sid);
-    await box.fill('Unsent draft');
-  });
-
-  await t.test('undo, search across paths and resume from an empty root', async () => {
-    await page.click('#btnMore');
-    await page.click('#btnUndo');
-    await page.getByRole('button', { name: 'Undo turn' }).click();
-    await page.locator('#transcript').getByText('Alternate request', { exact: true }).waitFor({ state: 'detached' });
-    await page.fill('#sbSearch', 'Alternate request');
-    await page.locator('.search-snippet').filter({ hasText: 'Alternate request' }).click();
-    await page.waitForSelector('.history-row:focus');
-    assert.match(await page.textContent('.history-row:focus'), /Alternate request/);
-    await page.click('#sbSearchClear');
-    await page.locator('.history-row[data-entry=""]').click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await cover.waitFor();
-    await page.reload();
-    await cover.waitFor();
-    await page.waitForSelector('.sess-row.current');
-    await page.click('#traceTab');
-    await page.click('[data-mode=history]');
-    await page.waitForSelector('.history-row[data-entry=""][aria-current=true]');
-    await page.locator('.history-row').filter({ hasText: 'Read both files.' }).click();
-    await page.getByRole('button', { name: 'Continue here' }).click();
-    await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
-    await box.fill('Unsent draft');
   });
 
   await t.test('directory paging, keyboard navigation and short viewports', async () => {

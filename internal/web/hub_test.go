@@ -223,6 +223,5 @@ func TestEmptySavedSessionSummary(t *testing.T) {
 	if _, err := st.UndoLastTurn(); err != nil {
 		t.Fatal(err)
 	}
-	// Undo keeps the saved path reachable from the sidebar.
-	check(false)
+	check(true)
 }

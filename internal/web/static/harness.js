@@ -3,16 +3,17 @@ import { syncPickers } from './pickers.js';
 import { escHtml } from './markdown.js';
 import { closeFindBar } from './find.js';
 import { loadRange, scrollToBottom, rememberPosition } from './transcript.js';
-import { showHistory, hideHistory } from './history.js';
+import { initGraph, drawGraph } from './graph.js';
 import { initInspector, inspect, showPanel, tickInspector, updateStream } from './inspector.js';
 import { icon, title, detail, duration, phase, endMs, isPathTool, toolPath } from './spans.js';
 
 const $ = (id) => document.getElementById(id);
-const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline');
+const trace = $('trace'), picker = $('runPicker'), timeline = $('timeline'), graph = $('graph');
 const sessions = new Map();
+const camera = () => ({ x: 0, y: 20, k: 1, fresh: true });
 const initial = () => ({
   tracing: false, inspector: false, mode: '', run: '', selected: null, stable: null,
-  errors: false, scroll: 0,
+  errors: false, camera: camera(), scroll: 0,
 });
 let view = initial(), activeSid, structuralFrame, clock, liveRows = [], marks = [], axis, shown = [];
 let selectedNode;
@@ -32,7 +33,7 @@ function highlight() {
   selectedNode?.classList.remove('inspected');
   selectedNode = state.items.get(view.selected)?.node;
   if (view.inspector) selectedNode?.classList.add('inspected');
-  const targets = timeline.querySelectorAll('[data-target]');
+  const targets = (graph.hidden ? timeline : graph).querySelectorAll('[data-target]');
   let current = null;
   for (const target of targets) {
     const selected = target.dataset.target === view.selected;
@@ -61,13 +62,15 @@ function choose(id) {
   if (!item) return;
   rememberSelection(item);
   if (item.span) {
+    // A selection made elsewhere should be visible on the next visit to DAG.
+    if (!view.tracing || graph.hidden) view.camera = camera();
     view.run = item.span.runId;
     picker.value = view.run;
   } else view.mode = 'events';
   toggleInspector(true, true);
 }
 
-function setView(tracing, user = true, focusId) {
+function setView(tracing, user = true) {
   if (tracing && state.find.open) closeFindBar();
   if (tracing && user) rememberPosition();
   if (view.tracing && !tracing) view.scroll = timeline.scrollTop;
@@ -80,10 +83,9 @@ function setView(tracing, user = true, focusId) {
   const previous = tracing ? $('traceTab') : el.consoleTab;
   if (document.activeElement === previous) (tracing ? el.consoleTab : $('traceTab')).focus();
   if (tracing) {
-    renderTrace(focusId);
+    renderTrace();
     timeline.scrollTop = view.scroll;
   } else {
-    hideHistory();
     liveRows = [];
     if (!user && state.followTail) scrollToBottom(false);
     if (user) {
@@ -211,7 +213,7 @@ function refreshClock() {
   if (state.runState.running && state.connected && !document.hidden) clock = setInterval(() => tick(Date.now()), 125);
 }
 
-function renderTrace(focusId) {
+function renderTrace() {
   const previous = document.activeElement.closest('[data-target]')?.dataset.target;
   const items = [...state.items.values()].map((r) => r.item);
   const runs = new Map();
@@ -223,29 +225,19 @@ function renderTrace(focusId) {
   const ids = [...runs.keys()].reverse();
   if (view.run && !runs.has(view.run)) view.run = '';
   const run = runs.get(view.run || ids[0]) || [];
-  const history = view.mode === 'history';
-  const mode = history || run.length ? view.mode || 'waterfall' : 'events';
+  const mode = !run.length ? 'events' : view.mode || 'waterfall';
   const events = mode === 'events';
+  const dag = mode === 'dag';
   const timed = mode === 'waterfall';
   // Use the entire loaded window so filtering never changes the columns.
   const hasTiming = runs.size > 0;
-  trace.querySelector('[data-mode="waterfall"]').hidden = !hasTiming;
+  trace.querySelector('.trace-controls .segments').hidden = !hasTiming;
+  $('eventsTitle').hidden = hasTiming;
   for (const b of trace.querySelectorAll('[data-mode]')) {
     b.setAttribute('aria-pressed', b.dataset.mode === mode);
   }
-  picker.hidden = events || history;
-  $('errorsOnly').hidden = history;
-  trace.querySelector('.trace-range').hidden = history;
-  timeline.hidden = history;
-  if (history) {
-    liveRows = [];
-    marks = [];
-    axis = null;
-    showHistory(focusId);
-    return;
-  }
-  hideHistory();
   const selectedRun = view.run;
+  picker.hidden = events;
   picker.replaceChildren(new Option('Latest · ' + (ids[0] || '').slice(0, 8), ''));
   for (const id of ids) picker.add(new Option('Run · ' + id, id));
   picker.value = selectedRun;
@@ -266,7 +258,7 @@ function renderTrace(focusId) {
   $('past').hidden = !state.start;
   $('future').hidden = !state.detached;
   const windowLabel = paged ? ` · Events ${state.start + 1}–${state.start + items.length} of ${state.total}` : '';
-  const count = events ? 'events' : 'spans';
+  const count = events ? 'events' : dag ? 'nodes' : 'spans';
   $('range').textContent = `${shown.length} ${count} · ${failures.length} failed${windowLabel}`;
   const scroll = timeline.scrollTop;
   liveRows = [];
@@ -275,11 +267,19 @@ function renderTrace(focusId) {
   timeline.replaceChildren();
   timeline.classList.toggle('timed', timed);
   timeline.classList.toggle('untimed', !hasTiming);
+  timeline.hidden = dag && shown.length > 0;
+  graph.hidden = !timeline.hidden;
   if (!shown.length) {
     const empty = document.createElement('div');
     empty.className = 'trace-empty';
     empty.textContent = view.errors ? 'No failed events in this view.' : 'Send a prompt or run a shell command to start tracing.';
     timeline.append(empty);
+  } else if (dag) {
+    drawGraph(shown, view.camera, view.selected);
+    graph.querySelectorAll('[data-target]').forEach((node) => {
+      const it = state.items.get(node.dataset.target).item;
+      if (it.span.endOffsetMs == null) liveRows.push({ it, label: node.querySelector('.latency') });
+    });
   } else {
     const head = document.createElement('div');
     head.className = 'trace-head';
@@ -297,27 +297,27 @@ function renderTrace(focusId) {
   tick(Date.now());
   highlight();
   if (previous) {
-    const list = timeline.querySelectorAll('[data-target]');
+    const list = (dag ? graph : timeline).querySelectorAll('[data-target]');
     [...list].find((n) => n.dataset.target === previous)?.focus({ preventScroll: true });
   }
 }
 
 // Structure changes are coalesced independently of token flushes. A delta can
-// only touch the selected inspector leaf, never history or the session list.
+// only touch the selected inspector leaf, never the graph or the session list.
 export function changed(id) {
   if (view.selected === id) {
     const rec = state.items.get(id);
     rememberSelection(rec?.item);
     inspect(rec);
   }
-  if (!view.tracing || view.mode === 'history' || structuralFrame) return;
+  if (!view.tracing || structuralFrame) return;
   structuralFrame = requestAnimationFrame(() => {
     structuralFrame = 0;
     if (view.selected && !state.items.has(view.selected)) {
       rememberSelection(null);
       inspect(null);
     }
-    if (view.tracing && view.mode !== 'history') renderTrace();
+    if (view.tracing) renderTrace();
   });
 }
 
@@ -353,9 +353,14 @@ export function syncUsage() {
 function handleKeys(e) {
   if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
   const target = e.target.closest('[data-target]');
-  if (!target) return;
-  const nodes = [...timeline.querySelectorAll('[data-target]')];
+  if (!target && e.target !== $('dag')) return;
+  const nodes = [...(graph.hidden ? timeline : graph).querySelectorAll('[data-target]')];
   const i = nodes.indexOf(target);
+  if (!graph.hidden && target && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    choose(target.dataset.target);
+    return;
+  }
   const index = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: nodes.length - 1 }[e.key];
   if (index == null) return;
   e.preventDefault();
@@ -363,13 +368,7 @@ function handleKeys(e) {
 }
 
 export function initHarness() {
-  state.openHistory = (entryId) => {
-    view.mode = 'history';
-    rememberSelection(null);
-    dismissInspector();
-    setView(true, !view.tracing, entryId);
-  };
-  $('btnHistory').onclick = () => state.openHistory();
+  initGraph();
   initInspector(dismissInspector, () => { rememberSelection(null); toggleInspector(true, true); });
   state.onStream = updateStream;
   state.onRange = restoreWorkspace;
@@ -386,7 +385,6 @@ export function initHarness() {
     const target = e.target.closest('[data-target]');
     if (target) { choose(target.dataset.target); return; }
     const mode = e.target.closest('[data-mode]')?.dataset.mode;
-    if (mode === 'history') { state.openHistory(); return; }
     if (mode) {
       if (mode !== 'events' && !state.items.get(view.selected)?.item.span) rememberSelection(null);
       view.mode = mode;
@@ -396,12 +394,14 @@ export function initHarness() {
   });
   picker.onchange = () => {
     view.run = picker.value;
+    view.camera = camera();
     rememberSelection(null);
     renderTrace();
     inspect(null);
   };
   $('errorsOnly').onclick = () => {
     view.errors = !view.errors;
+    view.camera = camera();
     renderTrace();
   };
   $('past').onclick = () => loadRange({ start: Math.max(0, state.start - 120) });

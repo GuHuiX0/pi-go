@@ -136,8 +136,6 @@ type Runtime struct {
 	shellProbeOnce     sync.Once
 	shellEnvDone       chan struct{}
 	shellEnv           tool.ShellEnv
-	baseModel          string
-	baseThinking       llm.ThinkingLevel
 	model              string
 	thinking           llm.ThinkingLevel
 	customPrompt       string
@@ -174,7 +172,6 @@ func NewRuntime(cfg Config) *Runtime {
 		store = session.NewMemory(cfg.CWD)
 	}
 
-	baseModel, baseThinking := model, thinking
 	savedModel, savedThinking := store.LastConfig()
 	if cfg.Model == "" && savedModel != "" {
 		model = savedModel
@@ -206,8 +203,6 @@ func NewRuntime(cfg Config) *Runtime {
 		resolvedShell:      resolvedShell,
 		resolvedShellErr:   resolvedShellErr,
 		shellEnvDone:       make(chan struct{}),
-		baseModel:          baseModel,
-		baseThinking:       baseThinking,
 		model:              model,
 		thinking:           thinking,
 		customPrompt:       cfg.CustomPrompt,
@@ -351,9 +346,7 @@ func (r *Runtime) Sibling(store *session.Store, sessionDir string) *Runtime {
 			cfg.ThinkingLevel = level
 		}
 	}
-	child := NewRuntime(cfg)
-	child.baseModel, child.baseThinking = r.baseModel, r.baseThinking
-	return child
+	return NewRuntime(cfg)
 }
 
 // NewSession resets to a fresh empty session store.
@@ -423,7 +416,7 @@ func (r *Runtime) ForkAt(entryID string, mode session.CutMode) (oldID, newID, re
 	return oldID, forked.ID(), restoredText, nil
 }
 
-// UndoLastTurn moves before the most recent user/bash/compaction turn.
+// UndoLastTurn removes the most recent user/bash/compaction turn from the active session.
 func (r *Runtime) UndoLastTurn() (int, error) {
 	store := r.Store()
 	removed, err := store.UndoLastTurn()
@@ -440,18 +433,7 @@ func (r *Runtime) InspectRewind(entryID string, mode session.CutMode) (session.R
 	return r.Store().InspectRewind(entryID, mode, r.isMutatingCall)
 }
 
-// SelectLeaf resumes a saved path without replaying any tool calls.
-func (r *Runtime) SelectLeaf(id, fromID string) error {
-	store := r.Store()
-	if err := store.SelectLeaf(id, fromID); err != nil {
-		return err
-	}
-	r.ClearSteering()
-	r.syncConfigFromStore(store)
-	return nil
-}
-
-// RewindTo moves the cursor before or after entryID and syncs runtime config.
+// RewindTo truncates the active session before or after entryID and syncs runtime config.
 func (r *Runtime) RewindTo(entryID string, mode session.CutMode) (session.RewindResult, error) {
 	store := r.Store()
 	res, err := store.RewindTo(entryID, mode, r.isMutatingCall)
@@ -473,7 +455,6 @@ func (r *Runtime) isMutatingCall(call *genai.FunctionCall) bool {
 func (r *Runtime) syncConfigFromStore(store *session.Store) {
 	savedModel, savedThinking := store.LastConfig()
 	r.mu.Lock()
-	r.model, r.thinking = r.baseModel, r.baseThinking
 	if savedModel != "" {
 		r.model = savedModel
 	}

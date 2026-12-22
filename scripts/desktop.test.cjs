@@ -68,17 +68,9 @@ test('desktop console and trace', async (t) => {
   await t.test('timing controls follow the window, selection opens Inspector', async () => {
     await page.click('#traceTab');
     assert.ok(await page.locator('#inspector').isHidden());
-    assert.ok(await page.locator('[data-mode=events]').isVisible());
+    assert.ok(await page.locator('#eventsTitle').isVisible());
     assert.equal(await page.locator('#timeline .latency').count(), 0);
-    assert.ok(await page.locator('[data-mode=waterfall]').isHidden());
-    assert.equal(await page.locator('[data-mode=dag]').count(), 0);
-    await page.click('[data-mode=history]');
-    await page.waitForSelector('#historyList [aria-current=true]');
-    assert.equal(await page.locator('.history-row').count(), 3);
-    await page.click('#historyCurrent');
-    await page.keyboard.press('ArrowUp');
-    assert.equal(await page.evaluate(() => document.activeElement.dataset.entry), '1');
-    await page.click('[data-mode=events]');
+    assert.ok(await page.locator('[data-mode=dag]').isHidden());
     const path = 'example/'.repeat(18) + 'SessionInspector.tsx';
     const reads = Array.from({ length: 12 }, (_, i) => ({
       kind: 'tool', id: 't' + i, toolName: 'read', toolDone: true,
@@ -96,8 +88,24 @@ test('desktop console and trace', async (t) => {
     assert.match(await row.getAttribute('title'), /offset=9, limit=4/);
     await row.click();
     assert.ok(await page.locator('#inspector').isVisible());
+    await page.click('[data-mode=dag]');
+    assert.equal(await page.textContent('#zoomValue'), '100%');
+    const selected = page.locator('#dag [aria-pressed=true]');
+    const graph = await page.locator('#dag').boundingBox();
+    const box = await selected.boundingBox();
+    assert.ok(box.y >= graph.y && box.y + box.height <= graph.y + graph.height);
+    await page.click('[data-zoom=fit]');
+    await page.waitForFunction(() => parseInt(document.getElementById('zoomValue').textContent) < 100);
+    await selected.press('ArrowUp');
+    await page.waitForSelector('#graphDetail');
+    assert.match(await page.textContent('#graphDetail'), /source9\.go/);
+    await page.click('#zoomValue');
+    await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '100%');
     await page.click('[data-mode=events]');
-    assert.equal(await page.locator('.trace-row[aria-pressed=true]').getAttribute('data-target'), 't10');
+    await page.locator('.trace-row[data-target=t0]').click();
+    await page.click('[data-mode=dag]');
+    const first = await selected.boundingBox();
+    assert.ok(first.y >= graph.y && first.y + first.height <= graph.y + graph.height);
     await page.click('#closeInspector');
     await page.click('#consoleTab');
     await page.click('#traceTab');

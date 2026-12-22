@@ -427,11 +427,6 @@ export async function loadRange(params, pos = null, signal) {
       credentials: 'same-origin',
       signal: request.signal,
     });
-    // Full-session search can also match an inactive path.
-    if (res.status === 404 && params.entry && !request.signal.aborted && sid === state.sid) {
-      state.openHistory?.(params.entry);
-      return;
-    }
     if (!res.ok) throw new Error('History moved. Try again.');
     const page = await res.json();
     if (request.signal.aborted || sid !== state.sid) return;
