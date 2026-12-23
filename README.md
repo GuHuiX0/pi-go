@@ -8,11 +8,17 @@ Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.d
 
 ```text
 cmd/pi/main.go               CLI flags, env config, background shell warmup, WebUI server launch
+cmd/pi-check/main.go         Tests a local model server against docs/backend-protocol.md
 internal/
 ├── fsutil/                  Shared atomic writes (with Windows rename retry), path & size helpers
 ├── llm/                     Layer 1: Thin google.golang.org/genai streaming helper & model catalog
 │   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers, APIError checks
 │   └── models.go            Gemini 2.5 (thinkingBudget) & 3.x (thinkingLevel) configs
+├── backend/                 Contract for a local model server (not used by the agent loop yet)
+│   ├── protocol.go          Backend interface, request, message and result types
+│   ├── decode.go            Strict response validation
+│   ├── client.go            HTTP client for /v1/models and /v1/turn
+│   └── check.go             Checks a running server, used by cmd/pi-check
 ├── tool/                    Layer 2: Tool interfaces, Registry, truncation, and 4 built-in tools
 │   ├── tool.go              Tool, ReadOnlyTool, FileTool, ArgSummarizer, cached GenAITools, file mutex
 │   ├── truncate.go          Reverse-scan tail line+byte truncation (2000 lines / 50KB)
@@ -119,6 +125,16 @@ go build -o pi.exe ./cmd/pi
 
 - **Add a tool**: implement `tool.Tool` (plus optional `tool.ReadOnlyTool`, `tool.FileTool`, and `tool.ArgSummarizer`) and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
+
+## Local model server
+
+[docs/backend-protocol.md](docs/backend-protocol.md) defines what a local model server has to return to pi. The agent still talks to Gemini directly for now. To check a server you are building:
+
+```sh
+go run ./cmd/pi-check -url http://127.0.0.1:9000
+```
+
+The check makes three model calls. Add `-v` to see the raw responses, `-model` to pick a model and `-timeout 5m` for slow ones.
 
 ## Standalone WebUI and performance checks
 

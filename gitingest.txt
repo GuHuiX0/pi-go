@@ -1,8 +1,12 @@
 Directory structure:
 └── pi-go/
     ├── cmd/
-    │   └── pi/
+    │   ├── pi/
+    │   │   └── main.go
+    │   └── pi-check/
     │       └── main.go
+    ├── docs/
+    │   └── backend-protocol.md
     ├── internal/
     │   ├── agent/
     │   │   ├── agent.go
@@ -15,6 +19,12 @@ Directory structure:
     │   │   ├── attachments.go
     │   │   ├── commands.go
     │   │   └── fileindex.go
+    │   ├── backend/
+    │   │   ├── backend_test.go
+    │   │   ├── check.go
+    │   │   ├── client.go
+    │   │   ├── decode.go
+    │   │   └── protocol.go
     │   ├── fsutil/
     │   │   ├── fsutil.go
     │   │   ├── fsutil_test.go
@@ -118,7 +128,7 @@ Directory structure:
     ├── go.mod
     └── go.sum
 
-pi-go snapshot v1 sha256: e82e91908682cb8b49b6bfa455a5665f6cc8557a5ab0065668684f0e0da3b441
+pi-go snapshot v1 sha256: f7a9b0e12a71014188aa6012ad88c061afcd06b9720179beca61d302dc9fe822
 {"base64": ["internal/web/static/geist-mono.woff2", "internal/web/static/newsreader.woff2", "internal/web/static/source-sans-3.woff2", "internal/web/static/stix-two-math.woff2"], "executable": ["dbg"]}
 
 ================================================
@@ -146,11 +156,17 @@ Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.d
 
 ```text
 cmd/pi/main.go               CLI flags, env config, background shell warmup, WebUI server launch
+cmd/pi-check/main.go         Tests a local model server against docs/backend-protocol.md
 internal/
 ├── fsutil/                  Shared atomic writes (with Windows rename retry), path & size helpers
 ├── llm/                     Layer 1: Thin google.golang.org/genai streaming helper & model catalog
 │   ├── gemini.go            StreamFunc, Collect, native *genai.Content helpers, APIError checks
 │   └── models.go            Gemini 2.5 (thinkingBudget) & 3.x (thinkingLevel) configs
+├── backend/                 Contract for a local model server (not used by the agent loop yet)
+│   ├── protocol.go          Backend interface, request, message and result types
+│   ├── decode.go            Strict response validation
+│   ├── client.go            HTTP client for /v1/models and /v1/turn
+│   └── check.go             Checks a running server, used by cmd/pi-check
 ├── tool/                    Layer 2: Tool interfaces, Registry, truncation, and 4 built-in tools
 │   ├── tool.go              Tool, ReadOnlyTool, FileTool, ArgSummarizer, cached GenAITools, file mutex
 │   ├── truncate.go          Reverse-scan tail line+byte truncation (2000 lines / 50KB)
@@ -258,6 +274,16 @@ go build -o pi.exe ./cmd/pi
 - **Add a tool**: implement `tool.Tool` (plus optional `tool.ReadOnlyTool`, `tool.FileTool`, and `tool.ArgSummarizer`) and register it on `tool.Registry`.
 - **Add hooks**: pass `agent.Hooks{BeforeTurn, BeforeToolCall, AfterToolCall}` in `agent.Config`.
 
+## Local model server
+
+[docs/backend-protocol.md](docs/backend-protocol.md) defines what a local model server has to return to pi. The agent still talks to Gemini directly for now. To check a server you are building:
+
+```sh
+go run ./cmd/pi-check -url http://127.0.0.1:9000
+```
+
+The check makes three model calls. Add `-v` to see the raw responses, `-model` to pick a model and `-timeout 5m` for slow ones.
+
 ## Standalone WebUI and performance checks
 
 Run from the repository root with Node 22.7 or newer. On Windows, use `node dbg` in place of `./dbg`.
@@ -304,6 +330,58 @@ python3 scripts/generate_gitingest.py
 python3 scripts/generate_gitingest.py --check
 git add gitingest.txt
 ```
+
+================================================
+FILE: cmd/pi-check/main.go
+================================================
+// Command pi-check tests whether a local model server follows docs/backend-protocol.md.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"time"
+
+	"pi-go/internal/backend"
+)
+
+func main() {
+	url := flag.String("url", "", "Server address, such as http://127.0.0.1:9000")
+	model := flag.String("model", "", "Model ID to test (default: the first one the server lists)")
+	timeout := flag.Duration("timeout", time.Minute, "Time limit for the whole check; raise it for slow models")
+	verbose := flag.Bool("v", false, "Print every raw line the server returns")
+	flag.Parse()
+	if *url == "" || flag.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage: pi-check -url http://127.0.0.1:PORT [-model ID] [-timeout 1m] [-v]")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeoutCause(ctx, *timeout, fmt.Errorf("ran out of time after %s; use -timeout to allow more", *timeout))
+	defer cancel()
+
+	opts := backend.CheckOptions{
+		Model: *model,
+		Report: func(res backend.CheckResult) {
+			fmt.Printf("%-6s %s\n", res.Status, res.Name)
+			for _, p := range res.Problems {
+				fmt.Printf("       - %s\n", p)
+			}
+		},
+	}
+	if *verbose {
+		opts.Trace = func(line []byte) { fmt.Printf("     < %s\n", line) }
+	}
+	if !backend.Check(ctx, *url, opts) {
+		fmt.Println("\nNot everything passed. See docs/backend-protocol.md.")
+		os.Exit(1)
+	}
+	fmt.Println("\nThe server follows the contract.")
+}
 
 ================================================
 FILE: cmd/pi/main.go
@@ -578,6 +656,165 @@ main().catch((err) => {
   console.error(err.message);
   process.exitCode = 1;
 });
+
+================================================
+FILE: docs/backend-protocol.md
+================================================
+# Model server contract
+
+This is the structure your local server has to return so pi can use it. What happens inside the server is up to you: take whatever your model produces, convert it to this shape and send it.
+
+The server has two endpoints:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/turn` | Run the model once and return one complete answer |
+| `GET /v1/models` | List the models pi can choose |
+
+Check your server at any time with:
+
+```sh
+go run ./cmd/pi-check -url http://127.0.0.1:9000
+```
+
+## What you must return
+
+The response to `/v1/turn` is HTTP 200 with one JSON object per line. Every object has a `type`. The smallest valid response is a single `done` line:
+
+```jsonl
+{"type":"done","stop_reason":"stop","message":{"role":"assistant","parts":[{"type":"text","text":"Hello"}]},"usage":{"input_tokens":812,"output_tokens":24}}
+```
+
+When the model wants a tool, the `done` line contains a `tool_call` part:
+
+```jsonl
+{"type":"done","stop_reason":"tool_calls","message":{"role":"assistant","parts":[{"type":"text","text":"Let me check."},{"type":"tool_call","id":"c1","name":"read","args":{"path":"main.go"}}]},"usage":{"input_tokens":812,"output_tokens":24}}
+```
+
+### Fields of `done`
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | string | yes | `"done"` |
+| `stop_reason` | string | yes | See below |
+| `message.role` | string | yes | `"assistant"` |
+| `message.parts` | array | yes | At least one part, in the order the model produced them |
+| `message.state` | any JSON | no | Anything you want back next turn. pi stores it and never reads it |
+| `usage.input_tokens` | integer | yes | All prompt tokens, including cached ones |
+| `usage.output_tokens` | integer | yes | Answer and tool call tokens, not counting thinking |
+| `usage.thought_tokens` | integer | no | Thinking tokens |
+| `usage.cached_tokens` | integer | no | The part of `input_tokens` that came from a cache |
+
+`usage` matters because pi uses it to decide when to compact the history. If your model doesn't report tokens, send an estimate, not 0.
+
+### `stop_reason`
+
+| Value | When | Tool calls in `parts` |
+|---|---|---|
+| `"stop"` | The model finished its answer | None |
+| `"tool_calls"` | The model wants tools run | At least one |
+| `"length"` | The answer was cut off by a token limit | None. Drop unfinished calls |
+
+### Parts you can return
+
+| `type` | Other fields | Notes |
+|---|---|---|
+| `"text"` | `text`: string | The visible answer |
+| `"thought"` | `text`: string | Thinking to show and save. Optional |
+| `"tool_call"` | `id`: string, `name`: string, `args`: object | See below |
+
+For each tool call:
+
+- `id` is not empty and never repeats within a conversation. If your model doesn't produce IDs, generate them.
+- `name` is one of the tools in the request.
+- `args` is a JSON object, not a string containing JSON. It has to match that tool's `parameters` schema.
+
+If the model's output doesn't fit, repair it, ask the model again or return an error. pi rejects the whole turn when any of this is wrong.
+
+### When something fails
+
+End the stream with an `error` line in place of `done`:
+
+```jsonl
+{"type":"error","code":"context_overflow","message":"The prompt is 9000 tokens over the limit"}
+```
+
+`code` and `message` are both required. pi reacts to one code, `context_overflow`, by compacting the history and trying again. Use any other code you like, such as `rate_limited` or `model_error`; pi shows the message to the user. Do your own retries before you send an error.
+
+If you fail before the stream starts, you can return the same object with an HTTP 4xx or 5xx status. A request with an empty `messages` array must get an error.
+
+## Optional: live output
+
+Send these before `done` to show progress while the model works:
+
+```jsonl
+{"type":"thought","delta":"I should open it"}
+{"type":"text","delta":"Let me "}
+{"type":"text","delta":"check."}
+{"type":"ping"}
+{"type":"done","stop_reason":"stop","message":{"role":"assistant","parts":[{"type":"text","text":"Let me check."}]},"usage":{"input_tokens":812,"output_tokens":24}}
+```
+
+- `text` and `thought` lines are for display only. `done` still has to contain the full answer.
+- `ping` means "still working". pi gives up after 3 minutes without a line, so send one every 30 seconds or so when nothing else is going out.
+- Flush after every line, or the output arrives all at once.
+
+## What pi sends you
+
+The body of `POST /v1/turn`:
+
+```json
+{
+  "model": "my-model",
+  "thinking": "medium",
+  "system": "You are a coding agent...",
+  "tools": [
+    {
+      "name": "read",
+      "description": "Read a file",
+      "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"]
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "parts": [{"type": "text", "text": "What is in main.go?"}]},
+    {"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "read", "args": {"path": "main.go"}}], "state": "your-own-data"},
+    {"role": "tool", "parts": [{"type": "tool_result", "id": "c1", "output": "package main...", "is_error": false}]}
+  ]
+}
+```
+
+- `thinking`, `system` and `tools` are left out when they don't apply.
+- `parameters` is a [JSON Schema](https://json-schema.org/) object.
+- `messages` is the full history every time, so your server doesn't have to remember conversations. Your own earlier messages come back as you sent them, including `thought` parts and `state`. Fields that aren't in this document are not sent back.
+- A `tool` message answers every tool call in the assistant message before it. Match them by `id`.
+- User messages can also contain `{"type": "image", "mime_type": "image/png", "data": "<base64>"}`.
+- If pi closes the connection, the user pressed Stop. Stop generating.
+
+## `GET /v1/models`
+
+```json
+{
+  "models": [
+    {"id": "my-model", "description": "My local model", "context_window": 128000, "thinking": ["off", "low", "medium", "high"]}
+  ]
+}
+```
+
+`id` and `context_window` are required. `thinking` lists the levels the model supports, out of `off`, `minimal`, `low`, `medium` and `high`. Leave it out if the model has none.
+
+## General rules
+
+- **Extra fields are fine.** pi ignores fields and line types it doesn't know. It doesn't ignore part types it doesn't know, because that could hide a tool call.
+- **Missing, renamed or mistyped fields are errors.** Names are case sensitive, and `null` counts as missing.
+- **One ending per response.** Send exactly one `done` or `error`, then end the response.
+- **Keep it local.** Version 1 has no login, so listen on `127.0.0.1` only.
+- **Changes.** New optional fields can be added at any time. Renaming or removing one means a new `/v2` path.
+
+The same contract in Go is in `internal/backend/protocol.go`.
 
 ================================================
 FILE: go.mod
@@ -4066,6 +4303,1259 @@ func selectShortestPaths(files []IndexedFile, limit int) []string {
 	})
 	return h
 }
+
+================================================
+FILE: internal/backend/backend_test.go
+================================================
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+var readTool = Tool{Name: "read", Description: "Read a file", Parameters: map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"path":  map[string]any{"type": "string"},
+		"limit": map[string]any{"type": "integer"},
+		"edits": map[string]any{"type": "array", "items": map[string]any{
+			"type": "object", "properties": map[string]any{"old": map[string]any{"type": "string"}}, "required": []string{"old"},
+		}},
+	},
+	"required": []string{"path"},
+}}
+
+func testRequest() TurnRequest {
+	return TurnRequest{Model: "m", Tools: []Tool{readTool}, Messages: []Message{
+		{Role: RoleUser, Parts: []Part{{Type: PartText, Text: "hi"}}},
+	}}
+}
+
+func serve(t *testing.T, h http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return NewClient(srv.URL)
+}
+
+func reply(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }
+}
+
+func done(stop, parts string) string {
+	return fmt.Sprintf(`{"type":"done","stop_reason":%q,"message":{"role":"assistant","parts":[%s]},"usage":{"input_tokens":5,"output_tokens":2}}`, stop, parts)
+}
+
+const okText = `{"type":"text","text":"ok"}`
+
+func TestTurnStreamsDeltasAndReturnsDone(t *testing.T) {
+	c := serve(t, reply(`{"type":"thought","delta":"hm"}
+{"type":"text","delta":"o"}
+
+{"type":"ping"}
+{"type":"future_line","x":1}
+{"type":"text","delta":"k"}
+{"type":"done","extra":true,"stop_reason":"tool_calls","message":{"role":"assistant","state":{"sig":"<a>"},"parts":[{"type":"text","text":"ok","extra":1},{"type":"tool_call","id":"c1","name":"read","args":{"path":"a.go","limit":10}}]},"usage":{"input_tokens":5,"output_tokens":2,"cached_tokens":3}}
+`))
+	var deltas []Delta
+	res, err := c.Turn(context.Background(), testRequest(), func(d Delta) { deltas = append(deltas, d) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Delta{{PartThought, "hm"}, {PartText, "o"}, {PartText, "k"}}; !reflect.DeepEqual(deltas, want) {
+		t.Errorf("deltas = %v, want %v", deltas, want)
+	}
+	calls := res.ToolCalls()
+	if len(calls) != 1 || calls[0].ID != "c1" || calls[0].Args["path"] != "a.go" {
+		t.Errorf("calls = %+v", calls)
+	}
+	if res.StopReason != StopToolCalls || res.Usage != (Usage{InputTokens: 5, OutputTokens: 2, CachedTokens: 3}) || string(res.Message.State) != `{"sig":"<a>"}` {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestTurnRejectsBrokenResponses(t *testing.T) {
+	call := func(fields string) string { return done("tool_calls", `{"type":"tool_call",`+fields+`}`) }
+	tests := []struct{ name, body, want string }{
+		{"no ending", `{"type":"text","delta":"x"}`, "without a done or error"},
+		{"not json", `hello`, "line 1 is not valid JSON"},
+		{"not an object", `[1]`, "must be an object, got array"},
+		{"no type", `{"delta":"x"}`, "type is missing"},
+		{"delta missing", `{"type":"text","text":"x"}`, "delta is missing"},
+		{"no usage", `{"type":"done","stop_reason":"stop","message":{"role":"assistant","parts":[` + okText + `]}}`, "usage is missing"},
+		{"negative usage", strings.Replace(done("stop", okText), `:5`, `:-5`, 1), "usage.input_tokens must be a whole number"},
+		{"wrong case", strings.Replace(done("stop", okText), "stop_reason", "Stop_Reason", 1), "stop_reason is missing"},
+		{"bad stop reason", done("end_turn", okText), "stop_reason must be"},
+		{"wrong role", strings.Replace(done("stop", okText), `"assistant"`, `"model"`, 1), "message.role must be"},
+		{"no parts", done("stop", ``), "message.parts is empty"},
+		{"unknown part", done("stop", `{"type":"toolcall"}`), `unknown type "toolcall"`},
+		{"text is null", done("stop", `{"type":"text","text":null}`), "message.parts[0].text is missing"},
+		{"image from model", done("stop", `{"type":"image","mime_type":"image/png","data":"aGk="}`), "cannot contain image"},
+		{"stop with call", strings.Replace(call(`"id":"a","name":"read","args":{"path":"x"}`), "tool_calls", "stop", 1), `stop_reason is "stop" but`},
+		{"calls without call", done("tool_calls", okText), "has no tool_call part"},
+		{"empty id", call(`"id":"","name":"read","args":{"path":"x"}`), "id must not be empty"},
+		{"unknown tool", call(`"id":"a","name":"rm","args":{}`), `"rm" is not one of the tools`},
+		{"args as string", call(`"id":"a","name":"read","args":"{}"`), "args must be an object, got a string"},
+		{"missing arg", call(`"id":"a","name":"read","args":{}`), "args.path is missing"},
+		{"mistyped arg", call(`"id":"a","name":"read","args":{"path":7}`), "args.path must be a string, got a number"},
+		{"fractional arg", call(`"id":"a","name":"read","args":{"path":"x","limit":1.5}`), "args.limit must be an integer"},
+		{"nested arg", call(`"id":"a","name":"read","args":{"path":"x","edits":[{}]}`), "args.edits[0].old is missing"},
+		{"duplicate id", done("tool_calls", strings.Repeat(`{"type":"tool_call","id":"a","name":"read","args":{"path":"x"}},`, 2)+okText), "used by another tool call"},
+		{"error without code", `{"type":"error","message":"x"}`, "code is missing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := serve(t, reply(tt.body)).Turn(context.Background(), testRequest(), nil)
+			var ce *ContractError
+			if !errors.As(err, &ce) || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want a ContractError containing %q", err, tt.want)
+			}
+			if !reflect.DeepEqual(res, TurnResult{}) {
+				t.Errorf("a rejected turn returned data: %+v", res)
+			}
+		})
+	}
+}
+
+func TestTurnListsEveryProblem(t *testing.T) {
+	_, err := serve(t, reply(`{"type":"done","message":{"role":"assistant","parts":[{"type":"text"}]}}`)).Turn(context.Background(), testRequest(), nil)
+	var ce *ContractError
+	if !errors.As(err, &ce) || len(ce.Problems) != 3 {
+		t.Fatalf("want stop_reason, usage and text reported together, got %v", err)
+	}
+}
+
+func TestReportedErrors(t *testing.T) {
+	body := `{"type":"error","code":"context_overflow","message":"too long"}`
+	for name, status := range map[string]int{"in stream": 200, "http status": 400} {
+		t.Run(name, func(t *testing.T) {
+			_, err := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				io.WriteString(w, body)
+			}).Turn(context.Background(), testRequest(), nil)
+			var e *Error
+			if !errors.As(err, &e) || e.Code != CodeContextOverflow || e.Message != "too long" {
+				t.Fatalf("error = %#v", err)
+			}
+		})
+	}
+	_, err := serve(t, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", 500) }).Turn(context.Background(), testRequest(), nil)
+	var ce *ContractError
+	if !errors.As(err, &ce) || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("plain HTTP error = %v", err)
+	}
+}
+
+func hang(w http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	io.WriteString(w, `{"type":"text","delta":"x"}`+"\n")
+	w.(http.Flusher).Flush()
+	<-r.Context().Done()
+}
+
+func TestTurnCancelAndIdleTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := serve(t, hang).Turn(ctx, testRequest(), func(Delta) { cancel() })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("cancel: error = %v", err)
+	}
+
+	c := serve(t, hang)
+	c.idle = 50 * time.Millisecond
+	if _, err = c.Turn(context.Background(), testRequest(), nil); err == nil || !strings.Contains(err.Error(), "sent nothing for 50ms") {
+		t.Errorf("idle: error = %v", err)
+	}
+}
+
+func TestMessageRoundTrip(t *testing.T) {
+	in := `[{"role":"user","parts":[{"type":"text","text":""},{"type":"image","mime_type":"image/png","data":"aGk="}]},` +
+		`{"role":"assistant","parts":[{"type":"thought","text":"t"},{"type":"tool_call","id":"a","name":"ls","args":{}}],"state":[1,"x"]},` +
+		`{"role":"tool","parts":[{"type":"tool_result","id":"a","output":"","is_error":false}]}]`
+	var msgs []Message
+	if err := json.Unmarshal([]byte(in), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != in {
+		t.Errorf("round trip changed the messages:\n got %s\nwant %s", out, in)
+	}
+}
+
+func TestModels(t *testing.T) {
+	models, err := serve(t, reply(`{"models":[{"id":"a","context_window":1000,"thinking":["off","high"],"extra":1}]}`)).Models(context.Background())
+	if want := []Model{{ID: "a", ContextWindow: 1000, Thinking: []string{"off", "high"}}}; err != nil || !reflect.DeepEqual(models, want) {
+		t.Fatalf("models = %+v, %v", models, err)
+	}
+	for body, want := range map[string]string{
+		`[]`:                      "response must be an object",
+		`{"models":[]}`:           "models is empty",
+		`{"models":[{"id":"a"}]}`: "models[0].context_window is missing",
+		`{"models":[{"id":"a","context_window":0}]}`:                    "must be more than 0",
+		`{"models":[{"id":"a","context_window":1,"thinking":["max"]}]}`: "models[0].thinking[0] must be one of",
+		`{"models":[{"id":"a","context_window":"1000"}]}`:               "context_window must be a number, got a string",
+	} {
+		if _, err := serve(t, reply(body)).Models(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", body, err, want)
+		}
+	}
+}
+
+// The document is what server authors copy from, so its examples must pass validation.
+func TestDocumentedExamples(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/backend-protocol.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := func(lang string) (out []string) {
+		doc := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		for _, m := range regexp.MustCompile("(?s)```"+lang+"\n(.*?)```").FindAllStringSubmatch(doc, -1) {
+			out = append(out, m[1])
+		}
+		return out
+	}
+	jsonBlocks, streams := blocks("json"), blocks("jsonl")
+	if len(jsonBlocks) != 2 || len(streams) != 4 {
+		t.Fatalf("found %d json and %d jsonl examples", len(jsonBlocks), len(streams))
+	}
+	var req TurnRequest
+	dec := json.NewDecoder(strings.NewReader(jsonBlocks[0]))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		t.Fatalf("request example: %v", err)
+	}
+	if _, err := decodeModels(json.RawMessage(jsonBlocks[1])); err != nil {
+		t.Errorf("models example: %v", err)
+	}
+	for _, body := range streams {
+		c := serve(t, reply(body))
+		c.checkEnd = true
+		_, err := c.Turn(context.Background(), req, nil)
+		var reported *Error
+		if err != nil && !errors.As(err, &reported) {
+			t.Errorf("example %s: %v", body, err)
+		}
+	}
+}
+
+// scriptedServer is a minimal server that follows the contract. mutate can break one reply.
+func scriptedServer(t *testing.T, mutate func(reply string) string) string {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/models", reply(`{"models":[{"id":"m","context_window":1000}]}`))
+	mux.HandleFunc("POST /v1/turn", func(w http.ResponseWriter, r *http.Request) {
+		var req TurnRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("request: %v", err)
+		}
+		out := ""
+		switch {
+		case len(req.Messages) == 0:
+			out = `{"type":"error","code":"bad_request","message":"no messages"}`
+		case len(req.Tools) == 0:
+			out = done("stop", `{"type":"text","text":"hello"}`)
+		case len(req.Messages) == 1:
+			out = strings.Replace(done("tool_calls", `{"type":"tool_call","id":"c1","name":"lookup","args":{"key":"alpha"}}`), `"role"`, `"state":"s1","role"`, 1)
+		default:
+			result := req.Messages[2].Parts[0]
+			if string(req.Messages[1].State) != `"s1"` || result.ID != "c1" {
+				t.Errorf("history was not sent back intact: %+v", req.Messages)
+			}
+			out = done("stop", `{"type":"text","text":"It is `+result.Output+`"}`)
+		}
+		io.WriteString(w, mutate(out)+"\n")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestCheck(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(string) string
+		want   string // Statuses of the five checks, by first letter.
+	}{
+		{"good server", func(s string) string { return s }, "PPPPP"},
+		{"two endings", func(s string) string { return s + "\n" + s }, "PFFUF"},
+		{"args as string", func(s string) string { return strings.Replace(s, `{"key":"alpha"}`, `"{}"`, 1) }, "PPFUP"},
+		{"never calls tools", func(s string) string {
+			if strings.Contains(s, "tool_call") {
+				return done("stop", okText)
+			}
+			return s
+		}, "PPUUP"},
+		{"ignores tool output", func(s string) string { return strings.Replace(s, checkSecret, "unknown", 1) }, "PPPUP"},
+		{"accepts empty messages", func(s string) string {
+			if strings.Contains(s, "bad_request") {
+				return done("stop", okText)
+			}
+			return s
+		}, "PPPPF"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ""
+			ok := Check(context.Background(), scriptedServer(t, tt.mutate), CheckOptions{
+				Report: func(res CheckResult) { got += string(res.Status[0]); t.Log(res) },
+			})
+			if got != tt.want || ok != (tt.want == "PPPPP") {
+				t.Errorf("Check = %v %q, want %q", ok, got, tt.want)
+			}
+		})
+	}
+}
+
+================================================
+FILE: internal/backend/check.go
+================================================
+package backend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// CheckStatus is the outcome of one check.
+type CheckStatus string
+
+const (
+	CheckPass CheckStatus = "PASS"
+	CheckFail CheckStatus = "FAIL"
+	// CheckUnsure means the response was well formed but did not exercise what the check
+	// is for, usually because of what the model chose to say.
+	CheckUnsure CheckStatus = "UNSURE"
+)
+
+// CheckResult reports one check.
+type CheckResult struct {
+	Name     string
+	Status   CheckStatus
+	Problems []string
+}
+
+// CheckOptions configures Check.
+type CheckOptions struct {
+	Model  string                // Defaults to the first one the server lists.
+	Trace  func(line []byte)     // Optional; receives every raw response line.
+	Report func(res CheckResult) // Called as each check finishes.
+}
+
+const checkSecret = "4217"
+
+var checkTool = Tool{
+	Name:        "lookup",
+	Description: "Look up the number stored under a key.",
+	Parameters: map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"key": map[string]any{"type": "string", "description": "Key to look up"}},
+		"required":   []string{"key"},
+	},
+}
+
+// Check runs a real server through every kind of exchange pi needs, one at a time, and
+// reports whether all of them passed. It makes three model calls.
+func Check(ctx context.Context, baseURL string, opts CheckOptions) bool {
+	c := NewClient(baseURL)
+	c.trace, c.checkEnd = opts.Trace, true
+
+	allPassed := true
+	report := func(name string, status CheckStatus, problems ...string) {
+		allPassed = allPassed && status == CheckPass
+		opts.Report(CheckResult{Name: name, Status: status, Problems: problems})
+	}
+	fail := func(name string, err error) {
+		var ce *ContractError
+		if errors.As(err, &ce) {
+			report(name, CheckFail, ce.Problems...)
+			return
+		}
+		report(name, CheckFail, err.Error())
+	}
+
+	model := opts.Model
+	models, err := c.Models(ctx)
+	switch {
+	case err != nil:
+		fail("model list", err)
+	case model == "":
+		model = models[0].ID
+		report("model list", CheckPass)
+	default:
+		listed := false
+		for _, m := range models {
+			listed = listed || m.ID == model
+		}
+		if listed {
+			report("model list", CheckPass)
+		} else {
+			report("model list", CheckFail, fmt.Sprintf("models does not include %q", model))
+		}
+	}
+	if model == "" {
+		report("turns", CheckUnsure, "no model to test with; fix the model list or name a model")
+		return false
+	}
+
+	user := func(text string) Message {
+		return Message{Role: RoleUser, Parts: []Part{{Type: PartText, Text: text}}}
+	}
+
+	req := TurnRequest{Model: model, System: "Answer briefly.", Messages: []Message{user("Reply with the word hello.")}}
+	if res, err := c.Turn(ctx, req, nil); err != nil {
+		fail("text answer", err)
+	} else if res.StopReason != StopDone {
+		report("text answer", CheckUnsure, fmt.Sprintf("stop_reason was %q, expected %q for a one-word answer", res.StopReason, StopDone))
+	} else {
+		report("text answer", CheckPass)
+	}
+
+	req = TurnRequest{
+		Model: model, System: "Use the lookup tool to answer.", Tools: []Tool{checkTool},
+		Messages: []Message{user(`Call the lookup tool with the key "alpha", then tell me the number it returns.`)},
+	}
+	res, err := c.Turn(ctx, req, nil)
+	calls := res.ToolCalls()
+	switch {
+	case err != nil:
+		fail("tool call", err)
+	case len(calls) == 0:
+		report("tool call", CheckUnsure, "the model answered without calling the tool; check that tools reach your model, then run again")
+	default:
+		report("tool call", CheckPass)
+	}
+
+	if len(calls) == 0 {
+		report("tool result", CheckUnsure, "needs a tool call first")
+	} else {
+		results := Message{Role: RoleTool}
+		for _, call := range calls {
+			results.Parts = append(results.Parts, Part{Type: PartToolResult, ID: call.ID, Output: checkSecret})
+		}
+		req.Messages = append(req.Messages, res.Message, results)
+		if res, err := c.Turn(ctx, req, nil); err != nil {
+			fail("tool result", err)
+		} else if !strings.Contains(messageText(res.Message), checkSecret) {
+			report("tool result", CheckUnsure, "the answer did not mention the tool's output; check that tool_result parts reach your model")
+		} else {
+			report("tool result", CheckPass)
+		}
+	}
+
+	var reported *Error
+	_, err = c.Turn(ctx, TurnRequest{Model: model}, nil)
+	switch {
+	case err == nil:
+		report("error format", CheckFail, "a request with empty messages must return an error, got done")
+	case errors.As(err, &reported):
+		report("error format", CheckPass)
+	default:
+		fail("error format", err)
+	}
+	return allPassed
+}
+
+func messageText(m Message) string {
+	var sb strings.Builder
+	for _, p := range m.Parts {
+		if p.Type == PartText {
+			sb.WriteString(p.Text)
+		}
+	}
+	return sb.String()
+}
+
+================================================
+FILE: internal/backend/client.go
+================================================
+package backend
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	// idleTimeout is how long the server may stay silent before pi gives up on it. Any
+	// line resets it, including a ping.
+	idleTimeout = 3 * time.Minute
+	// maxLine bounds one response line. A done line repeats the whole answer.
+	maxLine = 32 << 20
+)
+
+// Client is the HTTP implementation of Backend.
+type Client struct {
+	baseURL string
+	http    *http.Client
+
+	idle time.Duration
+	// Used by Check. trace sees every raw line; checkEnd also verifies that the stream
+	// closes right after its done or error line.
+	trace    func(line []byte)
+	checkEnd bool
+}
+
+var _ Backend = (*Client)(nil)
+
+// NewClient returns a Client for a server at baseURL, such as http://127.0.0.1:9000.
+func NewClient(baseURL string) *Client {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return &Client{
+		baseURL: strings.TrimSuffix(baseURL, "/v1"),
+		http:    &http.Client{},
+		idle:    idleTimeout,
+	}
+}
+
+// Models calls GET /v1/models.
+func (c *Client) Models(ctx context.Context) ([]Model, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := c.do(ctx, http.MethodGet, "/v1/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLine))
+	if err != nil {
+		return nil, fmt.Errorf("read model list: %w", err)
+	}
+	c.traceLine(raw)
+	return decodeModels(raw)
+}
+
+// Turn calls POST /v1/turn and reads the stream up to its done or error line.
+// It returns *Error for a failure the server reported and *ContractError for a response
+// that does not follow the contract.
+func (c *Client) Turn(ctx context.Context, req TurnRequest, onDelta func(Delta)) (TurnResult, error) {
+	if req.Messages == nil {
+		req.Messages = []Message{}
+	}
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
+		return TurnResult{}, fmt.Errorf("encode turn request: %w", err)
+	}
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(c.idle, func() { cancel(fmt.Errorf("model server sent nothing for %s", c.idle)) })
+	defer timer.Stop()
+
+	resp, err := c.do(ctx, http.MethodPost, "/v1/turn", &body)
+	if err != nil {
+		return TurnResult{}, err
+	}
+	defer resp.Body.Close()
+
+	lines := bufio.NewScanner(resp.Body)
+	lines.Buffer(make([]byte, 0, 64<<10), maxLine)
+	for n := 1; lines.Scan(); n++ {
+		timer.Reset(c.idle)
+		line := bytes.TrimSpace(lines.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		c.traceLine(line)
+		res, final, err := readLine(line, n, req, onDelta)
+		var broken *ContractError
+		if final && c.checkEnd && !errors.As(err, &broken) {
+			if endErr := c.expectEnd(lines, cancel); endErr != nil {
+				return TurnResult{}, endErr
+			}
+		}
+		if final || err != nil {
+			return res, err
+		}
+	}
+	if ctx.Err() != nil {
+		return TurnResult{}, context.Cause(ctx)
+	}
+	if err := lines.Err(); errors.Is(err, bufio.ErrTooLong) {
+		return TurnResult{}, contractErrorf("a line is longer than %d MiB", maxLine>>20)
+	} else if err != nil {
+		return TurnResult{}, fmt.Errorf("model server connection dropped before the turn finished: %w", err)
+	}
+	return TurnResult{}, contractErrorf("the stream ended without a done or error line")
+}
+
+// readLine handles one line. final reports whether it was the done or error line.
+func readLine(line []byte, n int, req TurnRequest, onDelta func(Delta)) (res TurnResult, final bool, err error) {
+	var probs problems
+	where := fmt.Sprintf("line %d", n)
+	if !json.Valid(line) {
+		return res, false, contractErrorf("%s is not valid JSON: %.80q", where, line)
+	}
+	o, ok := readObject(line, where, &probs)
+	if !ok {
+		return res, false, probs.err()
+	}
+	switch kind := o.id("type"); kind {
+	case PartText, PartThought:
+		if text := o.str("delta", true); text != "" && onDelta != nil {
+			onDelta(Delta{Type: kind, Text: text})
+		}
+	case "done":
+		o.path = ""
+		res, err = decodeDone(o, req)
+		return res, true, err
+	case "error":
+		e := decodeError(o)
+		if err := probs.err(); err != nil {
+			return res, true, err
+		}
+		return res, true, e
+	}
+	// Unknown line types are ignored so the server can add its own.
+	return res, false, probs.err()
+}
+
+func decodeError(o object) *Error {
+	return &Error{Code: o.id("code"), Message: o.id("message")}
+}
+
+func (c *Client) expectEnd(lines *bufio.Scanner, cancel context.CancelCauseFunc) error {
+	const grace = 5 * time.Second
+	open := time.AfterFunc(grace, func() { cancel(errors.New("stream left open")) })
+	for lines.Scan() {
+		if line := bytes.TrimSpace(lines.Bytes()); len(line) > 0 {
+			open.Stop()
+			c.traceLine(line)
+			return contractErrorf("nothing may follow the done or error line, got %.80q", line)
+		}
+	}
+	if !open.Stop() {
+		return contractErrorf("the response must end after the done or error line, but it was still open %s later", grace)
+	}
+	return nil
+}
+
+func (c *Client) traceLine(line []byte) {
+	if c.trace != nil {
+		c.trace(line)
+	}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("model server address: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, fmt.Errorf("cannot reach the model server: %w", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	c.traceLine(raw)
+	var probs problems
+	if o, ok := readObject(raw, "error", &probs); ok && o.str("type", true) == "error" {
+		if e := decodeError(o); len(probs) == 0 {
+			return nil, e
+		}
+	}
+	return nil, contractErrorf("%s %s returned HTTP %d without a valid error object: %.200q", method, path, resp.StatusCode, raw)
+}
+
+================================================
+FILE: internal/backend/decode.go
+================================================
+package backend
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+)
+
+// ContractError means the server answered, but not in the agreed structure. It lists every
+// problem found so they can be fixed in one pass.
+type ContractError struct {
+	Problems []string
+}
+
+func (e *ContractError) Error() string {
+	return "model server broke the response contract: " + strings.Join(e.Problems, "; ")
+}
+
+func contractErrorf(format string, args ...any) error {
+	return &ContractError{Problems: []string{fmt.Sprintf(format, args...)}}
+}
+
+type problems []string
+
+func (p *problems) addf(format string, args ...any) { *p = append(*p, fmt.Sprintf(format, args...)) }
+
+func (p problems) err() error {
+	if len(p) == 0 {
+		return nil
+	}
+	return &ContractError{Problems: p}
+}
+
+// object reads named fields from a JSON object. encoding/json alone would accept missing
+// fields and different letter case, which is exactly what the contract must catch.
+type object struct {
+	path   string
+	fields map[string]json.RawMessage
+	probs  *problems
+}
+
+func readObject(raw json.RawMessage, path string, probs *problems) (object, bool) {
+	o := object{path: path, probs: probs}
+	if kind := jsonKind(raw); kind != "object" {
+		probs.addf("%s must be an object, got %s", path, kind)
+		return o, false
+	}
+	if err := json.Unmarshal(raw, &o.fields); err != nil {
+		probs.addf("%s is not valid JSON: %v", path, err)
+		return o, false
+	}
+	return o, true
+}
+
+func (o object) name(key string) string {
+	if o.path == "" {
+		return key
+	}
+	return o.path + "." + key
+}
+
+// raw returns the field if present with the wanted JSON kind. null counts as missing.
+func (o object) raw(key, kind string, required bool) (json.RawMessage, bool) {
+	v, ok := o.fields[key]
+	if !ok || jsonKind(v) == "null" {
+		if required {
+			o.probs.addf("%s is missing", o.name(key))
+		}
+		return nil, false
+	}
+	if got := jsonKind(v); got != kind {
+		o.probs.addf("%s must be %s, got %s", o.name(key), article(kind), article(got))
+		return nil, false
+	}
+	return v, true
+}
+
+func (o object) str(key string, required bool) string {
+	var s string
+	if v, ok := o.raw(key, "string", required); ok {
+		if err := json.Unmarshal(v, &s); err != nil {
+			o.probs.addf("%s is not a valid string: %v", o.name(key), err)
+		}
+	}
+	return s
+}
+
+// id is a required string that must not be empty.
+func (o object) id(key string) string {
+	before := len(*o.probs)
+	s := o.str(key, true)
+	if s == "" && len(*o.probs) == before {
+		o.probs.addf("%s must not be empty", o.name(key))
+	}
+	return s
+}
+
+func (o object) count(key string, required bool) int {
+	v, ok := o.raw(key, "number", required)
+	if !ok {
+		return 0
+	}
+	var n int
+	if err := json.Unmarshal(v, &n); err != nil || n < 0 {
+		o.probs.addf("%s must be a whole number of 0 or more, got %s", o.name(key), v)
+		return 0
+	}
+	return n
+}
+
+func (o object) list(key string, required bool) ([]json.RawMessage, bool) {
+	v, ok := o.raw(key, "array", required)
+	if !ok {
+		return nil, false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(v, &items); err != nil {
+		o.probs.addf("%s is not a valid array: %v", o.name(key), err)
+		return nil, false
+	}
+	return items, true
+}
+
+func jsonKind(raw json.RawMessage) string {
+	s := strings.TrimLeft(string(raw[:min(len(raw), 64)]), " \t\r\n")
+	if s == "" {
+		return "nothing"
+	}
+	switch s[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	}
+	return "number"
+}
+
+func article(kind string) string {
+	switch kind {
+	case "object", "array", "integer":
+		return "an " + kind
+	case "null", "nothing":
+		return kind
+	}
+	return "a " + kind
+}
+
+func decodePart(raw json.RawMessage, path string, probs *problems) Part {
+	o, ok := readObject(raw, path, probs)
+	if !ok {
+		return Part{}
+	}
+	p := Part{Type: o.id("type")}
+	switch p.Type {
+	case "": // Already reported.
+	case PartText, PartThought:
+		p.Text = o.str("text", true)
+	case PartImage:
+		p.MimeType = o.id("mime_type")
+		data, err := base64.StdEncoding.DecodeString(o.id("data"))
+		if err != nil {
+			probs.addf("%s is not valid base64", o.name("data"))
+		}
+		p.Data = data
+	case PartToolCall:
+		p.ID, p.Name = o.id("id"), o.id("name")
+		if v, ok := o.raw("args", "object", true); ok {
+			if err := json.Unmarshal(v, &p.Args); err != nil {
+				probs.addf("%s is not valid JSON: %v", o.name("args"), err)
+			}
+		}
+	case PartToolResult:
+		p.ID, p.Output = o.id("id"), o.str("output", true)
+		if v, ok := o.raw("is_error", "boolean", false); ok {
+			p.IsError = strings.TrimSpace(string(v)) == "true"
+		}
+	default:
+		probs.addf("%s has unknown type %q", path, p.Type)
+	}
+	return p
+}
+
+// decodeDone checks a done line against the contract and against the request it answers.
+func decodeDone(o object, req TurnRequest) (TurnResult, error) {
+	res := TurnResult{StopReason: o.id("stop_reason")}
+
+	if raw, ok := o.raw("usage", "object", true); ok {
+		if u, ok := readObject(raw, "usage", o.probs); ok {
+			res.Usage = Usage{
+				InputTokens:   u.count("input_tokens", true),
+				OutputTokens:  u.count("output_tokens", true),
+				ThoughtTokens: u.count("thought_tokens", false),
+				CachedTokens:  u.count("cached_tokens", false),
+			}
+		}
+	}
+
+	calls := 0
+	if raw, ok := o.raw("message", "object", true); ok {
+		m, _ := readObject(raw, "message", o.probs)
+		res.Message.Role = m.id("role")
+		if role := res.Message.Role; role != "" && role != RoleAssistant {
+			o.probs.addf("message.role must be %q, got %q", RoleAssistant, role)
+		}
+		if state := m.fields["state"]; len(state) > 0 && jsonKind(state) != "null" {
+			res.Message.State = state
+		}
+		parts, ok := m.list("parts", true)
+		if ok && len(parts) == 0 {
+			o.probs.addf("message.parts is empty; send an error line when the model produced nothing")
+		}
+		seen := map[string]bool{}
+		for i, rawPart := range parts {
+			path := fmt.Sprintf("message.parts[%d]", i)
+			p := decodePart(rawPart, path, o.probs)
+			res.Message.Parts = append(res.Message.Parts, p)
+			switch p.Type {
+			case PartToolCall:
+				calls++
+				if p.ID != "" && seen[p.ID] {
+					o.probs.addf("%s.id %q is used by another tool call", path, p.ID)
+				}
+				seen[p.ID] = true
+				checkCall(p, path, req.Tools, o.probs)
+			case PartImage, PartToolResult:
+				o.probs.addf("%s: an assistant message cannot contain %s", path, p.Type)
+			}
+		}
+	}
+
+	switch res.StopReason {
+	case "": // Already reported.
+	case StopToolCalls:
+		if calls == 0 {
+			o.probs.addf("stop_reason is %q but message has no tool_call part", StopToolCalls)
+		}
+	case StopDone, StopLength:
+		if calls > 0 {
+			o.probs.addf("stop_reason is %q but message contains a tool_call; use %q", res.StopReason, StopToolCalls)
+		}
+	default:
+		o.probs.addf("stop_reason must be %q, %q or %q, got %q", StopDone, StopToolCalls, StopLength, res.StopReason)
+	}
+	if err := o.probs.err(); err != nil {
+		return TurnResult{}, err
+	}
+	return res, nil
+}
+
+func checkCall(call Part, path string, tools []Tool, probs *problems) {
+	if call.Name == "" {
+		return
+	}
+	i := slices.IndexFunc(tools, func(t Tool) bool { return t.Name == call.Name })
+	if i < 0 {
+		probs.addf("%s.name %q is not one of the tools in the request", path, call.Name)
+		return
+	}
+	if call.Args == nil {
+		return
+	}
+	// Go callers write schemas with []string and friends. Compare in plain JSON form.
+	var schema map[string]any
+	raw, err := json.Marshal(tools[i].Parameters)
+	if err != nil || json.Unmarshal(raw, &schema) != nil {
+		return
+	}
+	checkSchema(call.Args, schema, path+".args", probs)
+}
+
+// checkSchema covers the JSON Schema keywords pi's tools use: type, properties, required,
+// items and enum. Other keywords are left to the tool itself.
+func checkSchema(v any, schema map[string]any, path string, probs *problems) {
+	if want, ok := schema["type"].(string); ok && !hasType(v, want) {
+		probs.addf("%s must be %s, got %s", path, article(want), article(valueKind(v)))
+		return
+	}
+	if enum, ok := schema["enum"].([]any); ok {
+		if !slices.ContainsFunc(enum, func(e any) bool { return fmt.Sprint(e) == fmt.Sprint(v) }) {
+			probs.addf("%s must be one of %v, got %v", path, enum, v)
+		}
+	}
+	switch v := v.(type) {
+	case map[string]any:
+		required, _ := schema["required"].([]any)
+		for _, key := range required {
+			if name, _ := key.(string); v[name] == nil {
+				probs.addf("%s.%s is missing", path, name)
+			}
+		}
+		props, _ := schema["properties"].(map[string]any)
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			// null for an optional argument means "not given", as it does to the tools.
+			if prop, ok := props[name].(map[string]any); ok && v[name] != nil {
+				checkSchema(v[name], prop, path+"."+name, probs)
+			}
+		}
+	case []any:
+		if items, ok := schema["items"].(map[string]any); ok {
+			for i, item := range v {
+				checkSchema(item, items, fmt.Sprintf("%s[%d]", path, i), probs)
+			}
+		}
+	}
+}
+
+func hasType(v any, want string) bool {
+	if want == "integer" {
+		f, ok := v.(float64)
+		return ok && f == math.Trunc(f)
+	}
+	return valueKind(v) == want
+}
+
+func valueKind(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case float64:
+		return "number"
+	case []any:
+		return "array"
+	}
+	return "object"
+}
+
+func decodeModels(raw json.RawMessage) ([]Model, error) {
+	var probs problems
+	o, ok := readObject(raw, "response", &probs)
+	if !ok {
+		return nil, probs.err()
+	}
+	o.path = ""
+	items, ok := o.list("models", true)
+	if ok && len(items) == 0 {
+		probs.addf("models is empty")
+	}
+	var out []Model
+	for i, item := range items {
+		m, ok := readObject(item, fmt.Sprintf("models[%d]", i), &probs)
+		if !ok {
+			continue
+		}
+		model := Model{ID: m.id("id"), Description: m.str("description", false), ContextWindow: m.count("context_window", true)}
+		if _, given := m.fields["context_window"]; given && model.ContextWindow == 0 {
+			probs.addf("%s must be more than 0", m.name("context_window"))
+		}
+		levels, _ := m.list("thinking", false)
+		for j, rawLevel := range levels {
+			var level string
+			if json.Unmarshal(rawLevel, &level) != nil || !slices.Contains(ThinkingLevels, level) {
+				probs.addf("%s[%d] must be one of %s, got %s", m.name("thinking"), j, strings.Join(ThinkingLevels, ", "), rawLevel)
+				continue
+			}
+			model.Thinking = append(model.Thinking, level)
+		}
+		out = append(out, model)
+	}
+	if err := probs.err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+================================================
+FILE: internal/backend/protocol.go
+================================================
+// Package backend defines the contract between pi and the local model server.
+//
+// The server owns everything about the model: prompting, parsing, tool-call repair and
+// retries. pi sends a TurnRequest and gets back one complete, validated TurnResult.
+// docs/backend-protocol.md is the same contract written for whoever builds the server.
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+)
+
+// Backend is all the agent needs to know about the model side.
+type Backend interface {
+	Models(ctx context.Context) ([]Model, error)
+	// Turn runs one model turn. onDelta may be nil; deltas are for display only, and
+	// nothing may be saved or executed until Turn returns without an error.
+	Turn(ctx context.Context, req TurnRequest, onDelta func(Delta)) (TurnResult, error)
+}
+
+// Model is one entry of GET /v1/models.
+type Model struct {
+	ID            string   `json:"id"`
+	Description   string   `json:"description,omitempty"`
+	ContextWindow int      `json:"context_window"`
+	Thinking      []string `json:"thinking,omitempty"` // Subset of ThinkingLevels; empty if unsupported.
+}
+
+// ThinkingLevels lists every level the contract allows, weakest first.
+var ThinkingLevels = []string{"off", "minimal", "low", "medium", "high"}
+
+// TurnRequest is the body of POST /v1/turn. Messages is always the full active history.
+type TurnRequest struct {
+	Model    string    `json:"model"`
+	Thinking string    `json:"thinking,omitempty"`
+	System   string    `json:"system,omitempty"`
+	Tools    []Tool    `json:"tools,omitempty"`
+	Messages []Message `json:"messages"`
+}
+
+// Tool declares a function the model may call. Parameters is a JSON Schema object.
+type Tool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+const (
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+	RoleTool      = "tool"
+)
+
+// Message is one entry of the conversation.
+type Message struct {
+	Role  string `json:"role"`
+	Parts []Part `json:"parts"`
+	// State is an opaque value the server may attach to an assistant message. pi stores it
+	// and sends it back unread.
+	State json.RawMessage `json:"state,omitempty"`
+}
+
+const (
+	PartText       = "text"
+	PartThought    = "thought"
+	PartImage      = "image"
+	PartToolCall   = "tool_call"
+	PartToolResult = "tool_result"
+)
+
+// Part is one piece of a Message. Type decides which of the other fields apply.
+type Part struct {
+	Type string
+
+	Text string // text, thought
+
+	MimeType string // image
+	Data     []byte // image; base64 on the wire
+
+	ID   string         // tool_call, tool_result
+	Name string         // tool_call
+	Args map[string]any // tool_call
+
+	Output  string // tool_result
+	IsError bool   // tool_result
+}
+
+// MarshalJSON writes exactly the fields that belong to p.Type, including empty ones, so the
+// server never has to guess whether a field was left out.
+func (p Part) MarshalJSON() ([]byte, error) {
+	switch p.Type {
+	case PartText, PartThought:
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{p.Type, p.Text})
+	case PartImage:
+		return json.Marshal(struct {
+			Type     string `json:"type"`
+			MimeType string `json:"mime_type"`
+			Data     []byte `json:"data"`
+		}{p.Type, p.MimeType, p.Data})
+	case PartToolCall:
+		args := p.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		return json.Marshal(struct {
+			Type string         `json:"type"`
+			ID   string         `json:"id"`
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		}{p.Type, p.ID, p.Name, args})
+	case PartToolResult:
+		return json.Marshal(struct {
+			Type    string `json:"type"`
+			ID      string `json:"id"`
+			Output  string `json:"output"`
+			IsError bool   `json:"is_error"`
+		}{p.Type, p.ID, p.Output, p.IsError})
+	}
+	return nil, fmt.Errorf("unknown message part type %q", p.Type)
+}
+
+// UnmarshalJSON is strict: a missing, renamed or mistyped field is an error.
+func (p *Part) UnmarshalJSON(raw []byte) error {
+	var probs problems
+	*p = decodePart(raw, "part", &probs)
+	return probs.err()
+}
+
+// Delta is a live fragment of the answer. Type is PartText or PartThought.
+type Delta struct {
+	Type string
+	Text string
+}
+
+const (
+	StopDone      = "stop"
+	StopToolCalls = "tool_calls"
+	StopLength    = "length"
+)
+
+// Usage counts tokens for one turn. InputTokens includes CachedTokens. OutputTokens
+// excludes ThoughtTokens.
+type Usage struct {
+	InputTokens   int `json:"input_tokens"`
+	OutputTokens  int `json:"output_tokens"`
+	ThoughtTokens int `json:"thought_tokens,omitempty"`
+	CachedTokens  int `json:"cached_tokens,omitempty"`
+}
+
+// TurnResult is the content of a done line.
+type TurnResult struct {
+	StopReason string
+	Message    Message
+	Usage      Usage
+}
+
+// ToolCalls returns the tool_call parts in order.
+func (r TurnResult) ToolCalls() []Part {
+	var calls []Part
+	for _, p := range r.Message.Parts {
+		if p.Type == PartToolCall {
+			calls = append(calls, p)
+		}
+	}
+	return calls
+}
+
+// CodeContextOverflow is the one error code pi reacts to: it compacts the history and
+// retries. Every other code is shown to the user.
+const CodeContextOverflow = "context_overflow"
+
+// Error is a failure the server reported in the agreed form.
+type Error struct {
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("%s (%s)", e.Message, e.Code) }
 
 ================================================
 FILE: internal/fsutil/fsutil.go
