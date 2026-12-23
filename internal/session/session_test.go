@@ -961,3 +961,22 @@ func TestBoundedSummaryAndMetaCacheEviction(t *testing.T) {
 		t.Fatalf("expected bounded metaCache len=%d, got %d", maxMetaCacheEntries, metaLen)
 	}
 }
+
+func TestSnippetKeepsWholeWords(t *testing.T) {
+	long := "The first words are far away from here. The switch cancels the stale refresh before it lands, then the list loads once more for the new folder."
+	for _, tc := range []struct{ text, query, want string }{
+		{long, "refresh", "…from here. The switch cancels the stale refresh before it lands, then the list loads once…"},
+		{long, "the first", "The first words are far away from here. The switch…"},
+		{long, "new folder", "…then the list loads once more for the new folder."},
+		{"a short line", "short", "a short line"},
+		{strings.Repeat("前", 60) + "重构" + strings.Repeat("后", 60), "重构",
+			"…" + strings.Repeat("前", snippetContextRunes) + "重构" + strings.Repeat("后", snippetContextRunes) + "…"},
+		{strings.Repeat("前", 60) + " Go 重构 UI " + strings.Repeat("后", 60), "重构",
+			"…" + strings.Repeat("前", snippetContextRunes-4) + " Go 重构 UI " + strings.Repeat("后", snippetContextRunes-4) + "…"},
+	} {
+		got := buildSnippet(tc.text, strings.Index(strings.ToLower(tc.text), tc.query), len(tc.query))
+		if got != tc.want {
+			t.Errorf("snippet for %q:\n got %q\nwant %q", tc.query, got, tc.want)
+		}
+	}
+}

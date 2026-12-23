@@ -46,6 +46,9 @@ func TestDirectoryPicker(t *testing.T) {
 			t.Fatalf("invalid activation accepted: %+v", request)
 		}
 	}
+	if _, err := resolveDirectory(base, "missing"); err == nil || err.Error() != filepath.Join(base, "missing")+" does not exist" {
+		t.Fatalf("a missing folder should be named in plain words: %v", err)
+	}
 	child, _, err := s.selectWorker(activationRequest{Action: "new", CWD: name})
 	if err != nil {
 		t.Fatal(err)

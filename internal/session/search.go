@@ -21,6 +21,7 @@ var scanSlots = make(limits.Pool, limits.Setting("PI_SEARCH_SLOTS", 8, 32))
 const (
 	maxSnippetsPerSession = 3
 	snippetContextRunes   = 44
+	maxPartialWordBytes   = 24
 	maxSearchWorkers      = 8
 )
 
@@ -389,6 +390,7 @@ func extractSearchableText(e *searchLine) (role, text string) {
 }
 
 // buildSnippet extracts a clean single-line window around byteIdx in text, safely respecting UTF-8 runes.
+// A word cut off at either end is dropped. A longer run without spaces, such as Chinese, is cut at the window.
 func buildSnippet(text string, matchByteIdx, matchLen int) string {
 	// Convert byte offset from lowercased string safely by clamping within original text bounds.
 	if matchByteIdx < 0 {
@@ -414,17 +416,25 @@ func buildSnippet(text string, matchByteIdx, matchLen int) string {
 	for end < len(text) && !utf8.RuneStart(text[end]) {
 		end++
 	}
+	matchEnd := end
 	for n := 0; n < snippetContextRunes && end < len(text); n++ {
 		_, size := utf8.DecodeRuneInString(text[end:])
 		end += size
 	}
 
+	if cut := strings.IndexFunc(text[start:matchByteIdx], unicode.IsSpace); start > 0 && cut >= 0 && cut < maxPartialWordBytes {
+		start += cut
+	}
+	if cut := strings.LastIndexFunc(text[matchEnd:end], unicode.IsSpace); end < len(text) && cut >= 0 && end-matchEnd-cut < maxPartialWordBytes {
+		end = matchEnd + cut
+	}
+
 	window := strings.Join(strings.Fields(text[start:end]), " ")
 	if start > 0 {
-		window = "..." + window
+		window = "…" + window
 	}
 	if end < len(text) {
-		window = window + "..."
+		window += "…"
 	}
 	return window
 }
