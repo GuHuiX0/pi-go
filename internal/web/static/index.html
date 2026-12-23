@@ -1,378 +1,296 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="only light">
 <title>pi</title>
 <link rel="icon" href="/static/pi.svg" type="image/svg+xml">
-<link rel="preload" href="/static/source-sans-3.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/static/newsreader.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/geist.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
-<link rel="stylesheet" href="/static/harness.css">
+<link rel="stylesheet" href="/static/trace.css">
 <script type="module" src="/static/app.js"></script>
 </head>
 <body>
-<div class="shell">
-  <aside id="sidebar" class="sidebar" aria-label="Sessions">
-    <div class="sb-top">
-      <svg class="brand" viewBox="-1 -10 116 118" role="img" aria-label="pi">
-        <g id="wordmark" fill="currentColor">
-          <path fill-rule="evenodd" d="M0 24q17-3 24-9v12q9-11 22-11c16 0 25 13 25 31 0 21-13 35-32 35q-9 0-15-5v10q0 14 13 19v1H0v-1q10-4 10-19V40Q10 26 0 25Zm24 8v29q0 18 15 18c11 0 17-13 17-31q0-26-16-26-10 0-16 10Z"/>
-          <path d="M76 24q15-3 23-9v49q0 9 6 9 4 0 8-5l1 1q-6 13-17 13-12 0-12-16V40q0-14-9-15Z"/>
-          <circle cx="92" cy="0" r="9"/>
-        </g>
-      </svg>
-      <button id="btnCollapseSb" class="icon-btn" type="button" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
-        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-      </button>
+<!-- Every icon is drawn once, on a 16px grid. Markup and modules refer to it by name. -->
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-sidebar" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6.25 3v10"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M9.75 3v10"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></symbol>
+  <symbol id="i-close" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></symbol>
+  <symbol id="i-more" viewBox="0 0 16 16"><g fill="currentColor" stroke="none"><circle cx="3.5" cy="8" r="1.15"/><circle cx="8" cy="8" r="1.15"/><circle cx="12.5" cy="8" r="1.15"/></g></symbol>
+  <symbol id="i-right" viewBox="0 0 16 16"><path d="m6.25 4.5 3.5 3.5-3.5 3.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="m4.5 6.25 3.5 3.5 3.5-3.5"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="m4.5 9.75 3.5-3.5 3.5 3.5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 11.5v-7A1.5 1.5 0 0 1 3.5 3h2.6l1.65 2h4.75A1.5 1.5 0 0 1 14 6.5v5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5Z"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 16 16"><circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="5" r="1.5"/><path d="M4.5 5.25v5.5M11.5 6.5c0 3.5-7 1.25-7 4.25"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 16 16"><path d="M10.6 3.15a1.59 1.59 0 0 1 2.25 2.25L5.6 12.65l-3.1.85.85-3.1Z"/></symbol>
+  <symbol id="i-rewind" viewBox="0 0 16 16"><path d="M5.75 3.5 2.5 6.75 5.75 10M2.75 6.75H9.5a3.25 3.25 0 0 1 0 6.5H7.75"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 16 16"><path d="M8 13V3.25M3.75 7.5 8 3.25l4.25 4.25"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 16 16"><path d="M8 3v9.75M3.75 8.5 8 12.75l4.25-4.25"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 16 16"><path d="M7.13 2.9a1 1 0 0 1 1.74 0l5 8.85a1 1 0 0 1-.87 1.5H3a1 1 0 0 1-.87-1.5ZM8 6.25v2.9M8 11.2v.05"/></symbol>
+</svg>
+
+<aside id="sidebar" class="sidebar" aria-label="Sessions">
+  <header class="side-head">
+    <svg class="wordmark" viewBox="-1 -10 116 118" role="img" aria-label="pi" fill="currentColor">
+      <path fill-rule="evenodd" d="M0 24q17-3 24-9v12q9-11 22-11c16 0 25 13 25 31 0 21-13 35-32 35q-9 0-15-5v10q0 14 13 19v1H0v-1q10-4 10-19V40Q10 26 0 25Zm24 8v29q0 18 15 18c11 0 17-13 17-31q0-26-16-26-10 0-16 10Z"/>
+      <path d="M76 24q15-3 23-9v49q0 9 6 9 4 0 8-5l1 1q-6 13-17 13-12 0-12-16V40q0-14-9-15Z"/>
+      <circle cx="92" cy="0" r="9"/>
+    </svg>
+  </header>
+  <div class="side-actions">
+    <button type="button" id="btnNew" class="side-item" aria-keyshortcuts="Control+Shift+o Meta+Shift+o">
+      <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New session<span class="hint" data-keys="Ctrl ⇧ O" aria-hidden="true"></span>
+    </button>
+    <div class="side-item side-search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="sbSearch" type="text" aria-label="Search sessions" aria-keyshortcuts="Control+k Meta+k" placeholder="Search sessions" autocomplete="off" spellcheck="false">
+      <span class="hint" data-keys="Ctrl K" aria-hidden="true"></span>
+      <button type="button" id="sbSearchClear" class="icon-btn" aria-label="Clear search" title="Clear search (Esc)" hidden><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="sb-action">
-      <button id="btnNew" class="new-chat-btn" type="button">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        <span>New session</span>
-      </button>
-      <div class="sb-search-wrap">
-        <svg class="sb-search-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-        <input id="sbSearch" class="sb-search" aria-keyshortcuts="Control+k Meta+k" type="text" aria-label="Search sessions" placeholder="Search sessions" autocomplete="off">
-        <kbd class="search-key" aria-hidden="true">Ctrl K</kbd>
-        <button id="sbSearchClear" class="sb-search-clear is-hidden" type="button" aria-label="Clear search">×</button>
-      </div>
-    </div>
-
-    <h2 class="sb-section-label sr-only">Recents <span id="sessionCount"></span></h2>
-    <div id="sessionsList" class="sb-list"></div>
-
-    <div class="sb-foot">
-      <button type="button" id="keys" class="quiet" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg>Shortcuts</button>
-      <button type="button" id="sidebarTheme" class="quiet"></button>
-    </div>
-  </aside>
-  <div id="sbBackdrop" aria-hidden="true"></div>
-
-  <div class="rail" aria-label="Workspace shortcuts">
-    <button class="icon-btn" id="railOpen" title="Show sessions (Ctrl+B)" aria-label="Show sessions"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
-    <button class="icon-btn" id="railNew" title="New session" aria-label="New session"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
-    <button class="icon-btn" id="railSearch" title="Search sessions (Ctrl+K)" aria-label="Search sessions"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></button>
   </div>
-  <main class="main">
-    <header id="topbar" class="topbar">
-      <div class="tb-left">
-        <button id="btnOpenSb" aria-controls="sidebar" class="icon-btn is-hidden" type="button" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar">
-          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-        </button>
-        <div class="tb-title">
-          <button type="button" id="chooseCwd" class="cwd-btn" aria-label="Choose working directory" aria-haspopup="dialog">
-            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3Z"/><path d="M3 10h18"/></svg>
-            <span id="tbRepo" class="tb-repo">Workspace</span>
-            <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <span class="crumb" aria-hidden="true">/</span>
-          <button type="button" id="tbSess" class="tb-sess" disabled></button>
-          <button id="tbParent" class="parent-pill is-hidden" type="button" title="Jump to parent session"></button>
-        </div>
+  <div id="sessionsList" class="side-list"></div>
+  <div id="sidebarSplit" class="splitter" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" aria-controls="sidebar"></div>
+</aside>
+
+<main id="main" class="main">
+  <header id="topbar" class="topbar">
+    <button type="button" id="btnSidebar" class="icon-btn" aria-controls="sidebar" aria-expanded="true" aria-label="Sessions sidebar" aria-keyshortcuts="Control+b Meta+b" title="Toggle sidebar (Ctrl+B)">
+      <svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg>
+    </button>
+    <button type="button" id="chooseCwd" class="crumb" aria-haspopup="dialog">
+      <span id="tbRepo">Workspace</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+    </button>
+    <span class="slash" aria-hidden="true">/</span>
+    <h1 id="tbSess"></h1>
+    <button type="button" id="tbParent" class="crumb" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-branch"/></svg>Parent
+    </button>
+    <div id="views" class="segments" role="group" aria-label="View" hidden>
+      <button type="button" data-view="console" aria-pressed="true" aria-controls="viewport">Console</button>
+      <button type="button" data-view="timeline" aria-pressed="false" aria-controls="trace">Timeline</button>
+      <button type="button" data-view="graph" aria-pressed="false" aria-controls="trace" hidden>Graph</button>
+    </div>
+    <button type="button" id="btnMore" class="icon-btn" popovertarget="moreMenu" aria-haspopup="menu" aria-expanded="false" aria-label="View and session menu" title="View and session menu">
+      <svg class="icon" aria-hidden="true"><use href="#i-more"/></svg>
+    </button>
+  </header>
+
+  <div class="work">
+    <div class="stage">
+      <span id="life" class="sr-only" role="status">Idle</span>
+
+      <div id="viewport" class="viewport" role="region" aria-label="Conversation" tabindex="0">
+        <div id="transcript" class="column"></div>
+        <h2 class="hero">What shall we work on?</h2>
       </div>
 
-      <div class="tb-right">
-        <div class="view-switch segments" role="group" aria-label="View">
-          <button type="button" class="view-tab" id="consoleTab" aria-pressed="true" aria-controls="viewport" title="Console">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m10 0h6"/></svg><span>Console</span>
-          </button>
-          <button type="button" class="view-tab" id="traceTab" aria-pressed="false" aria-controls="trace" title="Trace">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h9m-4 7h8m-2 7h7" stroke-width="2.25"/></svg><span>Trace</span>
-          </button>
+      <section id="trace" aria-label="Execution trace" hidden>
+        <div class="trace-bar">
+          <button type="button" id="runPicker" class="picker" popovertarget="runMenu" aria-haspopup="menu" aria-expanded="false" title="Choose a run"><span class="picker-value"></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+          <button type="button" id="errorsOnly" class="btn" aria-pressed="false" title="Show only failed events and what they waited for" hidden></button>
+          <button type="button" id="past" class="btn" hidden>Earlier</button>
+          <span id="range" hidden></span>
+          <button type="button" id="future" class="btn" hidden>Later</button>
+          <dl class="totals" title="Time spent, added up">
+            <dt data-kind="model">Model</dt><dd id="modelTotal"></dd>
+            <dt data-kind="tool">Tools</dt><dd id="toolTotal"></dd>
+          </dl>
         </div>
-        <button type="button" id="inspectToggle" class="quiet" aria-expanded="false" aria-controls="inspector" aria-label="Inspector" title="Toggle Inspector">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg><span>Inspector</span>
-        </button>
-        <button id="btnMore" class="icon-btn" type="button" popovertarget="sessionActions" aria-haspopup="menu" aria-label="Session actions" title="Session actions">
-          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
-        </button>
-        <div id="sessionActions" class="menu" popover role="menu" aria-label="Session actions">
-          <button id="btnFind" role="menuitem" tabindex="-1" aria-keyshortcuts="Control+f Meta+f" aria-controls="findBar" type="button">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-            <span>Find in conversation</span>
-          </button>
-          <button id="btnThink" role="menuitemcheckbox" tabindex="-1" type="button" aria-checked="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0-4 10.5V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.5A6 6 0 0 0 12 3z"/><line x1="9.5" y1="20" x2="14.5" y2="20"/></svg>
-            <span>Show thinking</span>
-          </button>
-          <button id="btnExpand" role="menuitemcheckbox" tabindex="-1" type="button" aria-checked="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="7 8 12 3 17 8"/><polyline points="7 16 12 21 17 16"/></svg>
-            <span>Expand tools</span>
-          </button>
-          <span class="menu-sep" role="separator"></span>
-          <button id="btnUndo" role="menuitem" tabindex="-1" type="button" title="/undo">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
-            <span>Undo last turn</span>
-          </button>
-          <button id="btnFork" role="menuitem" tabindex="-1" type="button" title="/fork">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/><line x1="12" y1="13.5" x2="12" y2="15.5"/></svg>
-            <span>Fork session</span>
-          </button>
-          <button id="btnCompact" role="menuitem" tabindex="-1" type="button" title="/compact">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-            <span>Compact context</span>
-          </button>
-          <span class="menu-sep" role="separator"></span>
-          <button id="btnTheme" role="menuitem" tabindex="-1" type="button"><span>Switch theme</span></button>
+        <div id="timeline" aria-label="Events"></div>
+        <div id="graph" hidden>
+          <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
+          <div id="graphDetail" aria-hidden="true" hidden></div>
+          <div class="segments graph-zoom" role="group" aria-label="Zoom">
+            <button type="button" data-zoom="out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+            <button type="button" data-zoom="reset" id="zoomValue" title="Actual size">100%</button>
+            <button type="button" data-zoom="in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+            <button type="button" data-zoom="fit" title="Fit the whole graph (0)">Fit</button>
+          </div>
         </div>
-      </div>
-    </header>
+      </section>
 
-    <div id="connBanner" class="conn-banner">
-      <span id="connBannerText" role="status">Reconnecting...</span>
-      <button id="btnReconnect" type="button">Reconnect</button>
+      <div id="findBar" class="find-bar" role="search" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="findInput" type="text" aria-label="Find in conversation" placeholder="Find in conversation" autocomplete="off" spellcheck="false">
+        <span id="findCount" role="status"></span>
+        <button type="button" id="findPrev" class="icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
+        <button type="button" id="findNext" class="icon-btn" aria-label="Next match" title="Next match (Enter)"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <button type="button" id="findClose" class="icon-btn" aria-label="Close find" title="Close (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+
+      <button type="button" id="jumpBtn" class="jump" aria-label="Jump to latest" title="Jump to latest" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg><span></span>
+      </button>
     </div>
 
-    <div class="work-area">
-      <div class="stage">
-        <span id="life" class="sr-only" role="status">Idle</span>
-        <section id="trace" aria-label="Execution trace" hidden>
-          <div class="trace-controls">
-            <h2 id="eventsTitle" hidden>Events</h2>
-            <div class="segments" role="group" aria-label="Trace view">
-              <button type="button" data-mode="events">Events</button>
-              <button type="button" data-mode="waterfall">Waterfall</button>
-              <button type="button" data-mode="dag">DAG</button>
-            </div>
-            <select id="runPicker" aria-label="Run"></select>
-            <button class="quiet" type="button" id="errorsOnly" aria-pressed="false">Errors</button>
+    <div class="dock">
+      <div id="composerDock" class="dock-column">
+        <div id="acMenu" class="menu" role="listbox" aria-label="Suggestions" hidden></div>
+        <div id="composerCard" class="composer">
+          <div id="runStatus" class="strip" hidden>
+            <span class="strip-mark" aria-hidden="true"></span>
+            <span id="stripText"></span>
+            <span id="stripNote"></span>
+            <span id="stripTime"></span>
+            <button type="button" id="proceed" class="btn" title="Fill in “continue”">Continue</button>
+            <button type="button" id="btnReconnect" class="btn">Reconnect</button>
+            <button type="button" id="stopBtn" class="btn">Stop<span class="hint" aria-hidden="true">Esc</span></button>
           </div>
-          <div class="trace-range">
-            <button class="quiet" id="past" type="button" hidden>Earlier</button>
-            <span id="range"></span>
-            <button class="quiet" id="future" type="button" hidden>Later</button>
-          </div>
-          <div id="timeline" aria-label="Trace events"></div>
-          <div id="graph" hidden>
-            <svg id="dag" aria-label="Execution dependencies" role="group" tabindex="0"></svg>
-            <div id="graphDetail" aria-hidden="true" hidden></div>
-            <div class="graph-controls segments" role="group" aria-label="Graph zoom">
-              <button type="button" data-zoom="out" aria-label="Zoom out">−</button>
-              <button type="button" data-zoom="reset" title="Reset zoom" id="zoomValue">100%</button>
-              <button type="button" data-zoom="in" aria-label="Zoom in">+</button>
-              <button type="button" data-zoom="fit" title="Fit graph (0)">Fit</button>
-            </div>
-          </div>
-        </section>
-    <div id="findBar" role="search" class="find-bar is-hidden">
-      <div class="find-inner">
-        <svg class="find-ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>
-        <input id="findInput" type="text" aria-label="Find in conversation" placeholder="Find in conversation…" autocomplete="off">
-        <span id="findCount" role="status" class="find-count"></span>
-        <button id="findPrev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
-          <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
-        </button>
-        <button id="findNext" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">
-          <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-        </button>
-        <button id="findClose" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close find">
-          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
-    </div>
-
-    <div id="viewport" role="region" aria-label="Conversation" tabindex="0" class="viewport">
-      <div id="transcript" class="transcript"></div>
-      <div class="hero">
-        <h1><svg class="brand" viewBox="-1 -10 116 118" aria-hidden="true"><use href="#wordmark"/></svg>What shall we work on?</h1>
-        <div class="hints">
-          <button type="button" class="quiet" data-insert="@"><kbd>@</kbd>Files</button>
-          <button type="button" class="quiet" data-insert="/"><kbd>/</kbd>Commands</button>
-          <button type="button" class="quiet" data-insert="!"><kbd>!</kbd>Shell</button>
-        </div>
-      </div>
-    </div>
-
-    <div id="composerDock" class="composer-dock">
-      <div class="composer-shell">
-        <button id="jumpBtn" class="jump-btn" type="button" title="Jump to latest" aria-label="Jump to latest">
-          <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
-        </button>
-
-        <div id="acMenu" role="listbox" aria-label="Suggestions" class="ac-menu"></div>
-
-        <div id="composerCard" class="composer-card">
-          <div id="runStatus" class="run-status" hidden>
-            <div id="runBanner" class="run-banner">
-              <span class="run-dot" aria-hidden="true"></span>
-              <span id="runBannerMsg">Working…</span>
-            </div>
-            <button type="button" id="proceed" class="quiet" hidden>Continue</button>
-            <button id="stopBtn" class="stop-pill" type="button">Stop <kbd>Esc</kbd></button>
-          </div>
-
-          <div id="pendingImgs" class="pending-imgs"></div>
-
-          <textarea id="composer" aria-label="Message" aria-autocomplete="list" aria-controls="acMenu" rows="1" placeholder="Ask anything, / for commands, @ for files…"></textarea>
-
+          <div id="pendingImgs" class="attachments"></div>
+          <textarea id="composer" aria-label="Message" aria-autocomplete="list" aria-controls="acMenu" rows="1"></textarea>
           <div class="composer-bar">
-            <div class="cb-left">
-              <button id="attachBtn" class="icon-btn" type="button" title="Attach image (Ctrl+V or drop)" aria-label="Attach image">
-                <svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></svg>
-              </button>
-              <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-
-              <button type="button" class="picker-trigger" id="modelSelect" disabled
-                popovertarget="modelMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="modelMenu">
-                <span class="sr-only">Gemini model, </span><span class="picker-value">Model</span>
-                <svg class="picker-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
-              <button type="button" class="picker-trigger" id="thinkingSelect" disabled
-                popovertarget="thinkingMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="thinkingMenu">
-                <span class="sr-only">Thinking effort, </span>
-                <svg class="effort-icon" viewBox="0 0 20 20" aria-hidden="true">
-                  <path d="M3 16v-2"/><path d="M8 16v-6"/><path d="M13 16V6"/><path d="M18 16V2"/>
-                </svg>
-                <span class="picker-value">Thinking</span>
-                <svg class="picker-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
-            </div>
-
-            <div class="cb-right">
-              <span id="shellMode" hidden></span>
-              <span id="ctxChip" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" class="ctx-chip" title="Context window usage">
-                <span class="ctx-bar"><span id="ctxFill" class="ctx-fill"></span></span>
-                <span id="ctxPct" class="ctx-pct">0%</span>
-              </span>
-              <button id="sendBtn" class="send-circle" disabled type="button" title="Send (Enter)" aria-label="Send">
-                <span id="sendLabel">Send</span>
-                <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
-              </button>
-            </div>
+            <button type="button" id="attachBtn" class="icon-btn" aria-label="Attach images" title="Attach images (paste or drop)"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <input id="filePicker" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+            <button type="button" id="modelSelect" class="picker" popovertarget="modelMenu" aria-haspopup="menu" aria-expanded="false" disabled>
+              <span class="sr-only">Model</span><span class="picker-value"></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+            </button>
+            <button type="button" id="thinkingSelect" class="picker" popovertarget="thinkingMenu" aria-haspopup="menu" aria-expanded="false" disabled>
+              <span class="picker-name">Thinking</span><span class="picker-value"></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+            </button>
+            <span id="shellMode" hidden></span>
+            <button type="button" id="ctxChip" class="picker" popovertarget="usage" aria-haspopup="dialog" aria-expanded="false" title="Context and token usage" hidden>
+              <span class="picker-name">Context</span><span class="picker-value"></span>
+            </button>
+            <button type="button" id="sendBtn" class="send" aria-label="Send" title="Send (Enter)" disabled>
+              <span id="sendLabel"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg>
+            </button>
           </div>
         </div>
-        <button type="button" id="heroCwd" class="quiet" aria-label="Select working directory" aria-haspopup="dialog">
-          <svg viewBox="0 0 24 24"><path d="M3 6V5h6l3 3h9v11H3Z"/><path d="M3 10h18"/></svg>
-          <span></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-        </button>
       </div>
     </div>
-      </div>
-      <aside id="inspector" aria-label="Inspector" hidden>
-        <div class="inspect-head">
-          <h2 id="inspectTitle">Session overview</h2>
-          <button type="button" class="quiet" id="overview" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>Overview
-          </button>
-          <button class="icon-btn" type="button" id="closeInspector" aria-label="Close Inspector" title="Close Inspector (Esc)">
-            <svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
-          </button>
-        </div>
-        <div class="inspect-scroll">
-          <div id="sessionOverview">
-            <div id="sessionContext" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-              <div class="context-heading">Context used<span class="ctx-pct"></span></div>
-              <div class="ctx-bar"><span class="ctx-fill"></span></div>
-              <div class="context-count"></div>
-            </div>
-            <dl class="session-stats">
-              <dt>Model</dt><dd id="sessionModel"></dd>
-              <dt>Thinking effort</dt><dd id="sessionThinking"></dd>
-              <dt>Entries</dt><dd id="sessionEntries"></dd>
-              <dt>Session ID</dt><dd id="sessionId"></dd>
-              <dt id="parentLabel">Parent ID</dt><dd id="sessionParent"></dd>
-            </dl>
-            <section class="token-usage">
-              <h3>Token usage</h3>
-              <dl class="session-stats">
-                <dt>Session total</dt><dd id="totalTokens"></dd>
-                <dt>Input</dt><dd id="inputTokens"></dd>
-                <dt>Output</dt><dd id="outputTokens"></dd>
-                <dt>Cached</dt><dd id="cachedTokens"></dd>
-                <dt>Thinking tokens</dt><dd id="thoughtTokens"></dd>
-              </dl>
-            </section>
-            <div class="session-paths">
-              <section id="workspacePath"><h3>Workspace</h3></section>
-              <section id="sessionPath"><h3>Session file</h3></section>
-            </div>
-          </div>
-          <div id="inspectEvent" hidden>
-            <div id="inspectInfo"></div>
-            <div class="inspect-tabs" role="tablist" aria-label="Inspector views"></div>
-            <div id="inspectBody" role="tabpanel" tabindex="0"></div>
-          </div>
-        </div>
-      </aside>
-    </div>
-  </main>
+
+    <aside id="inspector" aria-labelledby="inspectTitle" hidden>
+      <div id="inspectorSplit" class="splitter" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize inspector" aria-controls="inspector"></div>
+      <div id="inspectorLift" class="splitter flat" tabindex="0" role="separator" aria-orientation="horizontal" aria-label="Resize inspector" aria-controls="inspector"></div>
+      <header class="inspect-head">
+        <h2 id="inspectTitle"></h2>
+        <span id="inspectState"></span>
+        <button type="button" id="closeInspector" class="icon-btn" aria-label="Close inspector" title="Close (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div id="inspectTarget" class="command" hidden></div>
+      <div id="inspectTabs" role="tablist" aria-label="Inspector views"></div>
+      <div id="inspectBody" role="tabpanel" tabindex="0"></div>
+    </aside>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+</main>
+
+<div id="moreMenu" class="menu checks" popover role="menu" aria-label="View and session">
+  <button type="button" role="menuitem" tabindex="-1" id="btnFind" aria-controls="findBar" aria-keyshortcuts="Control+f Meta+f">Find in conversation<span class="hint" data-keys="Ctrl F" aria-hidden="true"></span></button>
+  <button type="button" role="menuitemcheckbox" tabindex="-1" id="btnThink" aria-checked="false">Show thinking</button>
+  <button type="button" role="menuitemcheckbox" tabindex="-1" id="btnExpand" aria-checked="false">Expand tool output</button>
+  <hr>
+  <button type="button" role="menuitem" tabindex="-1" data-fact="cwd">Copy workspace path</button>
+  <button type="button" role="menuitem" tabindex="-1" data-fact="sessionPath">Copy session file path</button>
+  <button type="button" role="menuitem" tabindex="-1" data-fact="sessionId">Copy session ID</button>
+  <hr>
+  <button type="button" role="menuitem" tabindex="-1" id="keys" aria-haspopup="dialog" aria-keyshortcuts="Control+/ Meta+/">Keyboard shortcuts<span class="hint" data-keys="Ctrl /" aria-hidden="true"></span></button>
 </div>
 
-<div id="modelMenu" class="picker-menu" popover role="menu" aria-labelledby="modelHeading">
-  <div class="picker-heading" id="modelHeading">Model</div>
-  <div class="picker-list" role="group" aria-label="Gemini models"></div>
-  <div class="picker-footer" role="none">
-    <button type="button" role="menuitem" tabindex="-1" aria-haspopup="dialog">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
-      Custom model ID…
-    </button>
-  </div>
-</div>
-<div id="thinkingMenu" class="picker-menu" popover role="menu" aria-labelledby="thinkingHeading">
-  <div class="picker-heading" id="thinkingHeading">Thinking effort</div>
-  <div class="picker-list" role="group" aria-label="Levels"></div>
+<div id="rowMenu" class="menu" popover role="menu" aria-label="Session">
+  <button type="button" role="menuitem" tabindex="-1" data-action="pin"></button>
+  <button type="button" role="menuitem" tabindex="-1" data-action="rename">Rename</button>
+  <button type="button" role="menuitem" tabindex="-1" data-action="delete" class="danger">Delete…</button>
 </div>
 
-<dialog id="inspectSheet" aria-label="Inspector"></dialog>
-<dialog id="cwdDialog" class="modal-card" aria-labelledby="cwdTitle" aria-describedby="cwdHelp">
-  <h2 class="modal-title" id="cwdTitle" tabindex="-1">Working directory</h2>
-  <p class="modal-body" id="cwdHelp">Choose a folder for the new session.</p>
-  <form id="cwdBrowse">
-    <button type="button" class="m-btn" id="cwdUp" title="Parent directory" aria-label="Parent directory">
-      <svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
-    </button>
-    <div class="path-field">
-      <input id="cwdPath" aria-label="Directory path" autocomplete="off" spellcheck="false" enterkeyhint="go">
-      <button type="submit" id="cwdGo">Go<svg viewBox="0 0 24 24"><path d="M20 5v8a2 2 0 0 1-2 2H4m5-5-5 5 5 5"/></svg></button>
-      <svg class="edit-path" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4m-2-6a2.8 2.8 0 0 1 4 4L8 20l-5 1 1-5z"/></svg>
-    </div>
-  </form>
-  <div id="cwdFolders" tabindex="-1" role="group" aria-label="Subdirectories"></div>
-  <p id="cwdError" role="alert"></p>
-  <div class="modal-actions">
-    <button type="button" class="m-btn" id="cwdCancel">Cancel</button>
-    <button type="button" class="m-btn primary" id="cwdUse">Start session</button>
+<div id="modelMenu" class="menu checks" popover role="menu" aria-label="Model">
+  <div class="menu-list" role="none"></div>
+  <hr>
+  <button type="button" role="menuitem" tabindex="-1" aria-haspopup="dialog">Custom model ID…</button>
+</div>
+<div id="thinkingMenu" class="menu checks" popover role="menu" aria-label="Thinking effort">
+  <div class="menu-list" role="none"></div>
+</div>
+
+<div id="runMenu" class="menu checks" popover role="menu" aria-label="Run"></div>
+
+<div id="usage" class="menu usage" popover role="dialog" aria-label="Context and token usage" tabindex="-1">
+  <div id="ctxMeter" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <h2>Context<span id="ctxShare"></span></h2>
+    <div class="ctx-bar"><span id="ctxFill"></span></div>
+    <p id="ctxCount"></p>
   </div>
+  <button type="button" id="btnCompact" class="btn" title="Summarize older turns (/compact)">Compact context</button>
+  <h2 id="tokensTitle">Tokens this session</h2>
+  <dl aria-labelledby="tokensTitle">
+    <dt>Input</dt><dd data-tokens="inputTokens"></dd>
+    <dt class="part">of it cached</dt><dd data-tokens="cachedTokens"></dd>
+    <dt>Output</dt><dd data-tokens="outputTokens"></dd>
+    <dt>Thinking</dt><dd data-tokens="thoughtTokens"></dd>
+    <dt>Total</dt><dd data-tokens="totalTokens"></dd>
+  </dl>
+</div>
+
+<dialog id="cwdDialog" class="dialog" aria-labelledby="cwdTitle">
+<form id="cwdBrowse">
+  <h2 id="cwdTitle">New session in</h2>
+  <div class="path-field">
+    <input id="cwdPath" class="field" aria-label="Folder path" autocomplete="off" spellcheck="false" autofocus>
+    <button type="button" id="cwdUp" class="btn" title="Go to the parent folder"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg>Up</button>
+  </div>
+  <div id="cwdFolders" role="group" aria-label="Folders"></div>
+  <div class="dialog-actions">
+    <button type="button" class="btn" id="cwdCancel">Cancel</button>
+    <button type="submit" class="btn primary" id="cwdUse">Start session</button>
+  </div>
+</form>
 </dialog>
 
-<dialog id="modalDialog" class="modal-card" aria-labelledby="modalTitle">
-  <h2 id="modalTitle" class="modal-title"></h2>
-  <div id="modalBody" class="modal-body"></div>
-  <div id="modalWarn" class="modal-warn" hidden>
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4a2 2 0 0 1 3.4 0l8.1 14A2 2 0 0 1 20 21H4a2 2 0 0 1-1.8-3Z M12 9v5m0 3h.01"/></svg>
-    <span></span>
-  </div>
-  <div id="modalActions" class="modal-actions"></div>
+<dialog id="modalDialog" class="dialog" aria-labelledby="modalTitle" aria-describedby="modalBody modalWarn">
+<form>
+  <h2 id="modalTitle"></h2>
+  <label id="modalField" class="labelled" hidden><span></span><input id="modalInput" class="field" autocomplete="off" spellcheck="false"></label>
+  <p id="modalBody"></p>
+  <p id="modalWarn" class="warning" hidden><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span></span></p>
+  <div id="modalActions" class="dialog-actions"></div>
+</form>
 </dialog>
 
-<dialog class="modal-card" id="shortcuts" aria-labelledby="keysTitle">
-  <div class="modal-head">
-    <h2 class="modal-title" id="keysTitle">Keyboard shortcuts</h2>
-    <button type="button" class="icon-btn" id="closeKeys" aria-label="Close shortcuts">
-      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg>
-    </button>
-  </div>
+<dialog id="shortcuts" class="dialog" aria-labelledby="keysTitle" tabindex="-1">
+  <h2 id="keysTitle">Keyboard shortcuts</h2>
+  <button type="button" id="closeKeys" class="icon-btn" aria-label="Close" title="Close (Esc)"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   <div class="bindings">
+    <section>
     <h3>Composer</h3>
-    <div>Send, steer or queue<span><kbd>Enter</kbd></span></div>
-    <div>New line<span><kbd>Shift</kbd> <kbd>Enter</kbd></span></div>
-    <div>Complete suggestion<span><kbd>Tab</kbd></span></div>
+    <dl>
+      <dt>Send, steer or queue</dt><dd><kbd>Enter</kbd></dd>
+      <dt>New line</dt><dd><kbd>⇧</kbd><kbd>Enter</kbd></dd>
+      <dt>Complete a command or file</dt><dd><kbd>Tab</kbd></dd>
+      <dt>Recall earlier prompts</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd>
+      <dt>Dismiss, then stop the run</dt><dd><kbd>Esc</kbd></dd>
+    </dl>
+    </section>
+    <section>
     <h3>Sessions</h3>
-    <div>Search sessions<span><kbd>Ctrl</kbd> <kbd>K</kbd></span></div>
-    <div>Show or hide sessions<span><kbd>Ctrl</kbd> <kbd>B</kbd></span></div>
-    <div>Switch sessions<span><kbd>Alt</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></span></div>
-    <div>Switch to a session needing attention<span><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>↑</kbd> / <kbd>↓</kbd></span></div>
-    <h3>Conversation and trace</h3>
-    <div>Find in conversation<span><kbd>Ctrl</kbd> <kbd>F</kbd></span></div>
-    <div>Move between events<span><kbd>↑</kbd> / <kbd>↓</kbd></span></div>
-    <div>Inspect event<span><kbd>Enter</kbd></span></div>
-    <div>Zoom in, out or fit<span><kbd>+</kbd> / <kbd>−</kbd> / <kbd>0</kbd></span></div>
-    <div>Dismiss a panel or stop the run<span><kbd>Esc</kbd></span></div>
+    <dl>
+      <dt>New session</dt><dd><kbd>Ctrl</kbd><kbd>⇧</kbd><kbd>O</kbd></dd>
+      <dt>Search sessions</dt><dd><kbd>Ctrl</kbd><kbd>K</kbd></dd>
+      <dt>Previous or next session</dt><dd><kbd>Alt</kbd><kbd>↑</kbd><kbd>↓</kbd></dd>
+      <dt>Only those needing attention</dt><dd><kbd>Alt</kbd><kbd>⇧</kbd><kbd>↑</kbd><kbd>↓</kbd></dd>
+      <dt>Toggle sidebar</dt><dd><kbd>Ctrl</kbd><kbd>B</kbd></dd>
+    </dl>
+    </section>
+    <section>
+    <h3>Conversation</h3>
+    <dl>
+      <dt>Find</dt><dd><kbd>Ctrl</kbd><kbd>F</kbd></dd>
+      <dt>Scroll while typing</dt><dd><kbd>PgUp</kbd><kbd>PgDn</kbd></dd>
+      <dt>This list</dt><dd><kbd>Ctrl</kbd><kbd>/</kbd></dd>
+    </dl>
+    </section>
+    <section>
+    <h3>Timeline and graph</h3>
+    <dl>
+      <dt>Move between events</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd>
+      <dt>Inspect the event</dt><dd><kbd>Enter</kbd></dd>
+      <dt>Zoom out, in or fit</dt><dd><kbd>−</kbd><kbd>+</kbd><kbd>0</kbd></dd>
+    </dl>
+    </section>
   </div>
 </dialog>
-
-<div id="toast" class="toast" role="status"></div>
 </body>
 </html>

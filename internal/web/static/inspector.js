@@ -1,258 +1,184 @@
-import { state, copyText, showToast, updateContextMeter, levelName, modelName, ICON_COPY } from './state.js';
-import { loadBody, mountPreViewer } from './cards.js';
-import { mountDiffViewer } from './diff.js';
-import { title, phase, time, duration, icon } from './spans.js';
+// The inspector: one event in full. What it acted on, what came back, and when.
+import { el, refocus, state } from './state.js';
+import { copyButton, loadBody, mountText } from './cards.js';
+import { mountDiff } from './diff.js';
+import { renderMarkdown } from './markdown.js';
+import { initSplitter } from './splitter.js';
+import { detail, duration, isPathTool, phase, time, title, toolPath } from './spans.js';
+import { select } from './trace.js';
 
-const $ = (selector) => document.querySelector(selector);
-const panel = $('#inspector');
-const sheet = $('#inspectSheet');
-const info = $('#inspectInfo');
-const tabs = $('.inspect-tabs');
-const body = $('#inspectBody');
-const narrow = matchMedia('(max-width: 1023px)');
-let record, current, serial = 0, stream, elapsed, returnFocus;
+const STREAM_TAIL = 8192;
 
-export function showPanel(visible) {
-  const opening = panel.hidden && visible;
-  if (opening) returnFocus = document.activeElement;
-  $('#inspectToggle').setAttribute('aria-expanded', visible);
-  panel.hidden = !visible;
-  if (visible && narrow.matches) {
-    sheet.append(panel);
-    if (!sheet.open) sheet.showModal();
-  } else {
-    if (sheet.open) sheet.close();
-    if (panel.parentElement === sheet) $('.work-area').append(panel);
-    if (!visible && panel.contains(document.activeElement)) returnFocus?.focus({ preventScroll: true });
-  }
+let record = null;
+let chosen = '';        // The view picked by hand. It carries over to the next event.
+let open = '';
+let stream = null;      // Holds output that is still arriving.
+let returnFocus = null;
+
+const output = (item) => item.toolOutput || item.bashOutput || item.text || item.compactSummary || '';
+
+function views(item) {
+  const main = { user: 'Message', assistant: 'Reply', compaction: 'Summary' }[item.kind] || 'Output';
+  return [
+    item.toolDiff ? 'Diff' : (item.kind !== 'assistant' || item.text || item.streaming) && main,
+    item.thought && 'Thinking',
+    'Details',
+  ].filter(Boolean);
 }
 
-export function initInspector(close, reset) {
-  $('#closeInspector').onclick = close;
-  $('#overview').onclick = reset;
-  sheet.oncancel = (event) => { event.preventDefault(); close(); };
-  sheet.onkeydown = (event) => event.stopPropagation();
-  sheet.onclick = (event) => { if (event.target === sheet) close(); };
-  narrow.addEventListener('change', () => showPanel(!panel.hidden));
-  // Tabs follow focus: arrows, Home and End select the neighbouring view.
-  tabs.onkeydown = (event) => {
-    const list = [...tabs.children];
-    const i = list.indexOf(document.activeElement);
-    const n = list.length;
-    const next = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[event.key];
-    if (i < 0 || next == null) return;
-    event.preventDefault();
-    list[next].focus();
-    list[next].click();
-  };
-}
-
-function element(parent, tag, text, cls = '') {
-  const el = document.createElement(tag);
-  el.className = cls;
-  el.textContent = text;
-  parent.append(el);
-  return el;
-}
-
-function copyButton(parent, value) {
-  const button = element(parent, 'button', 'Copy', 'quiet copy-value');
-  button.type = 'button';
-  button.onclick = async () => {
-    if (await copyText(typeof value === 'function' ? value() : value)) showToast('Copied');
-  };
-}
-
-function fields(parent, pairs) {
-  const list = element(parent, 'dl', '', 'fields');
-  for (const [label, value] of pairs) {
-    if (value === undefined || value === null || value === '') continue;
-    element(list, 'dt', label);
-    const dd = element(list, 'dd', value);
-    if (label === 'State') dd.dataset.phase = value;
-    if (label === 'Elapsed') elapsed = dd;
-  }
-}
-
-// Only replace the controls when the path changes. Live usage updates must
-// leave focus, the expanded path and clipboard feedback intact.
-function sessionPath(section, path, label) {
-  section.hidden = !path;
-  const previous = section.querySelector('.path-row');
-  if (previous?.title === path) return;
-  previous?.remove();
-  if (!path) return;
-
-  const row = element(section, 'div', '', 'path-row');
-  row.title = path;
-  const value = element(row, 'button', '', 'path-value');
-  value.type = 'button';
-  value.setAttribute('aria-label', path);
-  value.setAttribute('aria-expanded', 'false');
-  const end = path.replace(/[\\/]+$/, '');
-  const split = Math.max(end.lastIndexOf('/'), end.lastIndexOf('\\')) + 1;
-  const parent = end.slice(0, split);
-  // Elide whole folders first, keeping the last directory recognizable.
-  const compact = parent.length > 38 ? parent.replace(/^.*([\\/][^\\/]+[\\/])$/, '…$1') : parent;
-  for (const part of [end.slice(split) || path, compact]) {
-    if (!part) continue;
-    const line = element(value, 'span', '');
-    element(line, 'bdi', part).dir = 'ltr';
-  }
-  const full = element(value, 'bdi', path, 'path-full');
-  full.dir = 'ltr';
-  value.onclick = () => value.setAttribute('aria-expanded', value.getAttribute('aria-expanded') !== 'true');
-
-  const copy = element(row, 'button', '', 'icon-btn copy-path');
-  copy.type = 'button';
-  copy.innerHTML = ICON_COPY;
-  copy.title = 'Copy ' + label + ' path';
-  copy.setAttribute('aria-label', copy.title);
-  let timer;
-  copy.onclick = async () => {
-    if (!await copyText(path)) return;
-    copy.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>';
-    showToast('Copied ' + label + ' path');
-    clearTimeout(timer);
-    timer = setTimeout(() => { copy.innerHTML = ICON_COPY; }, 1500);
-  };
-}
-
-function overview() {
-  const st = state.stats;
-  if (!st) return;
-  const n = (value) => (value || 0).toLocaleString('en-US');
-  updateContextMeter($('#sessionContext'), st);
-  $('#sessionModel').textContent = modelName(st.model);
-  $('#sessionModel').title = st.model;
-  $('#sessionThinking').textContent = st.thinkingStyle === 'none' ? 'Unavailable' : levelName(st.thinkingLevel);
-  $('#sessionEntries').textContent = n(st.entryCount);
-  $('#sessionId').textContent = st.sessionId;
-  $('#parentLabel').hidden = $('#sessionParent').hidden = !st.parentId;
-  $('#sessionParent').textContent = st.parentId || '';
-  for (const field of ['totalTokens', 'inputTokens', 'outputTokens', 'cachedTokens', 'thoughtTokens']) {
-    $('#' + field).textContent = n(st.totalUsage?.[field]);
-  }
-  sessionPath($('#workspacePath'), st.cwd, 'workspace');
-  sessionPath($('#sessionPath'), st.sessionPath, 'session file');
-}
-
-function section(label, text) {
-  if (!text) return;
-  const head = element(body, 'h4', label);
-  copyButton(head, text);
-  mountPreViewer(body, text, 'inspect-pre');
-}
-
-function output(it) {
-  return it.toolOutput || it.bashOutput || it.text || it.compactSummary || '';
-}
-
-// Updates only the mounted text leaf. No JSON serialization, layout reads,
-// or re-render of a completed viewer on a token or cumulative shell update.
-export function updateStream(id) {
-  if (!stream || panel.hidden || record?.item.id !== id) return;
-  const text = output(record.item);
-  stream.textContent = text.length > 8192 ? '…' + text.slice(-8192) : text || 'Waiting for output…';
-}
-
-export function tickInspector(now) {
-  if (!panel.hidden && elapsed && record) elapsed.textContent = duration(record.item, now);
-}
-
-function renderBody(it) {
-  stream = null;
-  body.replaceChildren();
-  for (const b of tabs.children) {
-    const selected = b.textContent === current;
-    b.setAttribute('aria-selected', selected);
-    b.tabIndex = selected ? 0 : -1;
-    if (selected) body.setAttribute('aria-labelledby', b.id);
-  }
-  if (current === 'Event') {
-    // Exclude output bodies and image URLs. Those are available separately.
-    const { toolOutput, bashOutput, toolDiff, imageRefs, text, thought, compactSummary, ...event } = it;
-    section('Event metadata', JSON.stringify(event, null, 2));
+export async function inspect(rec) {
+  const same = rec && record?.item.id === rec.item.id;
+  record = rec || null;
+  if (!rec) {
+    const inside = el.inspector.contains(document.activeElement);
+    el.inspector.hidden = true;
+    if (inside) refocus(returnFocus);
     return;
   }
-  if (current === 'Diff') {
-    const heading = element(body, 'h4', 'Changes');
-    copyButton(heading, it.toolDiff);
-    mountDiffViewer(element(body, 'div', '', 'diff-pre'), it.toolDiff);
-    return;
+  if (el.inspector.hidden) {
+    returnFocus = document.activeElement;
+    el.inspector.hidden = false;
   }
-  section('Command', it.toolCmd || it.bashCmd);
-  if (!it.toolCmd) section('Argument summary', it.toolArg);
-  section(it.toolName === 'bash' ? 'Process metadata' : 'Result metadata', it.toolMeta);
-  if (it.kind === 'bash') fields(body, [
-    ['Model context', it.bashExcluded ? 'Excluded' : 'Included'],
-    ['Exit code', it.bashDone && !it.isError && !it.bashCancelled ? it.bashExitCode || 0 : undefined],
-    ['Truncated', it.bashTruncated ? 'Yes' : undefined],
-    ['Full output', it.bashSpill],
-  ]);
-  if (['Running', 'Tool call', 'Queued'].includes(phase(it))) {
-    const head = element(body, 'h4', 'Live output');
-    copyButton(head, () => output(it));
-    stream = element(body, 'pre', '', 'inspect-pre');
-    updateStream(it.id);
-  } else {
-    const label = it.kind === 'user' ? 'Input' : it.kind === 'compaction' ? 'Summary' : 'Output';
-    section(label, output(it) || (it.kind === 'assistant' ? 'No text response' : 'No output'));
-  }
-}
+  const { item } = rec;
+  el.inspectTitle.textContent = title(item);
+  el.inspector.dataset.phase = phase(item);
+  tickInspector();
+  const full = item.toolCmd || item.toolArg || item.bashCmd || '';
+  el.inspectTarget.hidden = !full;
+  el.inspectTarget.replaceChildren(full, copyButton(isPathTool(item) ? 'Copy path' : 'Copy command',
+    () => (isPathTool(item) ? toolPath(item) : full)));
 
-export async function inspect(rec, resetTab = false) {
-  const request = ++serial;
-  record = rec;
-  stream = elapsed = null;
-  if (panel.hidden) return;
-  const focused = tabs.contains(document.activeElement);
-  const scroll = $('.inspect-scroll');
-  const session = $('#sessionOverview');
-  if (resetTab || session.hidden !== !!rec) scroll.scrollTop = 0;
-  if (!rec && !session.hidden) return overview();
-  session.hidden = !!rec;
-  $('#inspectEvent').hidden = !rec;
-  $('#inspectTitle').textContent = rec ? 'Inspector' : 'Session overview';
-  info.replaceChildren();
-  tabs.replaceChildren();
-  body.replaceChildren();
-  $('#overview').hidden = !rec;
-  if (!rec) return overview();
-  const it = rec.item;
-  const h = element(info, 'h3', '');
-  h.innerHTML = icon(it.toolName || it.kind);
-  h.append(title(it));
-  const span = it.span;
-  fields(info, [
-    ['State', phase(it)], ['Span ID', span?.spanId], ['Run ID', span?.runId],
-    ['Start', span && span.status !== 'queued' ? '+' + time(span.startOffsetMs) : undefined],
-    ['Queue', span && span.status !== 'queued' && span.startOffsetMs - span.queuedOffsetMs >= 1
-      ? time(span.startOffsetMs - span.queuedOffsetMs) : undefined],
-    [span?.endOffsetMs == null ? 'Elapsed' : 'Duration', span ? duration(it) : 'Timing unavailable'],
-    ['Depends on', span?.dependsOn?.join(', ')], ['Stop reason', it.stopReason || (it.streaming ? '—' : '')],
-  ]);
-  if (it.deferred) {
-    element(body, 'p', 'Loading output…', 'muted');
-    await loadBody(it, rec.refs);
-    if (request !== serial || panel.hidden || state.items.get(it.id) !== rec) return;
-    if (it.deferred) {
-      body.replaceChildren();
-      element(body, 'p', 'Could not load output.', 'muted');
-      element(body, 'button', 'Retry', 'quiet').onclick = () => inspect(rec, resetTab);
+  if (item.deferred) {
+    show(rec, ['Output'], () => { el.inspectBody.textContent = 'Loading…'; });
+    await loadBody(rec);
+    if (record !== rec) return;
+    if (item.deferred) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn';
+      retry.textContent = 'Retry';
+      retry.addEventListener('click', () => inspect(rec));
+      el.inspectBody.replaceChildren('Could not load the output. ', retry);
       return;
     }
   }
-  const names = it.toolDiff ? ['Details', 'Diff', 'Event'] : ['Details', 'Event'];
-  if (resetTab || !names.includes(current)) current = it.toolDiff ? 'Diff' : 'Details';
-  for (const name of names) {
-    const b = element(tabs, 'button', name, 'view-tab');
-    b.type = 'button';
-    b.id = 'inspectTab' + name;
-    b.setAttribute('role', 'tab');
-    b.setAttribute('aria-controls', 'inspectBody');
-    b.onclick = () => { current = name; renderBody(it); };
-    if (name === current && focused) b.focus({ preventScroll: true });
+  const { scrollTop } = el.inspectBody;
+  show(rec, views(rec.item), render);
+  el.inspectBody.scrollTop = same ? scrollTop : 0;
+}
+
+function show(rec, names, draw) {
+  open = names.includes(chosen) ? chosen : names[0];
+  const focused = el.inspectTabs.contains(document.activeElement);
+  el.inspectTabs.replaceChildren(...names.map((name) => {
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.role = 'tab';
+    tab.id = 'tab-' + name;
+    tab.textContent = name;
+    tab.ariaSelected = String(name === open);
+    tab.tabIndex = name === open ? 0 : -1;
+    tab.setAttribute('aria-controls', 'inspectBody');
+    return tab;
+  }));
+  el.inspectBody.setAttribute('aria-labelledby', 'tab-' + open);
+  if (focused) el.inspectTabs.querySelector('[aria-selected="true"]').focus({ preventScroll: true });
+  draw(rec);
+}
+
+function render({ item }) {
+  const body = el.inspectBody;
+  stream = null;
+  body.replaceChildren();
+  body.classList.toggle('md', open === 'Reply' || open === 'Thinking' || open === 'Summary');
+  if (open === 'Diff') return mountDiff(body, item.toolDiff, isPathTool(item) ? toolPath(item) : '', 400);
+  if (open === 'Details') return details(item);
+  if (phase(item) === 'Running' && open !== 'Thinking') {
+    body.classList.remove('md');
+    stream = mountText(body, '', 'output');
+    return updateStream(item.id);
   }
-  renderBody(it);
+  if (body.classList.contains('md')) {
+    body.innerHTML = renderMarkdown(open === 'Thinking' ? item.thought : output(item));
+    return;
+  }
+  const text = output(item);
+  if (!text) return void (body.textContent = 'No output');
+  body.append(copyButton('Copy output', () => text));
+  mountText(body, text, 'output');
+}
+
+function details(item) {
+  const { span } = item;
+  const list = document.createElement('dl');
+  const add = (label, value) => {
+    if (!value || !value.length) return;
+    const name = document.createElement('dt'), text = document.createElement('dd');
+    name.textContent = label;
+    text.append(...[value].flat());
+    list.append(name, text);
+  };
+  if (span && span.status !== 'queued') {
+    add('Started', time(span.startOffsetMs) + ' into the run');
+    const queued = span.startOffsetMs - span.queuedOffsetMs;
+    if (queued >= 1) add('Queued', time(queued));
+  }
+  // The events it had to wait for, as links to them.
+  const events = [...state.items.values()].map((rec) => rec.item);
+  add('Waited for', (span?.dependsOn || []).map((id) => {
+    const event = events.find((other) => other.span?.spanId === id);
+    if (!event) return Object.assign(document.createElement('span'), { textContent: id });
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.textContent = [title(event), isPathTool(event) ? toolPath(event).split(/[\\/]/).pop() : detail(event)].filter(Boolean).join(' ');
+    link.addEventListener('click', () => select(event.id));
+    return link;
+  }));
+  add('Result', item.toolMeta);
+  add('Stop reason', item.stopReason);
+  add('Full output', item.bashSpill);
+  if (list.childElementCount) el.inspectBody.append(list);
+
+  // Everything else about the event. Large bodies have their own views.
+  const { toolOutput, bashOutput, toolDiff, imageRefs, text, thought, compactSummary, ...event } = item;
+  const json = JSON.stringify(event, null, 2);
+  el.inspectBody.append(copyButton('Copy event', () => json));
+  mountText(el.inspectBody, json, 'output');
+}
+
+// Only the text changes while output arrives. Nothing else is rendered again.
+export function updateStream(id) {
+  if (!stream || record?.item.id !== id) return;
+  const text = output(record.item);
+  stream.textContent = text.length > STREAM_TAIL ? '…' + text.slice(-STREAM_TAIL) : text || 'Waiting for output…';
+  el.inspectBody.scrollTop = el.inspectBody.scrollHeight;
+}
+
+export function tickInspector(now) {
+  if (!record) return;
+  const status = phase(record.item);
+  const text = [status === 'Done' ? '' : status, duration(record.item, now)].filter(Boolean).join(' · ');
+  if (el.inspectState.textContent !== text) el.inspectState.textContent = text;
+}
+
+export function initInspector(close) {
+  initSplitter(el.inspectorSplit, { name: 'inspector', initial: 420, min: 320, max: 960, grow: -1 });
+  initSplitter(el.inspectorLift, { name: 'inspector', axis: 'height', initial: 320, min: 160, max: 900, grow: -1 });
+  el.closeInspector.addEventListener('click', close);
+  el.inspectTabs.addEventListener('click', (e) => {
+    const tab = e.target.closest('[role="tab"]');
+    if (!tab) return;
+    chosen = tab.textContent;
+    show(record, views(record.item), render);
+    el.inspectBody.scrollTop = 0;
+  });
+  // Arrows select the neighbouring view, as in any tab list.
+  el.inspectTabs.addEventListener('keydown', (e) => {
+    const tabs = [...el.inspectTabs.children], i = tabs.indexOf(e.target), n = tabs.length;
+    const next = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    tabs[next].focus();
+    tabs[next].click();
+  });
 }

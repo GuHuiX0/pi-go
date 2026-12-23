@@ -1,144 +1,137 @@
-// Transcript card builders, capped pre viewers, live box-body scrolling,
-// turn rewind/branch actions, and O(1) read-only exploration grouping.
+// Transcript cards. Prompts and replies are prose. Everything the agent did
+// shares one row: what ran, on what, what came of it, and how long it took.
+import { el, state, icon, copyText, fmtElapsed, showToast } from './state.js';
+import { get, post, scoped } from './api.js';
+import { escHtml, flushIncrementalMarkdown, renderMarkdown } from './markdown.js';
+import { countDiffStats, moreButton, moreLines, mountDiff } from './diff.js';
+import { openImage, openModal } from './modal.js';
+import { prefill } from './composer.js';
+import { DURATION, detail, finalTime, isPathTool, phase, thoughtTitle, time as formatTime, title, toolPath } from './spans.js';
 
-import {
-  el,
-  state,
-  copyText,
-  ICON_CHEV,
-  ICON_COPY,
-  ICON_REWIND,
-  ICON_BRANCH,
-  apiPost,
-  scoped,
-  fmtTokens,
-  showToast,
-  setComposerDraft,
-} from './state.js';
-import {
-  escHtml,
-  flushIncrementalMarkdown,
-  renderMarkdown,
-} from './markdown.js';
-import {
-  countDiffStats,
-  mountDiffViewer,
-} from './diff.js';
-import { openModal } from './modal.js';
-import { title, duration, icon, isPathTool } from './spans.js';
+// --- Text blocks ---
 
-export const PRE_INITIAL_MAX_LINES = 250;
+const TEXT_LINES = 250;
 
-// --- Capped Pre Viewer & Live Box-Body Tail Scroll ---
-
-export function mountPreViewer(container, text, className, insertBeforeNode = null) {
+// Lay out the first screens of long output. The rest is one click away.
+export function mountText(parent, text, className) {
+  let cut = -1, lines = 1;
+  for (let at = text.indexOf('\n'); at !== -1 && at + 1 < text.length; at = text.indexOf('\n', at + 1)) {
+    if (lines++ === TEXT_LINES) cut = at;
+  }
   const pre = document.createElement('pre');
   pre.className = className;
-  const str = String(text ?? '');
-  let lines = 0;
-  let pos = 0;
-  let cutIdx = -1;
-  while (pos < str.length) {
-    const nl = str.indexOf('\n', pos);
-    lines++;
-    if (lines === PRE_INITIAL_MAX_LINES && nl !== -1 && nl + 1 < str.length) {
-      cutIdx = nl;
-    }
-    if (nl === -1) break;
-    pos = nl + 1;
+  pre.textContent = cut < 0 ? text : text.slice(0, cut);
+  parent.append(pre);
+  if (cut >= 0) {
+    parent.append(moreButton(moreLines(lines - TEXT_LINES), () => pre.firstChild.appendData(text.slice(cut))));
   }
+  return pre;
+}
 
-  let moreBtn = null;
-  if (cutIdx !== -1) {
-    const remaining = lines - PRE_INITIAL_MAX_LINES;
-    pre.textContent = str.slice(0, cutIdx);
-    moreBtn = document.createElement('button');
-    moreBtn.type = 'button';
-    moreBtn.className = 'diff-more-btn';
-    moreBtn.dataset.preMore = '1';
-    moreBtn.textContent = `Show remaining ${remaining} ${remaining === 1 ? 'line' : 'lines'}`;
-    moreBtn.addEventListener('click', () => {
-      if (document.activeElement === moreBtn) container.focus({ preventScroll: true });
-      pre.firstChild.appendData(str.slice(cutIdx));
-      moreBtn.remove();
-    });
-  } else {
-    pre.textContent = str;
+export function copyButton(label, text) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'icon-btn copy';
+  button.title = button.ariaLabel = label;
+  button.innerHTML = icon('copy');
+  button.addEventListener('click', () => copyText(text(), button));
+  return button;
+}
+
+// --- The right edge of a card: actions on hover, then its time ---
+
+const COPY = ['copy', 'copy', 'Copy message'];
+const ACTIONS = {
+  user: [COPY, ['rewind', 'edit', 'Edit and resend'], ['branch', 'branch', 'Branch from before this message']],
+  assistant: [COPY, ['rewind', 'rewind', 'Rewind to here'], ['branch', 'branch', 'Branch from here']],
+};
+ACTIONS.bash = ACTIONS.compaction = ACTIONS.assistant.slice(1);
+
+function buildAside({ item, node, refs }) {
+  const aside = document.createElement('div');
+  aside.className = 'aside';
+  aside.innerHTML = '<div><span class="acts"></span></div>';
+  refs.acts = aside.querySelector('.acts');
+  if (item.kind !== 'user') {
+    aside.firstChild.insertAdjacentHTML('beforeend',
+      `<button type="button" class="time" data-inspect="${escHtml(item.id)}" aria-pressed="false">${icon('panel')}<span></span></button>`);
+    refs.time = aside.querySelector('.time');
   }
-
-  container.insertBefore(pre, insertBeforeNode);
-  if (moreBtn) container.insertBefore(moreBtn, insertBeforeNode);
-  return { pre, moreBtn };
+  node.append(aside);
 }
 
-function attachBoxBodyScrollTracker(body, refs) {
-  refs.bodyFollowTail = true;
-  refs.bodyLastScrollTop = 0;
-  body.addEventListener('scroll', () => {
-    const top = body.scrollTop;
-    if (top < refs.bodyLastScrollTop - 2 || !refs.bodyFollowTail) {
-      refs.bodyFollowTail = body.scrollHeight - top - body.clientHeight < 24;
-    }
-    refs.bodyLastScrollTop = top;
-  }, { passive: true });
+// Only a saved, finished entry can be rewound to or branched from.
+function syncActions({ item, refs }) {
+  if (!refs.acts) return;
+  const available = item.entryId && phase(item) !== 'Running' ? ACTIONS[item.kind] || [] : [];
+  refs.acts.innerHTML = available.filter(([act]) => act !== 'copy' || item.text).map(([act, glyph, label]) =>
+    `<button type="button" class="icon-btn" data-act="${act}" title="${label}" aria-label="${label}">${icon(glyph)}</button>`).join('');
 }
 
-export function pinBoxBodyToBottom(refs) {
-  if (!refs.bodyFollowTail) return;
-  refs.body.scrollTop = refs.body.scrollHeight;
-  refs.bodyLastScrollTop = refs.body.scrollTop;
+// The time doubles as the way into the inspector. A running row counts up.
+function syncTime({ item, refs }) {
+  if (!refs.time) return;
+  const live = item.kind !== 'assistant' && item.span && phase(item) === 'Running';
+  if (live) refs.time.dataset.since = item.span.epochMs + item.span.startOffsetMs;
+  else delete refs.time.dataset.since;
+  const text = live ? fmtElapsed(Date.now() - refs.time.dataset.since) : finalTime(item);
+  refs.time.lastChild.textContent = text;
+  refs.time.title = 'Inspect';
+  refs.time.ariaLabel = ['Inspect ' + title(item), text].filter(Boolean).join(', ');
 }
 
-// --- Turn Rewind & Branch Actions ---
+export function tickTimes(now) {
+  for (const time of el.transcript.querySelectorAll('.time[data-since]')) {
+    time.lastChild.textContent = fmtElapsed(now - time.dataset.since);
+  }
+}
 
-async function executeBranch(entryId, mode) {
-  if (state.switching || state.runState.running) return;
+// --- Rewind and branch ---
+
+const locked = () => state.switching || state.runState.running;
+
+async function branch(entryId, mode) {
+  if (locked()) return;
   const sid = state.sid;
   try {
-    const res = await apiPost('/api/activate', { action: 'fork', entryId, mode });
-    if (state.sid === sid && !res.sessionId && res.restoredText) setComposerDraft(res.restoredText);
+    const { sessionId, restoredText } = await post('/api/activate', { action: 'fork', entryId, mode });
+    if (sid === state.sid && !sessionId) prefill(restoredText);
   } catch (err) {
     showToast(err.message);
   }
 }
 
-async function executeRewind(entryId, mode) {
-  if (state.switching || state.runState.running) return;
+async function rewind(entryId, mode) {
+  if (locked()) return;
   const sid = state.sid;
   try {
-    const res = await apiPost('/api/turns/rewind', { entryId, mode });
-    if (state.sid === sid && res.restoredText) setComposerDraft(res.restoredText);
+    const { restoredText } = await post('/api/turns/rewind', { entryId, mode });
+    if (sid !== state.sid) return;
+    prefill(restoredText);
+    el.composer.focus();
   } catch (err) {
     showToast(err.message);
   }
 }
 
-async function requestRewind(entryId, mode, kind) {
-  if (state.switching || state.runState.running || !entryId) return;
+async function confirmRewind({ entryId, kind }, mode) {
+  if (locked()) return;
   const sid = state.sid;
   try {
-    const prev = await apiPost('/api/turns/rewind/preview', { entryId, mode });
-    if (state.sid !== sid || state.switching || state.runState.running) return;
-    if (!prev.removedEntries) {
-      showToast('Already at the latest turn.');
-      return;
-    }
-    const isEdit = kind === 'user' && mode === 'before';
-    const title = isEdit ? 'Edit and rewind?' : 'Rewind conversation here?';
-    let body = `Remove ${prev.removedEntries} ${prev.removedEntries === 1 ? 'entry' : 'entries'} from this session.`;
-    if (isEdit) body += ' Your original prompt will return to the composer.';
-    const warn = prev.hadSideEffects
-      ? 'This won’t undo file edits or shell commands.'
-      : '';
-
+    const { removedEntries, hadSideEffects } = await post('/api/turns/rewind/preview', { entryId, mode });
+    if (sid !== state.sid || locked()) return;
+    if (!removedEntries) return showToast('Already at the latest turn.');
+    const edit = kind === 'user';
+    const count = `${removedEntries} ${removedEntries === 1 ? 'entry' : 'entries'}`;
     openModal({
-      title,
-      body,
-      warn,
+      title: edit ? 'Edit and resend?' : 'Rewind to here?',
+      body: edit ? `This removes the prompt and everything after it (${count}). Your text returns to the composer.`
+        : `This removes everything after this point (${count}).`,
+      warn: hadSideEffects && 'File edits and shell commands are not undone.',
       buttons: [
-        { label: 'Branch instead', variant: 'branch', onClick: () => executeBranch(entryId, mode) },
+        { label: 'Branch instead', apart: true, onClick: () => branch(entryId, mode) },
         { label: 'Cancel' },
-        { label: isEdit ? 'Edit & rewind' : 'Rewind', variant: 'danger', onClick: () => executeRewind(entryId, mode) },
+        { label: edit ? 'Edit' : 'Rewind', variant: 'danger', onClick: () => rewind(entryId, mode) },
       ],
     });
   } catch (err) {
@@ -146,744 +139,413 @@ async function requestRewind(entryId, mode, kind) {
   }
 }
 
-export function attachCardActions(wrap, item) {
-  const footer = wrap.querySelector(':scope > .speaker');
-  (footer || wrap).querySelector(':scope > .card-actions')?.remove();
-  if (!item.entryId) return;
-  const isUser = item.kind === 'user';
-  const isAssistantDone = item.kind === 'assistant' && !item.streaming;
-  const isBashDone = item.kind === 'bash' && item.bashDone;
-  const isCompaction = item.kind === 'compaction';
-  if (!isUser && !isAssistantDone && !isBashDone && !isCompaction) return;
-
-  wrap.classList.add('card-host');
-  const mode = isUser ? 'before' : 'after';
-  const bar = document.createElement('div');
-  bar.className = 'card-actions';
-
-  const btnRewind = document.createElement('button');
-  btnRewind.type = 'button';
-  btnRewind.className = 'card-act-btn';
-  btnRewind.title = isUser ? 'Rewind & edit this prompt' : 'Rewind conversation to here';
-  btnRewind.innerHTML = `${ICON_REWIND}<span>${isUser ? 'Edit' : 'Rewind'}</span>`;
-  btnRewind.addEventListener('click', (e) => {
-    e.stopPropagation();
-    requestRewind(item.entryId, mode, item.kind);
-  });
-
-  const btnBranch = document.createElement('button');
-  btnBranch.type = 'button';
-  btnBranch.className = 'card-act-btn';
-  btnBranch.title = isUser ? 'Branch new session before this prompt' : 'Branch new session from here';
-  btnBranch.innerHTML = `${ICON_BRANCH}<span>Branch</span>`;
-  btnBranch.addEventListener('click', (e) => {
-    e.stopPropagation();
-    executeBranch(item.entryId, mode);
-  });
-
-  if (footer && item.text) {
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.className = 'card-act-btn';
-    copy.title = 'Copy message';
-    copy.setAttribute('aria-label', copy.title);
-    copy.innerHTML = ICON_COPY;
-    copy.onclick = async () => {
-      if (await copyText(item.text)) showToast('Copied message');
-    };
-    bar.append(copy);
+export function runAction(button, { item }) {
+  // A prompt is replaced. Anything else stays, and later entries go.
+  const mode = item.kind === 'user' ? 'before' : 'after';
+  switch (button.dataset.act) {
+    case 'copy': return copyText(item.text, button);
+    case 'rewind': return confirmRewind(item, mode);
+    case 'branch': return branch(item.entryId, mode);
   }
-  bar.append(btnRewind, btnBranch);
-  if (footer) footer.prepend(bar);
-  else wrap.append(bar);
 }
 
-// --- Assistant helpers ---
+// --- Prompts and notices ---
 
-export function syncAssistantThought(item, refs) {
-  const raw = item.thought || '';
-  if (!raw) {
-    refs.thoughtWrap.classList.add('is-hidden');
-    return;
-  }
-  refs.thoughtWrap.classList.remove('is-hidden');
-  refs.thoughtLabel.textContent = `Thought · ${raw.length} chars`;
-  if (!refs.thoughtWrap.open) return;
+const PROMPT_LINES = 16, PROMPT_CHARS = 2000;
+const RICH = /`{3}|~{3}|\$|\\(?:\(|\[)|^(?: {4}| {0,3}\t)/m;
 
-  if (refs.thoughtRenderedLen < 0) {
-    const trimmed = raw.trimStart();
-    if (!trimmed) return;
-    refs.thoughtBody.textContent = item.streaming ? trimmed : trimmed.trimEnd();
-    refs.thoughtRenderedLen = raw.length;
-    refs.thoughtTrimmedEnd = !item.streaming;
-    return;
-  }
-
-  if (raw.length > refs.thoughtRenderedLen) {
-    const delta = raw.slice(refs.thoughtRenderedLen);
-    refs.thoughtBody.firstChild.appendData(delta);
-    refs.thoughtRenderedLen = raw.length;
-    refs.thoughtTrimmedEnd = false;
-  }
-  if (!item.streaming && !refs.thoughtTrimmedEnd) {
-    const cur = refs.thoughtBody.textContent || '';
-    const trimmedEnd = cur.trimEnd();
-    if (trimmedEnd.length !== cur.length) {
-      refs.thoughtBody.textContent = trimmedEnd;
+function buildPrompt(rec) {
+  const { item, node } = rec;
+  node.className = 'prompt';
+  node.role = 'group';
+  node.ariaLabel = 'You';
+  if (item.text) {
+    const text = document.createElement('div');
+    text.className = 'prompt-text';
+    // Show prompts exactly as typed, except for code and math.
+    const html = RICH.test(item.text) ? renderMarkdown(item.text) : '';
+    if (/class="(?:code-wrap|katex)"/.test(html)) {
+      text.classList.add('md');
+      text.innerHTML = html;
+    } else {
+      text.textContent = item.text;
     }
-    refs.thoughtTrimmedEnd = true;
-  }
-}
-
-export function syncAssistantTruncBadge(wrap, item, refs) {
-  const truncated = !item.streaming && item.stopReason === 'length';
-  if (truncated) {
-    if (!refs.truncBadge) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'trunc-badge';
-      btn.textContent = 'Output truncated (max tokens) · Click to continue';
-      btn.title = 'Fill "continue" in composer to resume';
-      btn.addEventListener('click', () => setComposerDraft('continue'));
-      wrap.appendChild(btn);
-      refs.truncBadge = btn;
+    node.append(text);
+    // A pasted log shouldn't push the conversation away.
+    if (item.text.length > PROMPT_CHARS || item.text.split('\n', PROMPT_LINES + 1).length > PROMPT_LINES) {
+      text.classList.add('clamped');
+      node.append(moreButton('Show full message', () => text.classList.remove('clamped')));
     }
-  } else if (refs.truncBadge) {
-    refs.truncBadge.remove();
-    refs.truncBadge = null;
+  }
+  if (item.imageRefs?.length) {
+    const strip = document.createElement('div');
+    strip.className = 'thumbs';
+    strip.append(...item.imageRefs.map(thumb));
+    node.append(strip);
+  }
+  buildAside(rec);
+}
+
+function thumb({ url, label }) {
+  const name = label || 'Image';
+  const missing = document.createElement('span');
+  missing.className = 'thumb missing';
+  missing.textContent = name;
+  if (!url) return missing;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'thumb';
+  button.title = name;
+  const img = document.createElement('img');
+  img.loading = 'lazy';
+  img.alt = name;
+  img.src = scoped(url);
+  img.addEventListener('error', () => button.replaceWith(missing));
+  button.append(img);
+  button.addEventListener('click', () => openImage(img.src, name));
+  return button;
+}
+
+function buildNotice({ item, node }) {
+  node.className = 'notice';
+  node.classList.toggle('bad', Boolean(item.isError));
+  node.textContent = item.text || '';
+}
+
+// --- Replies ---
+
+const LEAD = `<span class="lead">${icon('right')}</span>`;
+const BLOCKS = '<div class="md-blocks"></div><div class="md-tail"></div>';
+
+function markdownTarget(root) {
+  const [mdBlocks, mdTail] = root.children;
+  return {
+    mdBlocks, mdTail, committedOffset: 0, scanPos: 0, scannedLength: 0, lastTailText: '', lastTailPaintAt: 0,
+    tailTimer: null, liveCodeEl: null, liveCodeStart: 0, liveCodeFenceLen: 0, liveCodeRendered: 0,
+  };
+}
+
+function buildReply(rec) {
+  const { item, node, refs } = rec;
+  node.className = 'reply';
+  node.role = 'group';
+  node.ariaLabel = 'Agent';
+  node.innerHTML =
+    `<details class="thought"><summary class="row">${LEAD}<span class="row-name">Thinking</span><span class="row-arg"></span></summary>` +
+    `<div class="md">${BLOCKS}</div></details><div class="md">${BLOCKS}</div>`;
+  refs.details = node.firstChild;
+  refs.details.open = state.showThinking;
+  refs.excerpt = node.querySelector('.row-arg');
+  refs.thought = markdownTarget(refs.details.lastChild);
+  refs.text = markdownTarget(node.lastChild);
+  // Timers inside the Markdown stream read the latest thought, not a copy.
+  refs.thinking = {
+    get text() { return rec.item.thought; },
+    get streaming() { return rec.item.streaming; },
+  };
+  refs.details.addEventListener('toggle', () => syncReply(rec));
+  buildAside(rec);
+  syncReply(rec);
+}
+
+// A model call that only requested tools has nothing to say, so it takes no
+// space. One that only thought first is a single row, like the tools after it.
+export function syncReply({ item, node, refs }) {
+  node.classList.toggle('silent', !item.text && !item.thought);
+  node.classList.toggle('brief', Boolean(!item.text && item.thought));
+  refs.details.hidden = !item.thought;
+  if (item.thought) {
+    const name = thoughtTitle(item);
+    if (refs.excerpt.textContent !== name) refs.excerpt.textContent = name;
+    if (refs.details.open) flushIncrementalMarkdown(refs.thinking, refs.thought);
+  }
+  flushIncrementalMarkdown(item, refs.text);
+  if (item.stopReason === 'length' && !item.streaming && !refs.cut) {
+    refs.cut = document.createElement('p');
+    refs.cut.className = 'cut';
+    refs.cut.textContent = 'Cut off at the output limit.';
+    refs.acts.closest('.aside').before(refs.cut);
   }
 }
 
-// --- Tool & Bash Cards ---
+// --- Rows: tools, shell commands and compactions ---
 
-function buildCommandBlock(cmdText) {
-  const block = document.createElement('div');
-  block.className = 'cmd-block';
-  block.innerHTML =
-    `<div class="cmd-head"><span>command</span><button type="button" class="copy-btn" data-copy-cmd>Copy</button></div>`;
-  const pre = document.createElement('pre');
-  pre.className = 'cmd-pre';
-  pre.textContent = cmdText;
-  block.appendChild(pre);
-  return block;
+const LONG_COMMAND = 88; // What a full-width row can show.
+const isDone = (item) => item.kind === 'compaction' || Boolean(item.toolDone || item.bashDone);
+const output = (item) => (item.kind === 'bash' ? item.bashOutput : item.toolOutput) || '';
+
+function buildRow(rec, expand) {
+  const { item, node, refs } = rec;
+  const what = detail(item), path = isPathTool(item);
+  const style = path ? ' mono path' : item.kind === 'compaction' ? '' : ' mono';
+  node.className = 'op';
+  node.innerHTML = `<details><summary class="row">${LEAD}<span class="row-name">${escHtml(title(item))}</span>` +
+    `<span class="row-arg${style}" title="${escHtml(item.toolCmd || item.toolArg || item.bashCmd || '')}">` +
+    // A long path loses its start, so the file name stays readable.
+    `${path ? `<bdi dir="ltr">${escHtml(what)}</bdi>` : escHtml(what)}</span><span class="row-note"></span></summary>` +
+    `<div class="op-body" tabindex="0" role="group" aria-label="${escHtml(title(item))} output"></div></details>`;
+  refs.details = node.firstChild;
+  refs.body = refs.details.lastChild;
+  refs.note = node.querySelector('.row-note');
+  buildAside(rec);
+  if (!isDone(item)) trackTail(refs);
+
+  refs.details.firstChild.addEventListener('click', () => { refs.toggled = true; });
+  refs.details.addEventListener('toggle', () => {
+    if (!refs.details.open || refs.filled) return;
+    fillBody(rec);
+    if (!isDone(rec.item)) pinTail(refs);
+  });
+  refs.details.open = expand || opensItself(item);
+  if (refs.details.open) fillBody(rec);
 }
 
-const DURATION = /^([\d.]+(ns|µs|us|ms|s|m|h))+$/;
-
-function toolMetaLabel(item, stats) {
-  if (!item.toolDone) return 'running';
-  const mp = [];
-  if (item.toolDiff && !stats) mp.push('diff');
-  else if (item.isError && !item.toolMeta?.startsWith('exit ')) mp.push('error');
-  // The span duration has its own slot. The inspector keeps the raw timing.
-  for (const part of (item.toolMeta || '').split(' · ')) {
-    if (part && !(item.span && DURATION.test(part))) mp.push(part);
-  }
-  return mp.join(' · ');
+// Changes and failures are worth reading at once. Shell output waits for a click.
+function opensItself(item) {
+  return item.kind === 'tool' && item.toolName !== 'bash' && !item.deferred &&
+    Boolean(item.toolDiff || item.isError || (!item.toolDone && item.toolOutput));
 }
 
-// The summary shows the span duration once; the inspect button names it.
-export function syncDuration(refs, item) {
-  const timing = item.span && item.span.endOffsetMs != null ? duration(item) : '';
-  if (refs.dur) refs.dur.textContent = timing;
-  if (refs.inspect) {
-    refs.inspect.firstElementChild.textContent = timing;
-    refs.inspect.setAttribute('aria-label', 'Inspect ' + title(item) + (timing ? ', ' + timing : ''));
-    refs.inspect.title = refs.inspect.getAttribute('aria-label');
-  }
-}
+const COMPACTED = { auto: 'context was nearly full', overflow: 'context was full' };
 
-function toolStatusHtml(item) {
-  if (!item.toolDone) return `<span class="spin"></span>`;
-  return item.isError ? `<span class="st-err" role="img" aria-label="Failed">✗</span>` : `<span class="st-ok" role="img" aria-label="Completed">✓</span>`;
-}
-
-function toolDiffStatsHtml(item) {
+// What came of it, without anything the row already says.
+export function noteHtml(item) {
+  const parts = [];
+  const add = (text, tone = '') => parts.push(`<span class="${tone}">${escHtml(text)}</span>`);
+  const meta = (item.toolMeta || '').split(' · ').filter((part) => part && !DURATION.test(part));
+  const exit = item.bashExitCode ? 'exit ' + item.bashExitCode : meta.find((part) => part.startsWith('exit '));
+  const status = phase(item);
+  if (status === 'Failed') add(exit || 'failed', 'bad');
+  if (status === 'Stopped' || status === 'Queued') add(status.toLowerCase());
   if (item.toolDiff) {
     const { added, removed } = countDiffStats(item.toolDiff);
-    if (added > 0 || removed > 0) {
-      let out = '';
-      if (added > 0) out += `<span class="ds-add">+${added}</span>`;
-      if (removed > 0) out += `<span class="ds-del">-${removed}</span>`;
-      return out;
-    }
+    if (added) add('+' + added, 'good');
+    if (removed) add('−' + removed, 'bad');
+  } else {
+    const size = meta.find((part) => /^\d+ (?:lines|edits?)$/.test(part)) || meta.find((part) => /\d[KMG]?B$/.test(part));
+    if (size) add(size);
   }
-  if (item.toolDone && !item.isError && item.toolName === 'write' && item.toolMeta) {
-    const m = item.toolMeta.match(/(\d+)\s+lines?/);
-    if (m && Number(m[1]) > 0) {
-      return `<span class="ds-add">+${m[1]}</span>`;
-    }
-  }
-  return '';
+  if (meta.includes('truncated') || item.bashTruncated) add('truncated');
+  if (item.bashExcluded) add('local only');
+  if (COMPACTED[item.compactReason]) add(COMPACTED[item.compactReason]);
+  return parts.join('');
 }
 
-function syncToolMeta(item, refs) {
-  const stats = toolDiffStatsHtml(item);
-  refs.diffStatsEl.innerHTML = stats;
-  refs.diffStatsEl.classList.toggle('is-hidden', !stats);
-  refs.metaEl.textContent = toolMetaLabel(item, stats);
-}
-
-export function loadBody(item, refs) {
+// Large bodies stay on the server until someone looks.
+export function loadBody(rec) {
+  const { item, refs } = rec;
   if (refs.loading) return refs.loading;
-  const { body } = refs;
-  body.textContent = 'Loading output…';
-  body.setAttribute('aria-busy', 'true');
-  refs.loading = fetch(scoped('/api/history?item=' + encodeURIComponent(item.id)), {
-    credentials: 'same-origin',
-  })
-    .then(async (res) => {
-      if (!res.ok) throw new Error();
-      const full = await res.json();
-      if (refs.item !== item || !body.isConnected) return;
+  refs.body.textContent = 'Loading…';
+  refs.loading = get('/api/history?item=' + encodeURIComponent(item.id))
+    .then((full) => {
+      if (rec.item !== item || !refs.body.isConnected) return;
       Object.assign(item, full, { deferred: false });
-      if (item.toolDiff) syncToolMeta(item, refs);
-      if (refs.details.open) hydrateBoxBody(refs);
+      syncCard(rec);
+      if (refs.details.open) fillBody(rec);
     })
-    .catch(() => {
-      body.textContent = 'Could not load output. Reopen to retry.';
-    })
-    .finally(() => {
-      body.removeAttribute('aria-busy');
-      refs.loading = null;
-    });
+    .catch(() => { refs.body.textContent = 'Could not load the output. Close and reopen to retry.'; })
+    .finally(() => { refs.loading = null; });
   return refs.loading;
 }
 
-function isDone(item) {
-  return item.kind === 'bash' ? item.bashDone : item.toolDone;
+function fillBody(rec) {
+  const { item, refs } = rec;
+  if (refs.filled) return;
+  if (item.deferred) return loadBody(rec);
+  refs.filled = true;
+  refs.live = null;
+  refs.body.replaceChildren();
+  if (item.kind === 'compaction') return fillSummary(rec);
+  // Repeat the command only when the row had to cut it.
+  const command = item.toolCmd || item.bashCmd || '';
+  if (command.length > LONG_COMMAND || command.includes('\n')) addBlock(refs.body, 'command', command);
+  if (isDone(item)) fillResult(rec);
+  else writeLive(refs, output(item));
 }
 
-function bodyOutput(item) {
-  return (item.kind === 'bash' ? item.bashOutput : item.toolOutput) || '';
+function addBlock(body, className, text) {
+  const block = document.createElement('div');
+  block.className = 'block';
+  block.append(copyButton(className === 'command' ? 'Copy command' : 'Copy output', () => text));
+  mountText(block, text, className);
+  body.append(block);
 }
 
-// SSE sends cumulative snapshots until the rolling shell buffer drops older lines.
-function writeLiveOutput(refs, output) {
-  if (!output) {
-    refs.outputPre?.remove();
-    refs.outputPre = null;
-    return;
-  }
-  if (!refs.outputPre) {
-    const pre = document.createElement('pre');
-    pre.className = 'box-pre';
-    refs.body.appendChild(pre);
-    refs.outputPre = pre;
-  }
-  const text = refs.outputPre.firstChild;
-  if (text && output.startsWith(text.data)) {
-    if (output.length > text.length) text.appendData(output.slice(text.length));
-  } else {
-    refs.outputPre.textContent = output;
-  }
-}
-
-// Write all live bodies before the frame scheduler measures a single one.
-export function flushBoxOutput({ item, refs }) {
-  const output = bodyOutput(item);
-  if (item.kind === 'tool' && item.toolName !== 'bash' && output && !item.toolDone &&
-      !item.toolReadOnly && !refs.autoOpened && !refs.userToggled) {
-    refs.autoOpened = true;
-    refs.details.open = true;
-  }
-  if (!refs.details.open) {
-    // Reopen from the latest snapshot, even if several updates arrived while closed.
-    refs.bodyHydrated = false;
-    return;
-  }
-  if (!refs.bodyHydrated) hydrateBoxBody(refs);
-  else writeLiveOutput(refs, output);
-  if (refs.bodyFollowTail && output) return refs;
-}
-
-function renderCompletedOutput(refs) {
-  const { item, body } = refs;
-  const output = bodyOutput(item);
-  const error = item.kind === 'tool' && item.isError;
+function fillResult(rec) {
+  const { item, refs } = rec;
+  const { body } = refs;
+  const text = output(item);
   if (item.toolDiff) {
-    refs.outputPre?.remove();
-    refs.outputPre = null;
-    const diffWrap = document.createElement('div');
-    diffWrap.className = 'diff-pre';
-    mountDiffViewer(diffWrap, item.toolDiff);
-    body.appendChild(diffWrap);
-  } else if (refs.outputPre) {
-    // Keep the visible stream and its scroll position. Recapping it at line
-    // 250 on completion would hide the final result and jump the reader.
-    writeLiveOutput(refs, output);
-    if (error) refs.outputPre?.classList.add('err-text');
-  } else if (output) {
-    mountPreViewer(body, output, error ? 'box-pre err-text' : 'box-pre');
+    refs.live?.remove();
+    refs.live = null;
+    mountDiff(body, item.toolDiff, isPathTool(item) ? toolPath(item) : '');
+  } else if (refs.live && text) {
+    // Keep a stream someone is watching. Capping it now would hide its end.
+    writeLive(refs, text);
+    refs.live.before(copyButton('Copy output', () => text));
+    pinTail(refs);
+  } else if (text) {
+    addBlock(body, 'output', text);
   }
   if (item.bashTruncated && item.bashSpill) {
-    const spill = document.createElement('div');
-    spill.className = 'spill-note';
-    spill.textContent = 'Full output: ' + item.bashSpill;
-    body.appendChild(spill);
+    const note = document.createElement('p');
+    note.className = 'spill';
+    note.textContent = 'Full output: ' + item.bashSpill;
+    body.append(note);
   }
-  if (refs.outputPre) pinBoxBodyToBottom(refs);
-  if (!body.firstChild) {
-    const empty = document.createElement('div');
-    empty.className = 'box-pre';
-    empty.textContent = 'No output';
-    body.appendChild(empty);
+  if (!body.childElementCount) body.textContent = 'No output';
+}
+
+function fillSummary({ item, refs }) {
+  const list = (label, files) => files?.length && `**${label}**\n\n${files.map((file) => `- \`${file}\``).join('\n')}`;
+  const text = [item.compactSummary, list('Files changed', item.compactMod), list('Files read', item.compactRead)];
+  refs.body.classList.add('md');
+  refs.body.innerHTML = renderMarkdown(text.filter(Boolean).join('\n\n'));
+}
+
+// The server sends all output so far, until its rolling buffer drops old lines.
+function writeLive(refs, text) {
+  if (!refs.live) {
+    if (!text) return;
+    refs.live = document.createElement('pre');
+    refs.live.className = 'output';
+    refs.body.append(refs.live);
   }
-}
-
-function hydrateBoxBody(refs) {
-  if (refs.bodyHydrated) return;
-  const { item, body } = refs;
-  if (item.deferred) return loadBody(item, refs);
-  refs.bodyHydrated = true;
-  refs.outputPre = null;
-  body.replaceChildren();
-  // A command block only appears when the summary line could not hold it.
-  const cmd = item.kind === 'bash' ? hasBashLongCmd(item) && item.bashCmd : item.toolCmd !== item.toolArg && item.toolCmd;
-  if (cmd) body.appendChild(buildCommandBlock(cmd));
-  if (isDone(item)) renderCompletedOutput(refs);
-  else writeLiveOutput(refs, bodyOutput(item));
-}
-
-function bashStatusHtml(item) {
-  if (!item.bashDone) return '<span class="spin" role="img" aria-label="Running"></span>';
-  if (item.bashCancelled) return '<span class="st-run">stopped</span>';
-  if (isBashError(item)) {
-    const label = item.bashExitCode ? 'exit ' + item.bashExitCode : 'failed';
-    return `<span class="st-err">${escHtml(label)}</span>`;
-  }
-  return '<span class="st-ok" role="img" aria-label="Completed">✓</span>';
-}
-
-function isBashError(item) {
-  // Zero exit codes are omitted from the JSON payload.
-  return Boolean(item.bashDone && !item.bashCancelled && (item.isError || item.bashExitCode));
-}
-
-function hasBashLongCmd(item) {
-  return Boolean(item.bashCmd && (item.bashCmd.includes('\n') || item.bashCmd.length > 80));
-}
-
-function populateBoxCard(wrap, item, refs, expand) {
-  const bash = item.kind === 'bash';
-  const error = bash ? isBashError(item) : item.isError;
-  const details = document.createElement('details');
-  details.className = 'box-card' + (error ? ' err-card' : '') + (item.toolReadOnly ? ' ro-card' : '');
-  details.open = expand || (!item.deferred && !bash && item.toolName !== 'bash' &&
-    (item.toolDiff || error || (!item.toolDone && item.toolOutput)));
-
-  const status = bash ? bashStatusHtml(item) : toolStatusHtml(item);
-  const arg = bash ? item.bashCmd : item.toolArg;
-  const name = bash
-    ? `<span class="bash-tag">${item.bashExcluded ? '!!' : '$'}</span>`
-    : `<span class="tool-name">${escHtml(item.toolName || 'tool')}</span>`;
-  const ro = item.toolReadOnly ? '<span class="ro-tag" title="Read-only tool">ro</span>' : '';
-  const meta = bash
-    ? `<span class="meta-tag">${item.bashExcluded ? 'local' : 'context'}</span>`
-    : `<span class="diff-stats is-hidden"></span>${ro}<span class="meta-tag"></span>`;
-  // File paths elide from the start, so the file name stays visible.
-  const path = !bash && isPathTool(item);
-  const argHtml = path ? `<bdi dir="ltr">${escHtml(arg)}</bdi>` : escHtml(arg);
-  details.innerHTML =
-    `<summary>${ICON_CHEV}<span class="st-slot">${status}</span>${name}` +
-    `<span class="tool-arg${path ? ' path' : ''}" title="${escHtml(item.toolCmd || arg)}">${argHtml}</span>` +
-    `${meta}<span class="dur"></span></summary>`;
-
-  const summary = details.firstElementChild;
-  const body = document.createElement('div');
-  body.className = 'box-body';
-  body.tabIndex = 0;
-  body.setAttribute('role', 'group');
-  body.setAttribute('aria-label', (bash ? 'Shell' : item.toolName || 'Tool') + ' output');
-  details.appendChild(body);
-
-  refs.item = item;
-  refs.body = body;
-  refs.details = details;
-  refs.statusSlot = summary.querySelector('.st-slot');
-  refs.dur = summary.querySelector('.dur');
-  if (!bash) {
-    refs.diffStatsEl = summary.querySelector('.diff-stats');
-    refs.metaEl = summary.querySelector('.meta-tag');
-    syncToolMeta(item, refs);
-    summary.addEventListener('click', () => { refs.userToggled = true; });
-  }
-  if (!isDone(item)) attachBoxBodyScrollTracker(body, refs);
-
-  if (details.open) hydrateBoxBody(refs);
-  details.addEventListener('toggle', () => {
-    if (!details.open || refs.bodyHydrated) return;
-    hydrateBoxBody(refs);
-    if (!isDone(refs.item) && refs.outputPre) pinBoxBodyToBottom(refs);
-  });
-  wrap.appendChild(details);
-  wrap.classList.add('operation-card');
-}
-
-function finishBoxCard(refs, item, error, status) {
-  refs.item = item;
-  syncDuration(refs, item);
-  refs.details.classList.toggle('err-card', Boolean(error));
-  refs.statusSlot.innerHTML = status;
-  if (!refs.details.open) {
-    refs.bodyHydrated = false;
-  } else if (!refs.bodyHydrated) {
-    hydrateBoxBody(refs);
+  const shown = refs.live.firstChild;
+  if (shown && text.startsWith(shown.data)) {
+    if (text.length > shown.length) shown.appendData(text.slice(shown.length));
   } else {
-    renderCompletedOutput(refs);
+    refs.live.textContent = text;
   }
 }
 
-export function updateToolCardInPlace({ item, refs, node }) {
-  syncToolMeta(item, refs);
-  if (item.toolName !== 'bash' && !refs.userToggled && (item.toolDiff || item.isError)) {
-    refs.details.open = true;
-  }
-  const previous = refs.item;
-  finishBoxCard(refs, item, item.isError, toolStatusHtml(item));
-  const parentGroup = node.closest('details.ro-group');
-  if (parentGroup) updateReadOnlyGroupSummary(parentGroup, node, previous);
+function trackTail(refs) {
+  refs.follow = true;
+  let last = 0;
+  refs.body.addEventListener('scroll', () => {
+    const { scrollTop, scrollHeight, clientHeight } = refs.body;
+    if (scrollTop < last - 2 || !refs.follow) refs.follow = scrollHeight - scrollTop - clientHeight < 24;
+    last = scrollTop;
+  }, { passive: true });
 }
 
-export function updateBashCardInPlace({ item, refs }) {
-  finishBoxCard(refs, item, isBashError(item), bashStatusHtml(item));
+export function pinTail(refs) {
+  if (refs.follow && refs.live) refs.body.scrollTop = refs.body.scrollHeight;
+}
+
+// Paint new text. Returns true when the row's body still has to scroll, so the
+// caller can write every card before it measures one.
+export function paint(rec) {
+  const { item, refs } = rec;
+  if (item.kind === 'assistant') {
+    syncReply(rec);
+    return false;
+  }
+  if (!refs.toggled && opensItself(item)) refs.details.open = true;
+  if (!refs.details.open) {
+    refs.filled = false; // Reopen from the latest output.
+    return false;
+  }
+  if (refs.filled) writeLive(refs, output(item));
+  else fillBody(rec);
+  return refs.follow;
+}
+
+export function finishRow(rec) {
+  const { item, node, refs } = rec;
+  syncCard(rec);
+  if (!refs.toggled && opensItself(item)) refs.details.open = true;
+  if (!refs.details.open) refs.filled = false;
+  else if (refs.filled) fillResult(rec);
+  else fillBody(rec);
+  const group = node.closest('.group');
+  if (group) syncGroup(group);
 }
 
 export function createCard(item, expand = state.expandTools) {
   if (item.text) item.text = item.text.replace(/\r\n/g, '\n');
-  const wrap = document.createElement('div');
-  wrap.dataset.id = item.id;
-  const refs = {};
-
-  if (item.kind === 'user') {
-    wrap.className = 'msg-user';
-    if (item.text) {
-      const txt = document.createElement('div');
-      txt.className = 'user-text';
-      // Preserve whitespace in ordinary prompts and the original text for rewind.
-      const rich = /`{3}|~{3}|\$|\\(?:\(|\[)|^(?: {4}| {0,3}\t)/m.test(item.text) && renderMarkdown(item.text);
-      if (rich && (rich.includes('class="code-wrap"') || rich.includes('class="katex"'))) {
-        txt.classList.add('md');
-        txt.innerHTML = rich;
-      } else {
-        txt.textContent = item.text;
-      }
-      wrap.appendChild(txt);
-    }
-    if (item.imageRefs?.length) {
-      const strip = document.createElement('div');
-      strip.className = 'img-thumbs';
-      for (const ref of item.imageRefs) {
-        if (ref.url) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'img-thumb';
-          btn.dataset.lightboxSrc = scoped(ref.url);
-          btn.dataset.lightboxCap = ref.label || '';
-          btn.title = ref.label || 'Click to view image';
-
-          const img = document.createElement('img');
-          img.src = scoped(ref.url);
-          img.loading = 'lazy';
-          img.alt = ref.label || 'attached image';
-          img.addEventListener('error', () => {
-            const badge = document.createElement('span');
-            badge.className = 'img-badge';
-            badge.textContent = ref.label || 'image';
-            btn.replaceWith(badge);
-          });
-
-          const cap = document.createElement('span');
-          cap.className = 'img-thumb-cap';
-          cap.textContent = ref.label || 'image';
-
-          btn.append(img, cap);
-          strip.appendChild(btn);
-        } else {
-          const badge = document.createElement('span');
-          badge.className = 'img-badge';
-          badge.textContent = ref.label || 'image';
-          strip.appendChild(badge);
-        }
-      }
-      wrap.appendChild(strip);
-    }
-  } else if (item.kind === 'assistant') {
-    wrap.className = 'msg-assistant';
-    wrap.innerHTML =
-      `<details class="thought is-hidden"><summary>${ICON_CHEV}<span class="th-label"></span></summary><div class="thought-body"></div></details>` +
-      `<div class="md"><div class="md-blocks"></div><div class="md-tail"></div></div>` +
-      `<span class="stream-caret is-hidden"></span>`;
-    refs.thoughtWrap = wrap.querySelector('details.thought');
-    refs.thoughtWrap.open = state.showThinking;
-    refs.thoughtLabel = refs.thoughtWrap.querySelector('.th-label');
-    refs.thoughtBody = refs.thoughtWrap.querySelector('.thought-body');
-    refs.thoughtRenderedLen = -1;
-    refs.thoughtTrimmedEnd = false;
-    refs.mdBlocks = wrap.querySelector('.md-blocks');
-    refs.mdTail = wrap.querySelector('.md-tail');
-    refs.caret = wrap.querySelector('.stream-caret');
-    refs.committedOffset = 0;
-    refs.liveCodeEl = null;
-    refs.liveCodeStart = 0;
-    refs.liveCodeFenceLen = 0;
-    refs.scanPos = refs.scannedLength = 0;
-    refs.liveCodeRendered = 0;
-    refs.lastTailText = '';
-    refs.lastTailPaintAt = 0;
-    refs.tailTimer = null;
-    refs.dirtyThought = false;
-    refs.dirtyText = false;
-
-    refs.thoughtWrap.addEventListener('toggle', () => {
-      if (refs.thoughtWrap.open) {
-        syncAssistantThought(item, refs);
-      }
-    });
-
-    syncAssistantThought(item, refs);
-    flushIncrementalMarkdown(item, refs);
-    refs.caret.classList.toggle('is-hidden', !item.streaming);
-    syncAssistantTruncBadge(wrap, item, refs);
-  } else if (item.kind === 'tool' || item.kind === 'bash') {
-    populateBoxCard(wrap, item, refs, expand);
-  } else if (item.kind === 'compaction') {
-    wrap.className = 'card-compact';
-    const meta = [];
-    if (item.compactMod?.length) meta.push(`Modified: ${item.compactMod.join(', ')}`);
-    if (item.compactRead?.length) meta.push(`Read: ${item.compactRead.join(', ')}`);
-    const head = document.createElement('div');
-    head.className = 'compact-head';
-    const reasonTag = item.compactReason ? ` (${item.compactReason})` : '';
-    head.textContent = `Context compacted${reasonTag} · ~${fmtTokens(item.compactBefore)} tokens`;
-    wrap.appendChild(head);
-    if (meta.length) {
-      const mDiv = document.createElement('div');
-      mDiv.className = 'compact-meta';
-      mDiv.innerHTML = meta.map(escHtml).join('<br>');
-      wrap.appendChild(mDiv);
-    }
-    if (item.compactSummary) {
-      const details = document.createElement('details');
-      details.open = expand;
-      details.innerHTML = `<summary>${ICON_CHEV}Checkpoint summary</summary>`;
-      const body = document.createElement('div');
-      body.className = 'box-pre';
-      details.appendChild(body);
-      let hydrated = false;
-      const hydrate = () => {
-        if (hydrated) return;
-        hydrated = true;
-        body.textContent = item.compactSummary;
-      };
-      if (details.open) hydrate();
-      details.addEventListener('toggle', () => { if (details.open) hydrate(); });
-      wrap.appendChild(details);
-    }
-  } else if (item.kind === 'notice') {
-    wrap.className = 'card-notice' + (item.isError ? ' err' : '');
-    wrap.textContent = (item.isError ? 'error: ' : '') + (item.text || '');
-  }
-
-  if (item.kind === 'assistant' && !item.streaming && !item.text && !item.thought) {
-    wrap.classList.add('tool-request');
-  }
-  const inspect = document.createElement('button');
-  inspect.type = 'button';
-  inspect.className = 'inspect-item';
-  inspect.dataset.inspect = item.id;
-  inspect.innerHTML = '<span></span>' + icon('inspect');
-  refs.inspect = inspect;
-  syncDuration(refs, item);
-  if (item.kind === 'assistant' || item.kind === 'user') {
-    const header = document.createElement('div');
-    header.className = 'speaker';
-    wrap.setAttribute('role', 'group');
-    wrap.setAttribute('aria-label', item.kind === 'user' ? 'You' : 'Agent');
-    if (wrap.classList.contains('tool-request')) {
-      header.dataset.caption = item.span?.status === 'failed' ? 'Failed' :
-        item.span?.status === 'stopped' ? 'Stopped' : 'Tool request';
-    }
-    header.append(inspect);
-    wrap.append(header);
-  } else wrap.append(inspect);
-  attachCardActions(wrap, item);
-  return { item, node: wrap, refs };
+  const node = document.createElement('div');
+  node.dataset.id = item.id;
+  const rec = { item, node, refs: {} };
+  if (item.kind === 'user') buildPrompt(rec);
+  else if (item.kind === 'assistant') buildReply(rec);
+  else if (item.kind === 'notice') buildNotice(rec);
+  else buildRow(rec, expand);
+  syncCard(rec);
+  return rec;
 }
 
-// --- Consecutive Read-Only Tool Stacking ---
-
-function isGroupableReadOnlyCard(node) {
-  const id = node?.dataset?.id;
-  if (!id) return false;
-  const rec = state.items.get(id);
-  return Boolean(rec && rec.item.kind === 'tool' && rec.item.toolReadOnly);
-}
-
-function createReadOnlyGroup() {
-  const grp = document.createElement('details');
-  grp.className = 'ro-group';
-  grp.open = state.expandTools;
-  grp.innerHTML =
-    `<summary>${ICON_CHEV}<span class="st-slot"></span>` +
-    `<span class="ro-group-title"></span>` +
-    `<span class="meta-tag ro-group-meta"></span></summary>` +
-    `<div class="ro-group-body"></div>`;
-  const summary = grp.firstElementChild;
-  const body = grp.lastElementChild;
-  grp._refs = {
-    body,
-    statusSlot: summary.querySelector('.st-slot'),
-    titleEl: summary.querySelector('.ro-group-title'),
-    metaEl: summary.querySelector('.ro-group-meta'),
-  };
-  summary.addEventListener('click', () => { grp.dataset.userToggled = '1'; });
-  return grp;
-}
-
-function countReadOnlyTool(counts, node, item, delta = 1) {
-  if (item.toolName === 'read') counts.reads += delta;
-  if (!item.toolDone) counts.running += delta;
-  if (item.isError) counts.errors += delta;
-  if (node.classList.contains('is-compacted')) counts.compacted += delta;
-}
-
-// Stream events change a single child. Range mounts, trimming, and compaction
-// can change an entire run, so only those paths need to recount the group.
-export function updateReadOnlyGroupSummary(grp, node, previous) {
-  const r = grp._refs;
-  const item = node && state.items.get(node.dataset.id)?.item;
-  if (item && r.counts && previous !== item) {
-    if (previous) countReadOnlyTool(r.counts, node, previous, -1);
-    countReadOnlyTool(r.counts, node, item);
-  } else {
-    r.counts = { reads: 0, running: 0, errors: 0, compacted: 0 };
-    for (const child of r.body.children) {
-      const rec = state.items.get(child.dataset.id);
-      if (rec) countReadOnlyTool(r.counts, child, rec.item);
-    }
+// Everything around the content: outcome, time and actions.
+export function syncCard(rec) {
+  const { item, node, refs } = rec;
+  if (refs.note) {
+    node.classList.toggle('live', phase(item) === 'Running');
+    refs.note.innerHTML = noteHtml(item);
   }
-  const { reads, running, errors, compacted } = r.counts;
-  const total = r.body.childElementCount;
-  const others = total - reads;
-
-  const parts = [];
-  if (reads > 0) parts.push(`${reads} ${reads === 1 ? 'file' : 'files'}`);
-  if (others > 0) parts.push(`${others} ${others === 1 ? 'check' : 'checks'}`);
-  const verb = running > 0 ? 'Exploring' : 'Explored';
-  const titleText = parts.length ? `${verb} ${parts.join(' · ')}` : `${verb} ${total} steps`;
-
-  const { statusSlot, titleEl, metaEl } = r;
-
-  const nextStatus = running > 0 ? 'run' : errors > 0 ? 'err' : 'ok';
-  if (grp.dataset.status !== nextStatus) {
-    grp.dataset.status = nextStatus;
-    statusSlot.innerHTML =
-      nextStatus === 'run' ? '<span class="spin"></span>' :
-      nextStatus === 'err' ? '<span class="st-err" role="img" aria-label="Failed">✗</span>' :
-      '<span class="st-ok" role="img" aria-label="Completed">✓</span>';
-  }
-  metaEl.textContent =
-    nextStatus === 'run' ? `${total - running}/${total}` :
-    nextStatus === 'err' ? `${errors} error${errors > 1 ? 's' : ''} · ${total} calls` :
-    `${total} calls`;
-  if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
-  grp.classList.toggle('err-group', errors > 0);
-  grp.classList.toggle('is-compacted', total > 0 && compacted === total);
-
-  if (!grp.dataset.userToggled && errors > 0) {
-    grp.open = true;
-  }
+  syncTime(rec);
+  syncActions(rec);
 }
 
-// O(1) incremental grouping when a new read-only tool card is appended at the tail.
-export function groupTailReadOnlyCard(node) {
-  if (!isGroupableReadOnlyCard(node)) return;
-  const prev = node.previousElementSibling;
-  if (!prev) return;
-  if (prev.classList?.contains('ro-group')) {
-    const body = prev._refs?.body || prev.querySelector(':scope > .ro-group-body');
-    if (body) {
-      body.appendChild(node);
-      updateReadOnlyGroupSummary(prev, node);
-    }
+// --- Consecutive reads share one row ---
+
+const isRead = (node) => Boolean(state.items.get(node.dataset.id)?.item.toolReadOnly);
+
+function createGroup() {
+  const group = document.createElement('details');
+  group.className = 'group';
+  group.open = state.expandTools;
+  group.innerHTML = `<summary class="row">${LEAD}<span class="row-name"></span><span class="row-arg mono"></span>` +
+    '<span class="row-note"></span><span class="time"></span></summary><div class="group-body"></div>';
+  const [, name, arg, note, time] = group.firstChild.children;
+  group.refs = { name, arg, note, time, body: group.lastChild };
+  return group;
+}
+
+// Join a read to the ones just before it. Silent model calls sit between
+// rounds of reads, so they move along to keep the page in transcript order.
+export function groupRead(node) {
+  let before = node.previousElementSibling;
+  while (before?.classList.contains('silent')) before = before.previousElementSibling;
+  let group = before;
+  if (!before?.classList.contains('group')) {
+    if (!before || !isRead(before)) return null;
+    group = createGroup();
+    before.before(group);
+  }
+  while (node.parentElement !== group.refs.body) group.refs.body.append(group.nextElementSibling);
+  return group;
+}
+
+export function syncGroup(group) {
+  const { name, arg, note, time, body } = group.refs;
+  const reads = [...body.children].filter(isRead).map((node) => state.items.get(node.dataset.id).item);
+  if (reads.length < 2) {
+    group.replaceWith(...body.children);
     return;
   }
-  if (isGroupableReadOnlyCard(prev)) {
-    const grp = createReadOnlyGroup();
-    el.transcript.insertBefore(grp, prev);
-    const body = grp._refs?.body || grp.querySelector(':scope > .ro-group-body');
-    body.append(prev, node);
-    updateReadOnlyGroupSummary(grp);
-  }
+  const files = [...new Set(reads.map((item) => toolPath(item).replace(/:\d+$/, '')))];
+  const running = reads.some((item) => phase(item) === 'Running');
+  const failed = reads.filter((item) => phase(item) === 'Failed').length;
+  const same = reads.every((item) => item.toolName === reads[0].toolName);
+  group.classList.toggle('same', same);
+  name.textContent = same ? title(reads[0]) : 'Explored';
+  arg.textContent = files.slice(0, 24).map((file) => file.split(/[\\/]/).pop()).join(', ');
+  arg.title = files.slice(0, 24).join('\n');
+  // A few names speak for themselves. A long list is cut, so count it.
+  const count = files.length > 4 ? files.length + ' files' : files.length === 1 ? reads.length + ' reads' : '';
+  note.innerHTML = (count && `<span>${count}</span>`) + (failed ? `<span class="bad">${failed} failed</span>` : '');
+  time.textContent = running ? '' : formatTime(busyTime(reads));
 }
 
-export function syncReadOnlyGroups() {
-  const children = [...el.transcript.children];
-  let i = 0;
-  while (i < children.length) {
-    const child = children[i];
-    const isGrp = child.classList?.contains('ro-group');
-    if (!isGrp && !isGroupableReadOnlyCard(child)) {
-      i++;
-      continue;
-    }
-
-    // Collect maximal contiguous run of read-only tool cards and existing ro-groups.
-    let j = i;
-    const runNodes = [];
-    let existingGrp = null;
-    while (j < children.length) {
-      const cur = children[j];
-      if (cur.classList?.contains('ro-group')) {
-        if (!existingGrp) existingGrp = cur;
-        const body = cur._refs?.body || cur.querySelector(':scope > .ro-group-body');
-        if (body) {
-          for (const inner of [...body.children]) {
-            if (isGroupableReadOnlyCard(inner)) runNodes.push(inner);
-          }
-        }
-        j++;
-      } else if (isGroupableReadOnlyCard(cur)) {
-        runNodes.push(cur);
-        j++;
-      } else {
-        break;
-      }
-    }
-
-    if (runNodes.length < 2) {
-      if (existingGrp) {
-        for (const n of runNodes) el.transcript.insertBefore(n, existingGrp);
-        existingGrp.remove();
-      }
-      i = j;
-      continue;
-    }
-
-    let mutated = !existingGrp;
-    const targetGrp = existingGrp || createReadOnlyGroup();
-    const anchor = children[i];
-    if (targetGrp !== anchor) {
-      el.transcript.insertBefore(targetGrp, anchor);
-      mutated = true;
-    }
-    const targetBody = targetGrp._refs?.body || targetGrp.querySelector(':scope > .ro-group-body');
-    for (const n of runNodes) {
-      if (n.parentNode !== targetBody) {
-        targetBody.appendChild(n);
-        mutated = true;
-      }
-    }
-    for (let k = i; k < j; k++) {
-      if (children[k] !== targetGrp && children[k].classList?.contains('ro-group')) {
-        children[k].remove();
-        mutated = true;
-      }
-    }
-    if (mutated) {
-      updateReadOnlyGroupSummary(targetGrp);
-    }
-    i = j;
+// Reads overlap, and the model thinks between batches. Count only the time in
+// which at least one read was running.
+function busyTime(reads) {
+  const spans = reads.map((item) => item.span).filter((span) => span?.endOffsetMs != null)
+    .map((span) => [span.epochMs + span.startOffsetMs, span.epochMs + span.endOffsetMs]).sort((a, b) => a[0] - b[0]);
+  let total = spans.length ? 0 : NaN, end = -Infinity;
+  for (const [from, to] of spans) {
+    total += Math.max(0, to - Math.max(from, end));
+    end = Math.max(end, to);
   }
+  return total;
 }

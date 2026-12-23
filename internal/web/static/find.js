@@ -1,11 +1,12 @@
-// In-transcript search (Ctrl+F), CSS Custom Highlight API word highlighting, and entry-ID navigation.
-
-import { el, state, scoped } from './state.js';
+// Find in conversation: matches in every entry, highlighted without touching the
+// DOM, and navigation to a single entry.
+import { el, state, reducedMotion, refocus } from './state.js';
+import { get } from './api.js';
 import { loadBody } from './cards.js';
-import { allTranscriptItems, isNearBottom, loadRange, revealItemById } from './transcript.js';
+import { atEnd, loadRange, revealItem } from './transcript.js';
+import { setView } from './trace.js';
 
-const supportsCustomHighlight =
-  typeof CSS !== 'undefined' && Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
+const supportsCustomHighlight = Boolean(CSS.highlights) && typeof Highlight !== 'undefined';
 const MAX_HIGHLIGHT_RANGES = 400;
 const HIGHLIGHT_WINDOW = 25;
 const FIND_DEBOUNCE_MS = 120;
@@ -18,15 +19,16 @@ let searchedTotal = -1;
 
 // Search highlighted code as a single string. A literal like "func main" can
 // span multiple syntax tokens. Advance a single cursor through them in order.
+const SKIP = 'button, .row-note, .thought > summary, .group > summary, .diff-number, details:not([open]) > :not(summary), [open]:has(.command) > summary';
 function collectRangesInNode(root, pattern, out, limit) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node;
   while (out.length < limit && (node = walker.nextNode())) {
-    const code = node.parentElement.closest('pre code');
+    const code = node.parentElement.closest('pre code, .diff-code');
     const text = code ? code.textContent : node.data;
     pattern.lastIndex = 0;
     let hit = pattern.exec(text);
-    if (hit && !node.parentElement.closest('button, .th-label, .meta-tag, .diff-ln, details:not([open]) .thought-body')) {
+    if (hit && !node.parentElement.closest(SKIP)) {
       let offset = 0;
       const point = (i) => {
         while (i > offset + node.length) {
@@ -50,16 +52,11 @@ function collectRangesInNode(root, pattern, out, limit) {
   }
 }
 
-function motionBehavior() {
-  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
-}
+const motion = () => (reducedMotion() ? 'instant' : 'smooth');
 
 function scrollRangeIntoView(range) {
-  const inner = range.startContainer.parentElement.closest('.box-body, .code-wrap pre, .table-wrap');
-  if (inner?.hidden) {
-    inner.hidden = false;
-    inner.closest('.code-wrap')?.querySelector('[data-fold]')?.setAttribute('aria-expanded', 'true');
-  }
+  const inner = range.startContainer.parentElement.closest('.op-body, .code-wrap pre, .table-wrap');
+  if (inner?.hidden) inner.closest('.code-wrap').querySelector('[data-fold]').click();
   let rect = range.getBoundingClientRect();
   if (!rect.width && !rect.height) return false;
   // The matching line can be thousands of pixels below a capped output box.
@@ -74,7 +71,7 @@ function scrollRangeIntoView(range) {
   }
   const vp = el.viewport.getBoundingClientRect();
   const top = el.viewport.scrollTop + rect.top + (rect.height - vp.top - vp.bottom) / 2;
-  el.viewport.scrollTo({ top, behavior: motionBehavior() });
+  el.viewport.scrollTo({ top, behavior: motion() });
   return true;
 }
 
@@ -89,15 +86,15 @@ function applyTextHighlights(activeRec, reveal = true) {
     const root = activeRec.node;
     const limit = supportsCustomHighlight ? 200 : 1;
     collectRangesInNode(root, pattern, activeRanges, limit);
-    if (reveal && !activeRanges.length) {
-      const more = root.querySelector('button[data-diff-more], button[data-pre-more]');
-      if (more) {
-        more.click();
-        collectRangesInNode(root, pattern, activeRanges, limit);
-      }
+    // Long prompts, output and diffs start folded.
+    const more = root.querySelector('button[data-more]');
+    if (reveal && more && (!activeRanges.length || more.previousElementSibling.classList.contains('clamped'))) {
+      more.click();
+      activeRanges.length = 0;
+      collectRangesInNode(root, pattern, activeRanges, limit);
     }
     if (reveal && (!activeRanges.length || !scrollRangeIntoView(activeRanges[0]))) {
-      root.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
+      root.scrollIntoView({ behavior: motion(), block: 'center' });
     }
   }
   if (!supportsCustomHighlight) return;
@@ -115,40 +112,40 @@ function applyTextHighlights(activeRec, reveal = true) {
   if (allRanges.length) CSS.highlights.set('find-all', new Highlight(...allRanges));
 }
 
+let focused = null; // The card that search or navigation last went to.
+let focusTimer;
+
 export function clearSearchFocus() {
   if (supportsCustomHighlight) {
     CSS.highlights.delete('find-all');
     CSS.highlights.delete('find-active');
   }
-  if (state.focusedNode) {
-    state.focusedNode.classList.remove('search-focus');
-    state.focusedNode = null;
-  }
+  clearTimeout(focusTimer);
+  focused?.classList.remove('search-focus');
+  focused = null;
 }
 
-export function focusRecord(rec, opts = {}) {
-  if (!rec) return;
+function focusRecord({ node, refs }, { open, highlighted } = {}) {
   clearSearchFocus();
-
-  const parentGroup = rec.node.closest('details.ro-group');
-  if (parentGroup) parentGroup.open = true;
-  const details = opts.openThought ? rec.refs.thoughtWrap
-    : opts.openBox && (rec.refs.details || rec.node.querySelector('details'));
+  const group = node.closest('.group');
+  if (group) group.open = true;
+  const details = open && refs.details;
   const opening = details && !details.open;
   if (opening) details.open = true;
 
-  rec.node.classList.add('card-host', 'search-focus');
-  state.focusedNode = rec.node;
+  focused = node;
   state.followTail = false;
-
-  if (!opts.highlight) {
-    rec.node.scrollIntoView({ behavior: motionBehavior(), block: 'center' });
+  // Highlighted words mark a match. Without them, outline the card for a moment.
+  if (!highlighted || !supportsCustomHighlight) node.classList.add('search-focus');
+  if (!highlighted) {
+    node.scrollIntoView({ behavior: motion(), block: 'center' });
+    focusTimer = setTimeout(clearSearchFocus, 2400);
     return;
   }
 
   // Lazy bodies are mounted by the toggle handler, which can run after rAF.
   const highlight = () => {
-    if (state.find.open && state.focusedNode === rec.node) applyTextHighlights(rec);
+    if (state.find.open && focused === node) applyTextHighlights(state.items.get(node.dataset.id));
   };
   if (opening) details.addEventListener('toggle', highlight, { once: true });
   else requestAnimationFrame(highlight);
@@ -166,11 +163,7 @@ export async function focusEntryById(entryId) {
     await loadRange({ entry: entryId });
     rec = findMounted();
   }
-  if (rec) {
-    focusRecord(rec, {
-      openBox: rec.item.kind === 'tool' || rec.item.kind === 'bash' || rec.item.kind === 'compaction',
-    });
-  }
+  if (rec) focusRecord(rec, { open: ['tool', 'bash', 'compaction'].includes(rec.item.kind) });
 }
 
 // Keep the same result shape and field rules as findHistory in history.go.
@@ -201,13 +194,13 @@ function resetFind() {
   clearSearchFocus();
 }
 
-export function openFindBar() {
-  el.consoleTab.click();
+export function openFind() {
+  if (!state.total) return;
+  setView('console');
   if (!state.find.open) {
     focusOrigin = document.activeElement;
     state.find.open = true;
-    el.btnFind.setAttribute('aria-expanded', 'true');
-    el.findBar.classList.remove('is-hidden');
+    el.findBar.hidden = false;
   }
   // Keep the selected hit unless live updates could have changed the results.
   if (el.findInput.value && (searchedTotal !== state.total || state.runState.running)) runFind(false);
@@ -215,15 +208,14 @@ export function openFindBar() {
   el.findInput.select();
 }
 
-export function closeFindBar() {
+export function closeFind() {
+  if (!state.find.open) return;
   // A short conversation may never fire a scroll event after focusing a hit.
-  if (!state.detached && isNearBottom()) state.followTail = true;
+  if (!state.detached && atEnd()) state.followTail = true;
   resetFind();
   state.find.open = false;
-  el.btnFind.setAttribute('aria-expanded', 'false');
-  el.findBar.classList.add('is-hidden');
-  const target = focusOrigin?.isConnected && focusOrigin !== document.body ? focusOrigin : el.composer;
-  target.focus({ preventScroll: true });
+  el.findBar.hidden = true;
+  refocus(focusOrigin);
   focusOrigin = null;
 }
 
@@ -234,7 +226,8 @@ export async function runFind(jump = true, opts = {}) {
   searchedTotal = state.runState.running ? -1 : state.total;
   const q = state.find.query.toLowerCase();
   jump = jump && (q.length >= 2 || opts.force);
-  const items = state.start > 0 || state.detached ? null : allTranscriptItems();
+  const complete = !state.start && !state.detached;
+  const items = complete && Array.from(state.items.values(), ({ item }) => item);
   if (items && !items.some((item) => item.deferred)) {
     state.find.matches = localMatches(items, q);
   } else {
@@ -244,11 +237,7 @@ export async function runFind(jump = true, opts = {}) {
     findRequest = { controller, jump };
     el.findCount.textContent = 'Searching…';
     try {
-      const res = await fetch(scoped('/api/history?find=' + encodeURIComponent(q)), {
-        credentials: 'same-origin', signal,
-      });
-      if (!res.ok) throw new Error();
-      const matches = await res.json();
+      const matches = await get('/api/history?find=' + encodeURIComponent(q), signal);
       if (signal.aborted || sid !== state.sid) return;
       jump = findRequest.jump;
       state.find.matches = matches;
@@ -265,9 +254,9 @@ export async function runFind(jump = true, opts = {}) {
 
   const count = state.find.matches.length;
   if (!count) {
-    el.findCount.textContent = '0 / 0';
+    el.findCount.textContent = 'No matches';
   } else if (!jump) {
-    el.findCount.textContent = count === 1 ? '1 match' : `${count} matches`;
+    el.findCount.textContent = String(count);
     if (q.length >= 2) applyTextHighlights(null);
   } else {
     state.find.index = count - 1;
@@ -283,17 +272,17 @@ async function jumpToFindMatch() {
   const { signal } = revealRequest;
   clearSearchFocus();
   el.findCount.textContent = `${state.find.index + 1} / ${state.find.matches.length}`;
-  const rec = await revealItemById(m.id, m.index, signal);
+  const rec = await revealItem(m.id, m.index, signal);
   if (signal.aborted || !rec) return;
-  if (m.openBox && rec.item.deferred && rec.refs?.details) {
+  if (m.openBox && rec.item.deferred) {
     rec.refs.details.open = true;
-    await loadBody(rec.item, rec.refs);
+    await loadBody(rec);
     if (signal.aborted || !rec.node.isConnected) return;
   }
-  focusRecord(rec, { ...m, highlight: true });
+  focusRecord(rec, { open: m.openThought || m.openBox, highlighted: true });
 }
 
-export function stepFind(delta) {
+function stepFind(delta) {
   if (findRequest) {
     // Enter can arrive while a one-character query is still being counted.
     findRequest.jump = true;
@@ -309,16 +298,13 @@ export function stepFind(delta) {
 }
 
 export function initFind() {
-  state.clearSearchFocus = clearSearchFocus;
   // Loading a renderer replaces placeholder text nodes and invalidates ranges.
   document.addEventListener('markdown-upgraded', () => {
     if (!state.find.open || !state.find.matches.length || !supportsCustomHighlight) return;
     const match = state.find.matches[state.find.index];
     applyTextHighlights(match && state.items.get(match.id), false);
   });
-  el.btnFind.setAttribute('aria-expanded', 'false');
-  el.btnFind.addEventListener('click', () => (state.find.open ? closeFindBar() : openFindBar()));
-  el.findClose.addEventListener('click', closeFindBar);
+  el.findClose.addEventListener('click', closeFind);
   el.findPrev.addEventListener('click', () => stepFind(-1));
   el.findNext.addEventListener('click', () => stepFind(1));
   function scheduleFind(e) {
@@ -332,7 +318,7 @@ export function initFind() {
   el.findInput.addEventListener('compositionend', scheduleFind);
   el.findInput.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') { e.preventDefault(); closeFindBar(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); closeFind(); return; }
     if (e.key === 'Enter') {
       e.preventDefault();
       stepFind(e.shiftKey ? -1 : 1);

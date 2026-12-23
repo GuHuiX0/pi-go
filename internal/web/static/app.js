@@ -1,539 +1,100 @@
-// Application entry point: SSE wiring, topbar controls, stats/snapshot sync, and bootstrap.
+// Wire every module once, then reopen the session this tab had open.
+import { el, isMac, state } from './state.js';
+import { initComposer } from './composer.js';
+import { initDirectories } from './directories.js';
+import { closeFind, initFind, openFind } from './find.js';
+import { initModal, openShortcuts } from './modal.js';
+import { initPickers } from './pickers.js';
+import { initSidebar, newSession, openSearch } from './sidebar.js';
+import { initStatus } from './status.js';
+import { connect } from './stream.js';
+import { initTopbar } from './topbar.js';
+import { dismissInspector, initTrace } from './trace.js';
+import { initTranscript } from './transcript.js';
 
-import {
-  el,
-  state,
-  apiPost,
-  copyText,
-  scoped,
-  autoSizeComposer,
-  updateContextMeter,
-  fmtElapsed,
-  initTheme,
-  isSidebarCollapsed,
-  repoName,
-  showToast,
-  updateSendBtn,
-} from './state.js';
-import { initPickers, menuKeys, syncPickers } from './pickers.js';
-import { initDirectoryPicker } from './directories.js';
-import { flushIncrementalMarkdown } from './markdown.js';
-import { initModal, openModal } from './modal.js';
-import { syncDuration } from './cards.js';
-import {
-  addItem,
-  attachCardActions,
-  initTranscriptEvents,
-  mountSnapshot,
-  rememberPosition,
-  scheduleAssistantFlush,
-  scheduleBashFlush,
-  scheduleFrameFlush,
-  scheduleToolFlush,
-  setExpandAllTools,
-  syncAssistantThought,
-  syncAssistantTruncBadge,
-  updateBashCardInPlace,
-  updateToolCardInPlace,
-} from './transcript.js';
-import { closeFindBar, focusEntryById, initFind, openFindBar, runFind } from './find.js';
-import { closeSidebarDrawer, initSidebar, maybeLoadSessions, setSidebarCollapsed, switchSidebarSession } from './sidebar.js';
-import {
-  closeAC,
-  initComposerEvents,
-  loadDraft,
-  saveDraft,
-  submitInput,
-} from './composer.js';
-
-import { initHarness, restoreWorkspace, syncStatus, syncUsage, changed, dismissInspector } from './harness.js';
-
-const appName = document.title;
-
-// --- Stats, RunState & Snapshot ---
-
-function applyStats(st) {
-  if (!st) return;
-  state.stats = st;
-  syncUsage();
-  const repo = repoName(st.cwd);
-  el.tbRepo.textContent = repo;
-  const name = st.title || repo;
-  document.title = name === appName ? name : name + ' · ' + appName;
-  document.getElementById('chooseCwd').title = 'Choose working directory · ' + st.cwd;
-  const preview = state.sessions.find((s) => s.id === st.sessionId)?.preview;
-  el.tbSess.textContent = st.title || preview || (st.ephemeral ? 'Ephemeral' : st.entryCount ? '#' + st.sessionId : '');
-  el.tbSess.hidden = !el.tbSess.textContent;
-  el.tbSess.disabled = st.ephemeral || !st.sessionPath;
-  el.tbSess.title = st.ephemeral
-    ? 'Ephemeral session (not saved to disk)'
-    : `${st.sessionPath} (${st.entryCount || 0} entries) — click to copy path`;
-  syncParentPill();
-  updateContextMeter(el.ctxChip, st);
-  syncPickers();
-}
-
-state.onSessions = syncParentPill;
-
-// Name the parent, not its hash. Its row is known only when it shares the
-// folder's session list.
-function syncParentPill() {
-  const pid = state.stats?.parentId;
-  el.tbParent.classList.toggle('is-hidden', !pid);
-  if (!pid) return;
-  const parent = state.sessions.find((s) => s.id === pid);
-  const name = parent?.title || parent?.preview || 'Parent session';
-  el.tbParent.textContent = '↳ ' + name;
-  el.tbParent.title = `Branched from ${name} (#${pid}) · open parent`;
-}
-
-function renderRunBannerText() {
-  if (!state.runState.running) return;
-  const elapsed = fmtElapsed(state.runState.startedAtMs ? Date.now() - state.runState.startedAtMs : 0);
-  const { queuedCount, queuedPreview, runLabel } = state.runState;
-  const preview = (queuedPreview || '').replace(/\s+/g, ' ').trim();
-  const queued = queuedCount ? ` · ${queuedCount} queued${preview ? ' · ' + preview : ''}` : '';
-  el.runBannerMsg.textContent = `${runLabel || 'Working…'} · ${elapsed}${queued}`;
-}
-
-function syncRunTimer() {
-  if (state.runState.running && !state.serverStopped && !document.hidden) {
-    renderRunBannerText();
-    state.runTimer ??= setInterval(renderRunBannerText, 1000);
-  } else {
-    clearInterval(state.runTimer);
-    state.runTimer = null;
-  }
-}
-
-function applyRunState(rs) {
-  const prevRunning = state.runState.running;
-  state.runState = rs || { running: false };
-  const busy = Boolean(state.runState.running);
-  if (!busy || prevRunning && rs?.startedAtMs !== state.lastStart) state.stopping = false;
-  state.lastStart = rs?.startedAtMs;
-  document.body.classList.toggle('is-running', busy);
-
-  syncStatus();
-  el.runBannerMsg.title = state.runState.queuedPreview || '';
-  syncRunTimer();
-  updateSendBtn();
-
-  // A first turn can turn a hidden blank session into a saved chat.
-  if (prevRunning && !busy) {
-    const top = state.sessions[0];
-    if (!top?.current || !top.preview) maybeLoadSessions();
-  }
-}
-
-let nextDraft = '';
-
-function applySnapshot(snap) {
-  rememberPosition();
-  const previous = state.stats?.sessionId;
-  const switching = state.switching;
-  state.sid = snap.stats?.sessionId || '';
-  state.switching = false;
-  el.composerCard.inert = el.viewport.inert = el.topbar.inert = false;
-  el.btnNew.disabled = false;
-  try {
-    sessionStorage.setItem('selected', state.sid);
-  } catch (_) {}
-
-  state.models = snap.models || [];
-  state.thinkingLevels = snap.thinkingLevels || [];
-  state.commands = snap.commands || [];
-
-  const sessionChanged = previous !== state.sid || switching;
-  applyStats(snap.stats);
-  if (sessionChanged) {
-    // The first snapshot may arrive after the user has started typing.
-    if (previous || switching) {
-      loadDraft(state.sid, nextDraft);
-      switchSidebarSession(previous);
-    }
-    nextDraft = '';
-    state.followTail = true;
-    state.sessionsLoaded = false;
-    if (state.find.open) closeFindBar();
-  }
-
-  mountSnapshot(snap);
-  restoreWorkspace();
-  applyRunState(snap.runState);
-  if (switching && !state.pendingFocusEntryId && matchMedia('(pointer: fine)').matches) {
-    el.composer.focus({ preventScroll: true });
-  }
-  if (state.pendingFocusEntryId) {
-    const target = state.pendingFocusEntryId;
-    state.pendingFocusEntryId = '';
-    focusEntryById(target);
-  }
-  if (state.find.open && state.find.query) {
-    runFind(false);
-  }
-  if (!state.sessionsLoaded) maybeLoadSessions();
-}
-
-// --- SSE Connection ---
-
-function setConnBanner(show, msg, isErr, showBtn) {
-  el.connBanner.classList.toggle('show', show);
-  el.connBanner.classList.toggle('err', Boolean(isErr));
-  if (msg) el.connBannerText.textContent = msg;
-  el.btnReconnect.classList.toggle('is-hidden', !showBtn);
-}
-
-async function diagnoseDisconnect() {
-  if (state.connProbePending === es || state.serverStopped) return;
-  const source = es;
-  state.connProbePending = source;
-  const active = state.sid;
-  try {
-    const res = await fetch('/api/ping', { credentials: 'same-origin' });
-    if (source !== es || state.serverStopped) return;
-    if (active && active === state.sid && res.ok) {
-      const scopedRes = await fetch(scoped('/api/ping'), { credentials: 'same-origin' });
-      if (scopedRes.status === 404 && source === es && active === state.sid) {
-        state.selectSession('');
-        return;
-      }
-    }
-    if (res.status === 401 || res.status === 403) {
-      if (es) es.close();
-      setConnBanner(true, 'Session token changed or unauthorized — open the latest URL printed by pi.', true, false);
-      return;
-    }
-  } catch (_) {
-    if (source === es && es.readyState !== EventSource.OPEN && !state.serverStopped) {
-      setConnBanner(true, 'Connection lost. Waiting for pi to reconnect…', false, true);
-    }
-  } finally {
-    if (state.connProbePending === source) state.connProbePending = null;
-  }
-}
-
-function setConnection(status) {
-  state.connected = status === 'live';
-  updateSendBtn();
-  syncStatus();
-}
-
-let es = null;
-function connectSSE() {
-  if (es) es.close();
-  state.serverStopped = false;
-  setConnection('');
-  es = new EventSource(scoped('/api/events'));
-  es.addEventListener('jobs', () => { if (es === source) maybeLoadSessions(); });
-
-  // A connection is writable only after its fresh atomic snapshot.
-  const source = es;
-  const listen = (name, fn) => source.addEventListener(name, (event) => {
-    if (source === es && !state.serverStopped) fn(event);
-  });
-  es.onerror = () => {
-    if (source !== es || state.serverStopped) return;
-    setConnection('error');
-    setConnBanner(true, 'Reconnecting…', false, true);
-    diagnoseDisconnect();
-  };
-
-  listen('snapshot', (e) => {
-    setConnection('live');
-    setConnBanner(false);
-    applySnapshot(JSON.parse(e.data));
-  });
-  listen('toast', (e) => {
-    const { message } = JSON.parse(e.data);
-    if (message) showToast(message);
-  });
-  listen('item_add', (e) => {
-    const { item } = JSON.parse(e.data);
-    if (item) { addItem(item); changed(item.id); }
-  });
-  listen('span_start', (e) => {
-    const { id, span } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (rec) { rec.item.span = span; changed(id); }
-  });
-  listen('sessions_changed', maybeLoadSessions);
-  listen('assistant_delta', (e) => {
-    const { id, kind, delta } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (!rec) return;
-    const norm = String(delta || '').replace(/\r\n/g, '\n');
-    if (kind === 'thought') {
-      rec.item.thought = (rec.item.thought || '') + norm;
-      rec.refs.dirtyThought = true;
-    } else {
-      rec.item.text = (rec.item.text || '') + norm;
-      rec.refs.dirtyText = true;
-    }
-    scheduleAssistantFlush(id);
-  });
-  listen('assistant_end', (e) => {
-    const { id, entryId, stopReason, span } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (!rec) return;
-    state.dirtyAssistants.delete(id);
-    rec.item.streaming = false;
-    if (span) {
-      rec.item.span = span;
-      syncDuration(rec.refs, rec.item);
-    }
-    rec.node.classList.toggle('tool-request', !rec.item.text && !rec.item.thought);
-    rec.node.querySelector('.speaker').dataset.caption = span?.status === 'failed' ? 'Failed' :
-      span?.status === 'stopped' ? 'Stopped' : 'Tool request';
-    if (entryId) rec.item.entryId = entryId;
-    if (stopReason) rec.item.stopReason = stopReason;
-    changed(id);
-    rec.refs.dirtyThought = false;
-    rec.refs.dirtyText = false;
-    syncAssistantThought(rec.item, rec.refs);
-    flushIncrementalMarkdown(rec.item, rec.refs);
-    if (rec.refs.caret) rec.refs.caret.classList.add('is-hidden');
-    syncAssistantTruncBadge(rec.node, rec.item, rec.refs);
-    attachCardActions(rec.node, rec.item);
-    scheduleFrameFlush(true);
-  });
-  listen('tool_update', (e) => {
-    const { id, output } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (!rec) return;
-    rec.item.toolOutput = output;
-    scheduleToolFlush(id);
-  });
-  listen('tool_end', (e) => {
-    const { item } = JSON.parse(e.data);
-    const rec = state.items.get(item.id);
-    if (!rec) return;
-    state.dirtyTools.delete(item.id);
-    rec.item = item;
-    changed(item.id);
-    if (item.span) syncDuration(rec.refs, item);
-    updateToolCardInPlace(rec);
-    scheduleFrameFlush(true);
-  });
-  listen('bash_update', (e) => {
-    const { id, output } = JSON.parse(e.data);
-    const rec = state.items.get(id);
-    if (!rec) return;
-    rec.item.bashOutput = output;
-    scheduleBashFlush(id);
-  });
-  listen('bash_end', (e) => {
-    const { item } = JSON.parse(e.data);
-    const rec = state.items.get(item.id);
-    if (!rec) return;
-    state.dirtyBashes.delete(item.id);
-    rec.item = item;
-    changed(item.id);
-    if (item.span) syncDuration(rec.refs, item);
-    updateBashCardInPlace(rec);
-    attachCardActions(rec.node, rec.item);
-    scheduleFrameFlush(true);
-  });
-  listen('stats', (e) => applyStats(JSON.parse(e.data)));
-  listen('run_state', (e) => applyRunState(JSON.parse(e.data)));
-  listen('restore_draft', (e) => {
-    const { text, droppedImages } = JSON.parse(e.data);
-    if (text) {
-      closeAC();
-      const cur = el.composer.value;
-      el.composer.value = cur.trim() ? `${text}\n${cur}` : text;
-      autoSizeComposer();
-      updateSendBtn();
-    }
-    if (Array.isArray(droppedImages) && droppedImages.length > 0) {
-      showToast(`Unsent image(s) not restored — please re-attach: ${droppedImages.join(', ')}`);
-    }
-  });
-  listen('shutdown', (e) => {
-    const { reason } = JSON.parse(e.data);
-    state.serverStopped = true;
-    updateSendBtn();
-    syncRunTimer();
-    setConnection('error');
-    setConnBanner(true, reason || 'pi server stopped.', false, false);
-    es.close();
-  });
-}
-
-// --- Topbar & Global Controls ---
-
-function initControls() {
-  const actions = document.getElementById('sessionActions');
-  // Close before a button opens a dialog, so its return target stays visible.
-  actions.addEventListener('click', (e) => {
-    if (!e.target.closest('button') || !actions.matches(':popover-open')) return;
-    actions.hidePopover();
-    document.getElementById('btnMore').focus({ preventScroll: true });
-  }, true);
-  // Menu semantics: focus enters on open, arrows rove, Tab leaves.
-  const navigate = menuKeys(actions);
-  actions.addEventListener('toggle', (e) => {
-    if (e.newState === 'open') actions.querySelector('button:enabled')?.focus({ preventScroll: true });
-  });
-  actions.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab') return navigate(e);
-    actions.hidePopover();
-    document.getElementById('btnMore').focus({ preventScroll: true });
-  });
-
-  document.addEventListener('visibilitychange', syncRunTimer);
-  el.btnReconnect.addEventListener('click', connectSSE);
-
-  el.tbSess.addEventListener('click', async () => {
-    if (await copyText(state.stats.sessionPath)) showToast('Copied session path');
-  });
-
-  el.tbParent.addEventListener('click', async () => {
-    const pid = state.stats?.parentId;
-    if (!pid) return;
-    try {
-      await apiPost('/api/activate', { action: 'open', ref: pid });
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  el.btnThink.addEventListener('click', () => {
-    state.showThinking = !state.showThinking;
-    el.btnThink.setAttribute('aria-checked', String(state.showThinking));
-    el.transcript.querySelectorAll('details.thought').forEach((d) => { d.open = state.showThinking; });
-  });
-
-  el.btnExpand.addEventListener('click', () => {
-    state.expandTools = !state.expandTools;
-    el.btnExpand.setAttribute('aria-checked', String(state.expandTools));
-    setExpandAllTools(state.expandTools);
-  });
-
-  el.btnUndo.addEventListener('click', () => openModal({
-    title: 'Undo last turn?',
-    body: 'This removes the last turn from the conversation. File changes stay on disk.',
-    buttons: [{ label: 'Cancel' }, { label: 'Undo turn', variant: 'danger', onClick: () => submitInput('/undo') }],
-  }));
-  el.btnFork.addEventListener('click', () => submitInput('/fork'));
-  el.btnCompact.addEventListener('click', () => submitInput('/compact'));
-  el.btnNew.addEventListener('click', async () => {
-    el.btnNew.disabled = true;
-    try {
-      await apiPost('/api/activate', { action: 'new' });
-    } catch (err) {
-      showToast(err.message);
-    } finally {
-      el.btnNew.disabled = state.switching;
-    }
-  });
-  el.stopBtn.addEventListener('click', () => {
-    if (state.stopping || !state.connected || !state.runState.running) return;
-    const sid = state.sid;
-    state.stopping = true;
-    updateSendBtn();
-    syncStatus();
-    apiPost('/api/cancel').catch((err) => {
-      if (sid !== state.sid) return;
-      state.stopping = false;
-      syncStatus();
-      updateSendBtn();
-      showToast(err.message);
-    });
-  });
-
-  if (navigator.platform?.startsWith('Mac')) document.querySelector('.search-key').textContent = '⌘ K';
-  document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || state.switching || document.querySelector('dialog[open]')) return;
-    // Leave Escape to a native select or open popover before cancelling a run.
-    if (e.key === 'Escape' && (e.repeat || e.target.tagName === 'SELECT' || document.querySelector(':popover-open'))) return;
-    const shortcut = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase();
-    if (shortcut === 'k') {
-      e.preventDefault();
-      if (isSidebarCollapsed()) setSidebarCollapsed(false);
-      el.sbSearch.focus();
-      el.sbSearch.select();
-      return;
-    }
-    if (shortcut === 'f') {
-      e.preventDefault();
-      closeSidebarDrawer();
-      el.consoleTab.click();
-      openFindBar();
-      return;
-    }
-    if (shortcut === 'b') {
-      e.preventDefault();
-      if (!e.repeat) setSidebarCollapsed(!isSidebarCollapsed());
-      return;
-    }
-    if (e.key === 'Escape' && state.find.open) {
-      e.preventDefault();
-      closeFindBar();
-      return;
-    }
-    if (e.key === 'Escape' && dismissInspector()) {
-      e.preventDefault();
-      return;
-    }
-    if (e.key === 'Escape' && state.runState.running) {
-      e.preventDefault();
-      el.stopBtn.click();
-    } else if (e.key === 'Escape' && matchMedia('(pointer: fine)').matches) {
-      el.composer.focus({ preventScroll: true });
-    }
-  });
-}
-
-// --- Bootstrap ---
-
-initTheme();
-initModal();
-initSidebar();
-initTranscriptEvents();
-initFind();
-initComposerEvents();
-initHarness();
-initControls();
-initDirectoryPicker();
-initPickers(applyStats);
-
-state.reconnect = connectSSE;
-state.selectSession = (id, extra = '') => {
-  rememberPosition();
-  saveDraft();
-  closeAC();
-  closeSidebarDrawer();
-  state.switching = true;
-  syncPickers();
-  state.stopping = false;
-  // Keep old controls from acting on the next session while its snapshot loads.
-  el.composerCard.inert = el.viewport.inert = el.topbar.inert = true;
-  el.btnNew.disabled = true;
-  updateSendBtn();
-  state.sid = id;
-  nextDraft = extra;
-  connectSSE();
+const SHORTCUTS = {
+  k: openSearch,
+  f: openFind,
+  b: () => el.btnSidebar.click(),
+  '/': openShortcuts,
+  'shift+o': newSession,
 };
 
+// Name keys the way this keyboard does.
+function initKeyLabels() {
+  const mac = (text) => text.replace('Ctrl ⇧ ', '⇧⌘').replace(/Ctrl[ +]?/, '⌘');
+  for (const hint of document.querySelectorAll('[data-keys]')) {
+    hint.textContent = isMac ? mac(hint.dataset.keys) : hint.dataset.keys;
+  }
+  if (!isMac) return;
+  for (const node of document.querySelectorAll('[title*="Ctrl"]')) node.title = mac(node.title);
+  for (const key of document.querySelectorAll('kbd')) key.textContent = { Ctrl: '⌘', Alt: '⌥' }[key.textContent] || key.textContent;
+}
+
+function initKeys() {
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (state.switching || document.querySelector('dialog[open]')) return;
+    const plain = !(e.ctrlKey || e.metaKey || e.altKey);
+    const typing = e.target.closest('input, textarea, [popover]');
+
+    if ((isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.altKey) {
+      const key = e.key.toLowerCase();
+      const run = SHORTCUTS[(e.shiftKey && key !== '/' ? 'shift+' : '') + key]; // Many keyboards need Shift for a slash.
+      // Pressed again in the find field, Ctrl+F reaches the browser's own search.
+      if (run && !(run === openFind && e.target === el.findInput)) {
+        e.preventDefault();
+        if (!e.repeat) run();
+      } else if (e.key === 'v' && !typing) {
+        el.composer.focus({ preventScroll: true });
+      }
+      return;
+    }
+    // Escape goes from the smallest thing to the largest. Stopping the run is last.
+    if (e.key === 'Escape' && plain) {
+      if (e.repeat || document.querySelector(':popover-open')) return;
+      e.preventDefault();
+      if (state.find.open) closeFind();
+      else if (!dismissInspector()) {
+        if (state.runState.running) el.stopBtn.click();
+        el.composer.focus({ preventScroll: true });
+      }
+      return;
+    }
+    // Typing anywhere lands in the composer. Space still scrolls and presses.
+    if (plain && !typing && e.key.length === 1 && e.key !== ' ') el.composer.focus({ preventScroll: true });
+  });
+}
+
 async function start() {
-  if (matchMedia('(pointer: fine)').matches) el.composer.focus();
+  el.composer.focus();
   let id = '';
   try {
     id = sessionStorage.getItem('selected') || '';
   } catch (_) {}
   if (id) {
-    try {
-      const res = await fetch('/api/activate', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'open', ref: id }),
-      });
-      if (res.ok) state.sid = id;
-    } catch (_) {}
+    // The server may have unloaded it since. Without it, open the default session.
+    const res = await fetch('/api/activate', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'open', ref: id }),
+    }).catch(() => null);
+    if (res?.ok) state.sid = id;
   }
-  connectSSE();
+  connect();
 }
 
+initKeyLabels();
+initModal();
+initSidebar();
+initTopbar(openShortcuts);
+initTranscript();
+initFind();
+initComposer();
+initPickers();
+initDirectories();
+initTrace();
+initStatus(connect);
+initKeys();
 start();

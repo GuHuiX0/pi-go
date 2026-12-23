@@ -309,11 +309,8 @@ func formatHelpText() string {
 	sb.WriteString("  Tab                                    Autocomplete /commands and @file paths\n")
 	sb.WriteString("  @image.png / Ctrl+V / Drag-Drop        Attach images (png/jpg/webp/gif) to prompt\n")
 	sb.WriteString("  Up / Down (at input start/end)         Browse prompt history\n")
-	sb.WriteString("  Ctrl+F                                 Search inside current transcript\n")
-	sb.WriteString("  Ctrl+B                                 Toggle sessions sidebar\n")
-	sb.WriteString("  Ctrl+K                                 Search sessions, then use Up/Down and Enter\n")
-	sb.WriteString("  Alt+Up / Alt+Down                      Switch sessions (Shift for failed or waiting)\n")
-	sb.WriteString("  Esc                                    Abort active generation or command\n")
+	sb.WriteString("  Esc                                    Close what is open, then stop the run\n")
+	sb.WriteString("  Ctrl+/                                 Show every shortcut\n")
 	return strings.TrimRight(sb.String(), "\n")
 }
 

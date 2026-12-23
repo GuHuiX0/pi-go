@@ -625,14 +625,11 @@ func (s *Server) finishRunLocked(err error) {
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):
-			if item := s.transcript.appendNotice("Cancelled.", false); item != nil {
+			if item := s.transcript.appendNotice("Stopped.", false); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})
 			}
 		case errors.Is(err, agent.ErrMaxTurnsReached):
-			msg := fmt.Sprintf("%s. Send \"continue\" to keep going, or adjust with --max-turns.", err.Error())
-			if item := s.transcript.appendNotice(msg, false); item != nil {
-				s.broadcastLocked("item_add", map[string]any{"item": *item})
-			}
+			// The outcome says it above the composer, next to a way to go on.
 		case !errShown:
 			if item := s.transcript.appendNotice(err.Error(), true); item != nil {
 				s.broadcastLocked("item_add", map[string]any{"item": *item})

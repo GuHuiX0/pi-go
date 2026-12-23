@@ -2,7 +2,7 @@
 
 An ultra-clean, all-in-one Go coding agent refactored from `pi-coding-agent` for Gemini models.
 
-Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.dev/google.golang.org/genai) SDK (**only 1 direct dependency**) and Go's standard library: native `*genai.Content` is stored directly in JSONL sessions (so `thoughtSignature` preservation comes for free), and the sole frontend is a zero-build, `go:embed` minimalist WebUI driven by Server-Sent Events (SSE) with Light/Dark themes.
+Built directly on Google's official [`google.golang.org/genai`](https://pkg.go.dev/google.golang.org/genai) SDK (**only 1 direct dependency**) and Go's standard library: native `*genai.Content` is stored directly in JSONL sessions (so `thoughtSignature` preservation comes for free), and the sole frontend is a zero-build, `go:embed` WebUI for desktop browsers, driven by Server-Sent Events (SSE).
 
 ## Architecture
 
@@ -86,34 +86,35 @@ go build -o pi.exe ./cmd/pi
 - `!<command>` — run a bash command and include its output in the LLM context
 - `!!<command>` — run a bash command locally without sending its output to the LLM
 
-### Agent Harness
+### WebUI
 
-- **Console** shows the conversation, grouped file reads, tool output and diffs. The composer stays available in both views for steering and queued work. While a run is active, the strip at the top of the composer shows its progress and **Stop**. The strip also appears when the agent needs input or the last run failed. History before a compaction is shown in a muted color.
-- **Trace** lists the events in the loaded history window. For history without timing data, Trace shows Events and omits the empty Duration column. When timings are present, Waterfall shows measured calls for the latest or a pinned run. DAG shows scheduling dependencies, including concurrent read batches and the operations that wait for them. **Errors** retains the predecessors of failed calls. Use the window controls to load older or newer events.
-- Click a row or node, or navigate with ↑ / ↓ and Enter, to inspect it. The graph opens at 100% on the selected or first operation. Drag the graph background or scroll to pan. Ctrl/⌘ + wheel or + / − zooms. Press 0 to fit the graph or click the zoom percentage to restore 100%. Selection follows you back to Console.
-- **Inspector** opens the session overview or the selected operation's identifiers, timings, event metadata, output and available diff. Use ← / → to switch between its tabs. Esc closes the inspector before stopping a run.
-- **Session overview** shows the current context window separately from cumulative token usage. The meter turns amber at 60% and red at 80%. Hover over a folder or file name, or select it to show the full path. The adjacent copy button always copies the full path.
-- The runtime records optional span metadata alongside session entries. Durations come from a monotonic server clock. In-progress values are browser estimates. Older entries without timings remain available under **Events**. Only completed entries written to the session can be replayed after restart.
+The WebUI is made for long working sessions in a desktop browser. It has one light theme, and each fact and control has one place.
 
-### WebUI Shortcuts & Security
+- **Console** is the conversation. Everything the agent did is one row: what ran, on what, the result and the time it took. Consecutive reads share a row. Diffs and failures open by themselves, and shell output opens on a click. After a compaction, turns that the model no longer sees are dimmed.
+- **Timeline** places model calls and tools on a time axis, for the latest run, an earlier one or all events. The **failed** filter keeps the failures and what they waited for. **Graph** shows which calls ran in parallel and what waited for them. Both use the timings saved with each entry. Older sessions without timings show a plain list.
+- Click the time at the end of a row, a timeline row or a graph node to open that event in the **inspector**. It shows the output or diff, the thinking, and details such as queue time and dependencies. The selection stays the same in every view. In Timeline and Graph, use ↑ and ↓ to go through events.
+- The strip on top of the **composer** shows what pi is doing, for how long, and **Stop**. It also appears when a run paused or failed, or when the connection was lost. Messages sent during a run steer it. The context meter beside **Send** opens the token counts and **Compact context**. It turns amber at 80%.
+- The actions beside a message copy it, rewind to it (**Edit and resend** on a prompt) or branch from it. Rewinding does not undo file edits or shell commands.
+- The **sidebar** lists running sessions first, then those that need attention, pinned ones and the rest. It covers the current folder or a shared `--session-dir`, plus anything in other folders that is running, waiting for you or holds a draft. Drafts belong to the browser tab.
+- Click the folder name in the top bar to start a session in another folder on the machine that runs pi. Tab completes folder names. Existing sessions stay in their own folders.
+- Code blocks are highlighted, and `$…$`, `\(…\)`, `$$…$$`, `\[…\]` and `math` fences are rendered as math. Both libraries are bundled and load on first use. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
 
-- Open the model or thinking menu in the composer to change the active configuration. Use the arrow keys to navigate, Enter to choose and Escape to dismiss. **Custom model ID…** accepts a Gemini or fine-tuned model ID.
-- On a new desktop session, select the path below the composer to browse folders on the machine running pi. During a conversation, use the folder in the top bar. Starting a session there keeps existing sessions in their original directories.
-- The sidebar shows saved sessions for the current directory or shared `--session-dir`. Running jobs, sessions needing attention, ephemeral sessions and drafts stay accessible across directories. Drafts are local to the tab. Unused sessions stay hidden. Bash cards start collapsed.
-- Fenced and indented code blocks support local syntax highlighting. Short blocks with an unknown language use automatic detection. The browser loads the bundled highlighter and math renderer independently on first use. Click the language to fold a block or **Copy** to copy the original source.
-- Use `$…$` or `\(…\)` for inline math and `$$…$$`, `\[…\]` or a `math` fence for display math. Rendering uses native MathML and bundled assets. See [third-party notices](internal/web/THIRD_PARTY_NOTICES.txt).
+### Shortcuts
 
-- `Enter` — send message (or queue steering while running); `Shift+Enter` for newline
-- `Tab` — autocomplete `/commands` and `@file` paths
-- `Ctrl+V` / drag-drop / `+` clip / `@image.png` — attach images (`png`, `jpg`, `webp`, `gif`)
-- `Ctrl+F` — find across the full conversation (including collapsed tools, thoughts, and older unmounted turns)
-- `Ctrl+B` — toggle the sessions sidebar. Switch themes from the sidebar or **Session actions**. The first visit follows your system theme. Open **Session actions** to find, show thinking blocks, expand tools, undo, fork or compact. The meter beside **Send** shows context usage. Use the menu beside a session to pin, rename or delete it. In menus, use the arrow keys, Home, End or the first letter of an item.
-- `Ctrl+K` — focus session search. Use ↑ and ↓ to choose a result, then Enter to open it. On macOS, ⌘ works in place of Ctrl for search and sidebar shortcuts.
-- `Alt+↑` / `Alt+↓` — switch sessions. Add Shift to cycle through sessions that failed or need input.
-- At the start of the composer, press ↑ to recall a prompt. Press ↓ at the end of the latest recalled prompt to return to your draft.
-- Use the actions beside or below a message to copy, rewind (**Edit** on a prompt), branch or inspect it. They appear on hover or focus. The latest answer always shows them. Bash and compaction cards also offer rewind and branch.
-- `Esc` — dismiss the current suggestion, search or dialog first. Otherwise, stop the active generation or shell command, or return focus to the composer when idle.
-- **Local-only security**: refuses non-loopback `--addr`, enforces `Host` & `Origin` checks against DNS rebinding/CSRF, and isolates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
+Press `Ctrl+/` for the full list. On macOS, use ⌘ instead of Ctrl.
+
+- `Enter` sends a message, steers a run or queues a follow-up. `Shift+Enter` adds a line.
+- `Tab` completes `/commands` and `@file` paths.
+- `Ctrl+V`, drag and drop, the `+` button and `@image.png` attach images (`png`, `jpg`, `webp`, `gif`).
+- `↑` at the start of the composer recalls earlier prompts, and `↓` returns to your draft.
+- `Ctrl+F` finds text in the whole conversation, including folded output and older pages.
+- `Ctrl+K` searches sessions, `Ctrl+Shift+O` starts one and `Ctrl+B` toggles the sidebar.
+- `Alt+↑` and `Alt+↓` switch sessions. With Shift, only those that need attention.
+- `Esc` closes what is open, then stops the run.
+
+### Security
+
+The server refuses non-loopback `--addr` values, checks `Host` and `Origin` against DNS rebinding and CSRF, and separates concurrent instances with port-scoped `HttpOnly; SameSite=Strict` cookies.
 
 ## Customizing
 
@@ -126,7 +127,7 @@ Run from the repository root with Node 22.7 or newer. On Windows, use `node dbg`
 
 ```sh
 ./dbg ui             # Print the interactive /dbg dashboard and standalone / preview URLs
-./dbg                # Run desktop and touch benchmarks in headless Chromium
+./dbg                # Run the benchmarks in headless Chromium at two window sizes
 ./dbg perf --json    # Print machine-readable results for CI
 ```
 
@@ -134,14 +135,14 @@ The preview serves the real front-end files from disk on a random loopback port.
 
 The headless commands require Playwright and Chromium, like the browser tests below. For an isolated setup, install them outside the repository and set `NODE_PATH` to that installation's `node_modules`. Set `CHROMIUM_PATH` to use a system Chromium.
 
-The report measures initial application resources, model and thinking menus, the session overview, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its trace and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
+The report measures initial application resources, model and thinking menus, the inspector, opening a 2,000-folder picker, slash suggestions, a 120-message conversation, its timeline and 100 streamed Markdown updates. Sizes are decoded response bytes. Timings include local HTTP, DOM updates and a rendering opportunity. The stream includes 20 scheduled batches at 12 ms intervals. Compare medians of five runs on the same machine. The one-time startup sample uses a fresh preview navigation.
 
-The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 256 KiB JavaScript, 80 KiB CSS, 112 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
+The CLI returns a nonzero exit code for browser errors, timeouts, incomplete rendering, layout failures or exceeded budgets. The initial limits are 200 KiB JavaScript, 48 KiB CSS, 64 KiB fonts, 48 mounted folder rows and no eager math or highlighting libraries. Timings are diagnostic and do not gate CI.
 
 ## WebUI checks
 
 - Run `go test ./...` and `node --test scripts/markdown.test.mjs scripts/highlight.test.mjs` (Node 22.7+).
-- With Playwright and Chromium, run `node --test scripts/desktop.test.cjs` against the standalone preview to check desktop typography, the folder picker and Trace. Set `CHROMIUM_PATH` to use a system browser.
+- With Playwright and Chromium, run `node --test scripts/desktop.test.cjs` to check daily use on the preview's sample data: streaming, keyboard and focus, find, drafts, the three views, and layout and contrast at several window sizes. Set `CHROMIUM_PATH` to use a system browser.
 - For an optional end-to-end check, run `node --test scripts/web.test.cjs` with Playwright available to Node and Chromium installed. Set `CHROMIUM_PATH` to use a system Chromium. This test builds the Go binary, uses a temporary workspace and streams from a local model fixture. It needs no Gemini key.
 
 ## GitIngest snapshot and recovery

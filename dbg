@@ -33,11 +33,9 @@ async function main() {
       (existsSync(chromium.executablePath()) ? undefined : system.find(existsSync));
     browser = await chromium.launch({ executablePath });
     const reports = [];
-    for (const [width, height, theme] of [[1366, 870, 'light'], [390, 844, 'dark']]) {
-      const page = await browser.newPage({
-        viewport: { width, height }, hasTouch: width < 600, isMobile: width < 600,
-        colorScheme: theme, reducedMotion: 'reduce',
-      });
+    // A laptop, and half of a large screen.
+    for (const [width, height] of [[1366, 870], [960, 1080]]) {
+      const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
       const errors = [];
       page.on('pageerror', (err) => errors.push(err.message));
       await page.goto(url + '/dbg');
@@ -48,7 +46,7 @@ async function main() {
       if (report.errors.length) process.exitCode = 1;
       reports.push(report);
       if (option !== '--json') {
-        console.log(theme + ' · ' + report.viewport);
+        console.log(report.viewport);
         console.table(report.results);
         for (const error of report.errors) console.error(error);
       }

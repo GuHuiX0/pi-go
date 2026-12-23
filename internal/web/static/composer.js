@@ -1,457 +1,429 @@
-// Composer input submission, image attachment handling, /slash & @file autocomplete.
+// The composer: drafts, images, suggestions, prompt history and sending.
+import { el, state, icon, fmtTokens, showToast } from './state.js';
+import { get, post } from './api.js';
+import { followLatest, scrollPage } from './transcript.js';
 
-import {
-  el,
-  state,
-  apiPost,
-  scoped,
-  autoSizeComposer,
-  fmtTokens,
-  showToast,
-  updateSendBtn,
-} from './state.js';
+let images = [];         // { file, name, url }
+let history = [];        // Sent prompts, oldest first.
+let recalled = -1;       // Index in history while browsing it.
+let unsent = '';         // What Down returns to after the newest prompt.
+let submitting = false;
 
-export async function submitInput(rawText, pendingImgs) {
-  try {
-    let data;
-    if (pendingImgs && pendingImgs.length > 0) {
-      const fd = new FormData();
-      fd.append('text', rawText);
-      for (const img of pendingImgs) {
-        fd.append('images', img.file, img.name);
-      }
-      const res = await fetch(scoped('/api/input'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        body: fd,
-      });
-      data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    } else {
-      data = await apiPost('/api/input', { text: rawText });
-    }
-    return { ok: true, status: data?.status || 'ok' };
-  } catch (err) {
-    showToast(err.message);
-    return { ok: false, status: 'error' };
-  }
+// Text, controls and hints all follow the draft and the run.
+export function syncComposer() {
+  const { running, runningPrompt } = state.runState;
+  const text = el.composer.value;
+  const verb = !running ? 'Send' : runningPrompt ? 'Steer' : 'Queue';
+  el.composer.placeholder = !running ? 'Ask anything, / for commands, @ for files, ! for shell'
+    : runningPrompt ? 'Steer this run…' : 'Queue a follow-up…';
+  el.sendLabel.textContent = running ? verb : '';
+  el.sendBtn.title = verb + ' (Enter)';
+  el.sendBtn.ariaLabel = verb;
+  el.sendBtn.disabled = !(text.trim() || images.length) || !ready();
+
+  // A shell command has no model or thinking effort. Say where its output goes.
+  const shell = !images.length && text.trimStart().startsWith('!');
+  el.composerCard.classList.toggle('shell', shell);
+  el.shellMode.hidden = !shell;
+  el.shellMode.textContent = text.trimStart().startsWith('!!')
+    ? 'Shell command, output stays here' : 'Shell command, output goes to the model';
 }
 
-// --- Image Attachments (zero-copy ObjectURL + multipart/form-data) ---
+function ready() {
+  return state.connected && state.stats && !state.switching && !state.stopping && !submitting;
+}
 
-export function addImageFiles(fileList) {
+const sizesItself = CSS.supports('field-sizing', 'content');
+function resize() {
+  if (sizesItself) return;
+  el.composer.style.height = 'auto';
+  el.composer.style.height = el.composer.scrollHeight + 'px';
+}
+
+function setText(text) {
+  el.composer.value = text;
+  resize();
+  syncComposer();
+}
+
+// Text handed back by a rewind or a stopped queue goes ahead of the current draft.
+export function prefill(text) {
+  if (!text) return;
+  closeSuggestions();
+  const draft = el.composer.value;
+  setText(draft.trim() ? text + '\n' + draft : text);
+}
+
+// --- Images ---
+
+const IMAGE_TYPE = /^image\/(png|jpe?g|webp|gif)$/i;
+const MIB = 1024 * 1024;
+
+function addImages(files) {
   if (state.switching) return false;
-  const pending = state.pendingImages;
-  const count = pending.length;
-  let total = pending.reduce((sum, img) => sum + img.file.size, 0);
-  for (const file of fileList) {
-    if (!file.size || !/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
-      showToast('Attach a non-empty PNG, JPEG, WebP or GIF image.');
-      continue;
-    }
-    if (file.size > 15 * 1024 * 1024) {
-      showToast(`Skipped ${file.name}: exceeds 15 MiB limit`);
-      continue;
-    }
-    if (total + file.size > 32 * 1024 * 1024) {
-      showToast('Attachments exceed 32 MiB. Remove an image before adding another.');
+  const count = images.length;
+  let total = images.reduce((sum, img) => sum + img.file.size, 0);
+  for (const file of files) {
+    const problem = !file.size || !IMAGE_TYPE.test(file.type) ? 'Attach a non-empty PNG, JPEG, WebP or GIF image.'
+      : file.size > 15 * MIB ? `Skipped ${file.name}: exceeds the 15 MiB limit.`
+        : total + file.size > 32 * MIB ? 'Attachments exceed 32 MiB. Remove an image before adding another.' : '';
+    if (problem) {
+      showToast(problem);
       continue;
     }
     total += file.size;
-    const img = {
-      file,
-      name: file.name || `image-${Date.now()}.png`,
-      previewUrl: URL.createObjectURL(file),
-    };
-    pending.push(img);
-    appendImage(img);
+    const img = { file, name: file.name || `image-${Date.now()}.png`, url: URL.createObjectURL(file) };
+    images.push(img);
+    el.pendingImgs.append(thumbnail(img));
   }
-  if (pending.length === count) return false;
-  updateSendBtn();
+  if (images.length === count) return false;
+  syncComposer();
   el.composer.focus();
   return true;
 }
 
-function revokeImages(imgs) {
-  for (const img of imgs) URL.revokeObjectURL(img.previewUrl);
-}
-
-function appendImage(img) {
-  const chip = document.createElement('div');
-  chip.className = 'img-chip';
-  const thumb = document.createElement('img');
-  thumb.src = img.previewUrl;
-  thumb.alt = '';
-  const nameSpan = document.createElement('span');
-  nameSpan.textContent = nameSpan.title = img.name;
-  const rm = document.createElement('button');
-  rm.type = 'button';
-  rm.title = 'Remove ' + img.name;
-  rm.setAttribute('aria-label', rm.title);
-  rm.textContent = '×';
-  rm.addEventListener('click', () => {
-    const idx = state.pendingImages.indexOf(img);
-    if (state.switching || idx < 0) return;
-    revokeImages(state.pendingImages.splice(idx, 1));
-    const adjacent = chip.nextElementSibling || chip.previousElementSibling;
-    chip.remove();
-    updateSendBtn();
-    (adjacent?.querySelector('button') || el.composer).focus();
+function thumbnail(img) {
+  const node = document.createElement('div');
+  node.className = 'attachment';
+  node.title = img.name;
+  const picture = document.createElement('img');
+  picture.src = img.url;
+  picture.alt = img.name;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'icon-btn';
+  remove.title = remove.ariaLabel = 'Remove ' + img.name;
+  remove.innerHTML = icon('close');
+  remove.addEventListener('click', () => {
+    const i = images.indexOf(img);
+    if (state.switching || i < 0) return;
+    release(images.splice(i, 1));
+    const next = node.nextElementSibling || node.previousElementSibling;
+    node.remove();
+    syncComposer();
+    (next?.querySelector('button') || el.composer).focus();
   });
-  chip.append(thumb, nameSpan, rm);
-  el.pendingImgs.append(chip);
+  node.append(picture, remove);
+  return node;
 }
 
-function renderPendingImages() {
-  el.pendingImgs.replaceChildren();
-  state.pendingImages.forEach(appendImage);
+function setImages(next) {
+  images = next;
+  el.pendingImgs.replaceChildren(...images.map(thumbnail));
 }
 
-// --- Autocomplete (/slash & @file with AbortController) ---
+function release(list) {
+  for (const img of list) URL.revokeObjectURL(img.url);
+}
 
-export function closeAC() {
-  clearTimeout(state.acTimer);
-  state.acTimer = null;
-  state.acAbort?.abort();
-  state.acAbort = null;
-  if (!state.ac.open) return;
-  state.ac.open = false;
-  state.ac.items = [];
+// --- Suggestions for /commands, their arguments, and @files ---
+
+let suggestions = null; // { items, start, end, selected } while the list is open.
+let lookup = null;      // { end, timer, request } while a file search is pending.
+
+const caretAt = (pos) => el.composer.selectionStart === pos && el.composer.selectionEnd === pos;
+
+export function closeSuggestions() {
+  if (lookup) {
+    clearTimeout(lookup.timer);
+    lookup.request?.abort();
+    lookup = null;
+  }
+  if (!suggestions) return;
+  suggestions = null;
   el.composer.removeAttribute('aria-activedescendant');
-  el.acMenu.classList.remove('open');
+  el.acMenu.hidden = true;
   el.acMenu.replaceChildren();
 }
 
-function selectAC(idx) {
+function highlight(index) {
   const rows = el.acMenu.children;
-  const prev = rows[state.ac.selected];
-  if (prev) {
-    prev.classList.remove('selected');
-    prev.setAttribute('aria-selected', 'false');
-  }
-  state.ac.selected = idx;
-  const next = rows[idx];
-  next.classList.add('selected');
-  next.setAttribute('aria-selected', 'true');
-  el.composer.setAttribute('aria-activedescendant', next.id);
-  next.scrollIntoView({ block: 'nearest' });
+  if (suggestions.selected !== undefined) rows[suggestions.selected].ariaSelected = 'false';
+  suggestions.selected = index;
+  rows[index].ariaSelected = 'true';
+  rows[index].scrollIntoView({ block: 'nearest' });
+  el.composer.setAttribute('aria-activedescendant', rows[index].id);
 }
 
-function showAC(items, start, end) {
+function suggest(items, start, end) {
   if (!items.length) return;
-  state.ac = { open: true, items, selected: -1, start, end };
-  const frag = document.createDocumentFragment();
-  items.forEach((it, idx) => {
+  suggestions = { items, start, end };
+  el.acMenu.replaceChildren(...items.map(({ label, hint, note }, i) => {
     const row = document.createElement('div');
-    row.className = 'ac-item';
-    row.id = 'ac-' + idx;
-    row.setAttribute('role', 'option');
-    const label = document.createElement('span');
-    label.textContent = label.title = it.label;
-    row.append(label);
-    if (it.desc) {
-      const desc = document.createElement('span');
-      desc.className = 'ac-desc';
-      desc.textContent = it.desc;
-      row.append(desc);
+    row.id = 'suggestion-' + i;
+    row.role = 'option';
+    row.ariaSelected = 'false';
+    for (const [text, name] of [[label, 'label'], [hint, 'hint'], [note, 'note']]) {
+      if (!text) continue;
+      const part = document.createElement('span');
+      part.className = name;
+      part.textContent = text;
+      row.append(part);
     }
-    row.addEventListener('click', () => acceptAC(idx));
-    frag.appendChild(row);
-  });
-  el.acMenu.replaceChildren(frag);
-  el.acMenu.classList.add('open');
-  selectAC(0);
+    row.addEventListener('click', () => accept(i));
+    return row;
+  }));
+  el.acMenu.hidden = false;
+  el.acMenu.scrollTop = 0;
+  highlight(0);
 }
 
-function atCaret(pos) {
-  return el.composer.selectionStart === pos && el.composer.selectionEnd === pos;
+function accept(index = suggestions.selected) {
+  const { items, start, end } = suggestions;
+  const { insert, space } = items[index];
+  if (caretAt(end)) {
+    const gap = space && !/\s/.test(el.composer.value.charAt(end)) ? ' ' : '';
+    el.composer.setRangeText(insert + gap, start, end, 'end');
+    resize();
+    syncComposer();
+  }
+  closeSuggestions();
 }
 
-function acceptAC(idx = state.ac.selected) {
-  const { items, start, end } = state.ac;
-  const chosen = items[idx];
-  if (!chosen || !atCaret(end)) return closeAC();
-  const space = chosen.addSpace && !/\s/.test(el.composer.value.charAt(end));
-  el.composer.setRangeText(chosen.insert + (space ? ' ' : ''), start, end, 'end');
-  closeAC();
-  autoSizeComposer();
-  updateSendBtn();
-}
+function updateSuggestions() {
+  closeSuggestions();
+  const end = el.composer.selectionStart;
+  if (!caretAt(end)) return;
+  const before = el.composer.value.slice(0, end);
 
-function updateAC() {
-  closeAC();
-  const pos = el.composer.selectionStart;
-  if (el.composer.selectionEnd !== pos) return;
-  const before = el.composer.value.slice(0, pos);
-
-  if (before.startsWith('/') && !before.includes('\n')) {
-    const sp = before.indexOf(' ');
-    if (sp === -1) {
-      const q = before.slice(1).toLowerCase();
-      const items = state.commands
-        .filter((c) => !q || c.name.startsWith(q))
-        .map((c) => ({
-          label: c.usage || ('/' + c.name),
-          desc: c.description,
-          insert: '/' + c.name,
-          addSpace: Boolean(c.hasArgs),
-        }));
-      return showAC(items, 0, pos);
-    }
-    const cmd = before.slice(1, sp).toLowerCase();
-    const argStart = sp + 1;
-    const arg = before.slice(argStart).trimStart();
-    if (!arg.includes(' ')) {
-      const q = arg.toLowerCase();
-      let items = [];
-      if (cmd === 'model') {
-        items = state.models
-          .filter((m) => !q || m.id.toLowerCase().includes(q))
-          .map((m) => ({
-            label: m.id,
-            desc: m.contextWindow ? `${m.description} (${fmtTokens(m.contextWindow)})` : m.description,
-            insert: m.id,
-            addSpace: false,
-          }));
-      } else if (cmd === 'thinking') {
-        items = state.thinkingLevels
-          .filter((l) => !q || l.startsWith(q))
-          .map((l) => ({ label: l, desc: 'thinking effort', insert: l, addSpace: false }));
-      }
-      return showAC(items, argStart, pos);
-    }
+  const command = before.match(/^\/(\S*)$/);
+  if (command) {
+    const typed = command[1].toLowerCase();
+    return suggest(state.commands.filter((c) => c.name.startsWith(typed)).map((c) => ({
+      label: '/' + c.name,
+      hint: (c.usage || '').split(' ').slice(1).join(' '),
+      note: c.description,
+      insert: '/' + c.name,
+      space: Boolean(c.hasArgs),
+    })), 0, end);
+  }
+  const argument = before.match(/^\/(model|thinking)\s+(\S*)$/i);
+  if (argument) {
+    const typed = argument[2].toLowerCase();
+    const choices = argument[1].toLowerCase() === 'model'
+      ? state.models.filter((m) => m.id.toLowerCase().includes(typed)).map((m) => ({
+        label: m.id,
+        note: [m.description, m.contextWindow && fmtTokens(m.contextWindow)].filter(Boolean).join(', '),
+        insert: m.id,
+      }))
+      : state.thinkingLevels.filter((l) => l.startsWith(typed)).map((l) => ({ label: l, insert: l }));
+    return suggest(choices, end - argument[2].length, end);
   }
 
-  // A paste can be several MiB. Only the current line can contain an open mention.
+  // A paste can be several MiB. Only the current line can hold an open mention.
   if (!before.includes('@')) return;
-  const line = before.slice(before.lastIndexOf('\n') + 1);
-  const m = line.match(/(?:^|\s)@("[^"]*|[^"\s]*)$/);
-  if (!m) return;
-  const query = m[1].replace(/^"/, '');
-  const tokStart = pos - m[1].length - 1;
-  state.ac.end = pos;
-  state.acTimer = setTimeout(async () => {
-    state.acTimer = null;
-    const ctrl = new AbortController();
-    state.acAbort = ctrl;
+  const mention = before.slice(before.lastIndexOf('\n') + 1).match(/(?:^|\s)@("[^"]*|[^"\s]*)$/);
+  if (!mention) return;
+  const start = end - mention[1].length - 1;
+  const pending = lookup = { end };
+  pending.timer = setTimeout(async () => {
+    pending.request = new AbortController();
     try {
-      const res = await fetch(scoped('/api/files?q=' + encodeURIComponent(query)), {
-        credentials: 'same-origin',
-        signal: ctrl.signal,
-      });
-      if (!res.ok) return;
-      const { files } = await res.json();
-      if (ctrl.signal.aborted || !atCaret(pos)) return;
-      const items = (files || []).map((p) => ({
-        label: p,
-        insert: /\s/.test(p) ? `@"${p}"` : `@${p}`,
-        addSpace: true,
-      }));
-      showAC(items, tokStart, pos);
+      const { files } = await get('/api/files?q=' + encodeURIComponent(mention[1].replace(/^"/, '')), pending.request.signal);
+      if (lookup !== pending || !caretAt(end)) return;
+      suggest((files || []).map((path) => {
+        const split = path.lastIndexOf('/', path.length - 2) + 1;
+        return {
+          label: path.slice(split),
+          note: path.slice(0, split),
+          insert: /\s/.test(path) ? `@"${path}"` : '@' + path,
+          space: true,
+        };
+      }), start, end);
     } catch (_) {
-      // A cancelled or unavailable file lookup must not interrupt typing.
+      // A failed lookup must not interrupt typing.
     } finally {
-      if (state.acAbort === ctrl) state.acAbort = null;
+      if (lookup === pending) lookup = null;
     }
   }, 70);
 }
 
-// --- Per-Session Drafts & Composer Events ---
+// --- Prompt history ---
 
-const drafts = new Map();
-
-export function discardDraft(id) {
-  const saved = drafts.get(id);
-  if (saved) revokeImages(saved.images);
-  drafts.delete(id);
+// After a reload, the prompts come from the transcript.
+function prompts() {
+  if (!history.length) {
+    history = [...state.items.values()].map(({ item: { kind, text, bashCmd, bashExcluded } }) => (
+      kind === 'user' ? text : kind === 'bash' && (bashExcluded ? '!!' : '!') + bashCmd)).filter(Boolean);
+  }
+  return history;
 }
 
-// A draft is only visible in the tab that owns it.
-export function draftPreview(id) {
-  const d = drafts.get(id);
-  return d?.text.trim().slice(0, 80) || (d?.images.length ? 'Image attachment' : '');
+// Up starts at an empty caret edge, so it never steals line navigation.
+function recall(e) {
+  const { value, selectionStart } = el.composer;
+  if (e.key === 'ArrowUp') {
+    const singleLine = recalled >= 0 && caretAt(value.length) && !value.includes('\n');
+    if (!(caretAt(0) || singleLine) || !prompts().length) return;
+    if (recalled < 0) unsent = value;
+    recalled = recalled < 0 ? history.length - 1 : Math.max(0, recalled - 1);
+  } else {
+    if (recalled < 0 || selectionStart !== value.length) return;
+    recalled = recalled < history.length - 1 ? recalled + 1 : -1;
+  }
+  e.preventDefault();
+  setText(recalled < 0 ? unsent : history[recalled]);
 }
+
+// --- Drafts, one per session and tab ---
+
+const drafts = new Map(); // session id -> { text, images, history }
 
 export function saveDraft() {
   if (!state.sid || state.switching) return;
-  if (!el.composer.value && !state.pendingImages.length && !state.history.length && !state.submitting) {
-    drafts.delete(state.sid);
+  const text = el.composer.value;
+  if (text || images.length || history.length || submitting) drafts.set(state.sid, { text, images, history });
+  else drafts.delete(state.sid);
+}
+
+export function loadDraft(id, restored = '') {
+  closeSuggestions();
+  const draft = drafts.get(id);
+  drafts.delete(id);
+  setImages(draft?.images || []);
+  history = draft?.history || [];
+  recalled = -1;
+  setText([restored, draft?.text].filter(Boolean).join('\n'));
+}
+
+export function discardDraft(id) {
+  release(drafts.get(id)?.images || []);
+  drafts.delete(id);
+}
+
+export function draftPreview(id) {
+  const draft = drafts.get(id);
+  return draft?.text.trim().slice(0, 80) || (draft?.images.length ? 'Image' : '');
+}
+
+// --- Sending ---
+
+// Resolves to whether the server accepted the input.
+export async function submit(text, attached = []) {
+  let body = { text };
+  if (attached.length) {
+    body = new FormData();
+    body.append('text', text);
+    for (const img of attached) body.append('images', img.file, img.name);
+  }
+  try {
+    const { status } = await post('/api/input', body);
+    return status !== 'busy' && status !== 'full';
+  } catch (err) {
+    showToast(err.message);
+    return false;
+  }
+}
+
+async function send() {
+  const raw = el.composer.value, text = raw.trim(), attached = images;
+  if (!ready() || !(text || attached.length)) return;
+  const sid = state.sid, sent = prompts();
+  const fresh = text && sent.at(-1) !== text;
+  if (fresh) sent.push(text);
+  if (sent.length > 100) sent.shift();
+  submitting = true;
+  recalled = -1;
+  closeSuggestions();
+  setImages([]);
+  setText('');
+  // Submit first. Following the tail can reconnect, which holds back later writes.
+  const sending = submit(text, attached);
+  followLatest();
+  const accepted = await sending;
+  submitting = false;
+  if (!accepted && fresh) sent.splice(sent.lastIndexOf(text), 1); // It is a draft again.
+  if (accepted) {
+    release(attached);
+  } else if (sid === state.sid && !state.switching) {
+    // Keep anything typed since, with the caret where it was.
+    closeSuggestions();
+    if (!el.composer.value) el.composer.value = raw;
+    else if (raw) el.composer.setRangeText(raw + '\n', 0, 0, 'preserve');
+    setImages([...attached, ...images]);
+    resize();
+  } else {
+    const draft = drafts.get(sid) || { text: '', images: [], history: sent };
+    draft.text = [raw, draft.text].filter(Boolean).join('\n');
+    draft.images = [...attached, ...draft.images];
+    drafts.set(sid, draft);
+  }
+  syncComposer();
+}
+
+function onKeydown(e) {
+  // Safari can clear isComposing before the IME confirmation key reaches us.
+  if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+  if (e.key === 'Escape' && (suggestions || lookup)) {
+    e.preventDefault();
+    closeSuggestions();
     return;
   }
-  drafts.set(state.sid, {
-    text: el.composer.value,
-    images: state.pendingImages,
-    history: state.history,
-  });
-}
-
-export function loadDraft(id, extra = '') {
-  closeAC();
-  const saved = drafts.get(id);
-  drafts.delete(id);
-  el.composer.value = [extra, saved?.text || ''].filter(Boolean).join('\n');
-  state.pendingImages = saved?.images || [];
-  state.history = saved?.history || [];
-  state.historyIdx = -1;
-  state.draft = '';
-  renderPendingImages();
-  autoSizeComposer();
-  updateSendBtn();
-}
-
-export async function doSend() {
-  if (!state.stats || !state.connected || state.stopping || state.serverStopped || state.submitting || state.switching) return;
-  const rawValue = el.composer.value;
-  const text = rawValue.trim();
-  const savedImgs = state.pendingImages;
-  if (!text && !savedImgs.length) return;
-
-  state.submitting = true;
-  state.historyIdx = -1;
-  state.draft = '';
-  el.composer.value = '';
-  state.pendingImages = [];
-  renderPendingImages();
-  closeAC();
-  autoSizeComposer();
-  updateSendBtn();
-  if (state.detached) el.jumpBtn.click();
-  state.followTail = true;
-
-  const sid = state.sid;
-  const history = state.history;
-  const res = await submitInput(text, savedImgs);
-  state.submitting = false;
-  if (!res.ok || res.status === 'busy' || res.status === 'full') {
-    if (sid === state.sid && !state.switching) {
-      closeAC();
-      if (!el.composer.value) el.composer.value = rawValue;
-      else if (rawValue) el.composer.setRangeText(rawValue + '\n', 0, 0, 'preserve');
-      state.pendingImages = [...savedImgs, ...state.pendingImages];
-      renderPendingImages();
-      autoSizeComposer();
-    } else if (sid) {
-      const d = drafts.get(sid) || { text: '', images: [], history: [] };
-      d.text = [rawValue, d.text].filter(Boolean).join('\n');
-      d.images = [...savedImgs, ...d.images];
-      drafts.set(sid, d);
+  const plain = !(e.shiftKey || e.altKey || e.ctrlKey || e.metaKey);
+  if (suggestions && !caretAt(suggestions.end)) closeSuggestions();
+  if (suggestions && plain) {
+    const { items, selected, start, end } = suggestions;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      highlight((selected + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
+      return;
     }
-  } else {
-    revokeImages(savedImgs);
-    if (text && history[history.length - 1] !== text) {
-      history.push(text);
-      if (history.length > 100) history.shift();
+    // Enter sends a command that is already complete.
+    const complete = items[selected].insert === el.composer.value.slice(start, end);
+    if (e.key === 'Tab' || (e.key === 'Enter' && !complete)) {
+      e.preventDefault();
+      if (!e.repeat) accept();
+      return;
     }
   }
-  updateSendBtn();
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (!e.repeat) send();
+  } else if (plain && ['PageUp', 'PageDown'].includes(e.key) && el.composer.scrollHeight <= el.composer.clientHeight) {
+    e.preventDefault();
+    scrollPage(e.key === 'PageUp' ? -1 : 1);
+  } else if (plain && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    recall(e);
+  }
 }
 
-export function initComposerEvents() {
+export function initComposer() {
+  el.composer.addEventListener('keydown', onKeydown);
+  el.composer.addEventListener('blur', closeSuggestions);
+  el.composer.addEventListener('compositionstart', closeSuggestions);
+  el.composer.addEventListener('selectionchange', () => {
+    const open = suggestions || lookup;
+    if (open && !caretAt(open.end)) closeSuggestions();
+  });
+  el.composer.addEventListener('input', (e) => {
+    resize();
+    syncComposer();
+    if (!e.isComposing) updateSuggestions();
+  });
+  el.acMenu.addEventListener('mousedown', (e) => e.preventDefault()); // Keep focus in the text.
+  el.sendBtn.addEventListener('click', () => {
+    el.composer.focus();
+    send();
+  });
+
   el.attachBtn.addEventListener('click', () => el.filePicker.click());
   el.filePicker.addEventListener('change', () => {
-    if (el.filePicker.files?.length) addImageFiles(el.filePicker.files);
+    addImages(el.filePicker.files);
     el.filePicker.value = '';
   });
   el.composer.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData?.items || [])]
-      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
-      .map((it) => it.getAsFile())
-      .filter(Boolean);
-    if (files.length && addImageFiles(files)) e.preventDefault();
+    const files = [...e.clipboardData.files].filter((file) => file.type.startsWith('image/'));
+    if (files.length && addImages(files)) e.preventDefault();
   });
-  el.composerCard.addEventListener('dragover', (e) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
-    e.preventDefault();
-    el.composerCard.classList.add('drag');
-  });
-  el.composerCard.addEventListener('dragleave', (e) => {
-    if (!el.composerCard.contains(e.relatedTarget)) el.composerCard.classList.remove('drag');
-  });
-  el.composerCard.addEventListener('drop', (e) => {
-    if (!e.dataTransfer.types.includes('Files')) return;
-    e.preventDefault();
-    el.composerCard.classList.remove('drag');
-    addImageFiles(e.dataTransfer.files);
-  });
-
-  el.acMenu.addEventListener('mousedown', (e) => e.preventDefault());
-  el.composer.addEventListener('blur', closeAC);
-  el.composer.addEventListener('compositionstart', closeAC);
-  el.composer.addEventListener('selectionchange', () => {
-    if ((state.ac.open || state.acTimer || state.acAbort) && !atCaret(state.ac.end)) closeAC();
-  });
-  el.composer.addEventListener('input', (e) => {
-    // Preserve the unsent draft until Down exits history, even after edits.
-    autoSizeComposer();
-    updateSendBtn();
-    if (!e.isComposing) updateAC();
-  });
-
-  el.composer.addEventListener('keydown', (e) => {
-    // Safari can clear isComposing before the IME confirmation key reaches us.
-    if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
-    if (e.key === 'Escape' && (state.ac.open || state.acTimer || state.acAbort)) {
+  // Take a drop anywhere. The browser would otherwise leave the page to open the file.
+  for (const type of ['dragover', 'dragleave', 'drop']) {
+    document.addEventListener(type, (e) => {
+      if (!e.dataTransfer.types.includes('Files')) return;
       e.preventDefault();
-      closeAC();
-      return;
-    }
-
-    const plain = !(e.shiftKey || e.altKey || e.ctrlKey || e.metaKey);
-    if (state.ac.open && !atCaret(state.ac.end)) closeAC();
-    if (plain && state.ac.open) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        const n = state.ac.items.length;
-        selectAC((state.ac.selected + (e.key === 'ArrowDown' ? 1 : -1) + n) % n);
-        return;
-      }
-      if (e.key === 'Tab' || (e.key === 'Enter' &&
-          state.ac.items[state.ac.selected].insert !== el.composer.value.slice(state.ac.start, state.ac.end))) {
-        e.preventDefault();
-        if (!e.repeat) acceptAC();
-        return;
-      }
-    }
-
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      if (!e.repeat) doSend();
-      return;
-    }
-
-    if (!plain || !state.history.length) return;
-    if (e.key === 'ArrowUp') {
-      // Allow repeated Up on single-line recalls, but keep multiline navigation native.
-      if (!atCaret(0) && (state.historyIdx < 0 || !atCaret(el.composer.value.length) || el.composer.value.includes('\n'))) return;
-      e.preventDefault();
-      if (state.historyIdx === -1) {
-        state.draft = el.composer.value;
-        state.historyIdx = state.history.length - 1;
-      } else if (state.historyIdx > 0) {
-        state.historyIdx--;
-      }
-      el.composer.value = state.history[state.historyIdx];
-      autoSizeComposer();
-      updateSendBtn();
-      return;
-    }
-
-    if (e.key === 'ArrowDown' && state.historyIdx !== -1 && atCaret(el.composer.value.length)) {
-      e.preventDefault();
-      if (state.historyIdx < state.history.length - 1) {
-        state.historyIdx++;
-        el.composer.value = state.history[state.historyIdx];
-      } else {
-        state.historyIdx = -1;
-        el.composer.value = state.draft;
-      }
-      autoSizeComposer();
-      updateSendBtn();
-    }
-  });
-
-  el.sendBtn.addEventListener('click', () => {
-    el.composer.focus();
-    doSend();
-  });
+      const blocked = Boolean(document.querySelector('dialog[open]'));
+      const leaving = type === 'dragleave' && !e.relatedTarget;
+      el.composerCard.classList.toggle('drop', !blocked && type !== 'drop' && !leaving);
+      if (type === 'drop' && !blocked) addImages(e.dataTransfer.files);
+    });
+  }
 }

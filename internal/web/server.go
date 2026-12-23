@@ -56,23 +56,23 @@ type UsageDTO struct {
 
 // StatsDTO mirrors agent.SessionStats for header/sidebar telemetry.
 type StatsDTO struct {
-	SessionID     string   `json:"sessionId"`
-	SessionPath   string   `json:"sessionPath"`
-	Title         string   `json:"title,omitempty"`
-	Pinned        bool     `json:"pinned,omitempty"`
-	ParentID      string   `json:"parentId,omitempty"`
-	BranchFromID  string   `json:"branchFromId,omitempty"`
-	Ephemeral     bool     `json:"ephemeral,omitempty"`
+	SessionID        string   `json:"sessionId"`
+	SessionPath      string   `json:"sessionPath"`
+	Title            string   `json:"title,omitempty"`
+	Pinned           bool     `json:"pinned,omitempty"`
+	ParentID         string   `json:"parentId,omitempty"`
+	BranchFromID     string   `json:"branchFromId,omitempty"`
+	Ephemeral        bool     `json:"ephemeral,omitempty"`
 	CWD              string   `json:"cwd"`
 	Model            string   `json:"model"`
 	ModelDescription string   `json:"modelDescription,omitempty"`
 	ThinkingStyle    string   `json:"thinkingStyle,omitempty"`
 	AllowDisable     bool     `json:"allowDisable"`
 	ThinkingLevel    string   `json:"thinkingLevel"`
-	ContextTokens int      `json:"contextTokens"`
-	ContextWindow int      `json:"contextWindow"`
-	TotalUsage    UsageDTO `json:"totalUsage"`
-	EntryCount    int      `json:"entryCount"`
+	ContextTokens    int      `json:"contextTokens"`
+	ContextWindow    int      `json:"contextWindow"`
+	TotalUsage       UsageDTO `json:"totalUsage"`
+	EntryCount       int      `json:"entryCount"`
 }
 
 // ModelDTO describes a curated Gemini model for the WebUI picker.
@@ -120,6 +120,7 @@ type SessionSummaryDTO struct {
 	Model        string `json:"model,omitempty"`
 	CreatedAt    string `json:"createdAt,omitempty"`
 	UpdatedAt    string `json:"updatedAt"`
+	UpdatedAtMs  int64  `json:"updatedAtMs"` // Epoch milliseconds, for relative ages.
 	MessageCount int    `json:"messageCount"`
 	FileSize     int64  `json:"fileSize"`
 	Preview      string `json:"preview"`

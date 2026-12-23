@@ -122,7 +122,7 @@ function renderMath(source, display, fallback) {
 // processing, nor can they be substituted into an href. Leave prices intact.
 const INLINE = /`([^`]+)`|\\\$|\\\((.+?)\\\)|\\\[(.+?)\\\]|\$\$(.+?)\$\$|\$(?![\s$])((?:\\.|[^\\$\n])+?)(?<!\s)\$(?![\d$])/g;
 
-export function renderInlineMd(raw) {
+function renderInlineMd(raw) {
   const spans = [];
   const marked = String(raw ?? '').replace(/\x00/g, '\uFFFD').replace(INLINE,
     (whole, code, parens, brackets, dollars, single) => {
@@ -180,6 +180,28 @@ function highlight(code, lang) {
   return escHtml(code);
 }
 
+// Markup for every line of a file, or null without a grammar for it. A token that
+// spans lines, such as a block comment, is closed and reopened at each break.
+export async function highlightLines(code, lang) {
+  if (code.length > 96 * 1024) return null;
+  try {
+    await syntax.start();
+    if (!syntax.value.getLanguage(lang)) return null;
+    const { value } = syntax.value.highlight(code, { language: lang, ignoreIllegals: true });
+    const open = [];
+    return value.split('\n').map((line) => {
+      const reopened = open.join('');
+      for (const [tag] of line.matchAll(/<\/?span[^>]*>/g)) {
+        if (tag[1] === '/') open.pop();
+        else open.push(tag);
+      }
+      return reopened + line + '</span>'.repeat(open.length);
+    });
+  } catch {
+    return null;
+  }
+}
+
 function codeBlock(code, lang) {
   if (lang === 'math' && code) {
     return `<div class="math-block">${renderMath(code, true, code)}</div>`;
@@ -190,7 +212,7 @@ function codeBlock(code, lang) {
     `<pre><code>${highlight(code, lang)}</code></pre></div>`;
 }
 
-export function matchOpenFence(line) {
+function matchOpenFence(line) {
   const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)/);
   if (m) {
     if (m[1][0] === '`' && line.includes('`', m[0].length)) return null;
@@ -203,12 +225,12 @@ export function matchOpenFence(line) {
   return intro && { marker: intro[2][0], len: intro[2].length, lang: intro[3], intro: intro[1] };
 }
 
-export function isClosingFence(line, fenceLen, marker = '`') {
+function isClosingFence(line, fenceLen, marker = '`') {
   const trimmed = line.trim();
   return trimmed.length >= fenceLen && trimmed[0] === marker && /^(`+|~+)$/.test(trimmed);
 }
 
-export function isPotentialFencePrefix(partial) {
+function isPotentialFencePrefix(partial) {
   return partial.length > 0 && /^[ \t]*(`+|~+)[ \t]*$/.test(partial);
 }
 

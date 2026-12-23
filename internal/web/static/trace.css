@@ -1,0 +1,144 @@
+/* Timeline, graph and inspector. */
+@layer trace {
+#trace { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.trace-bar { display: flex; align-items: center; flex: none; gap: 8px; height: 44px; padding: 0 16px 0 10px; }
+.trace-bar .picker { max-width: 50%; }
+.trace-bar .picker-value { color: var(--ink); font-weight: 500; }
+#errorsOnly { height: 24px; padding: 0 8px; color: var(--bad); }
+#errorsOnly[aria-pressed="true"] { border-color: var(--bad); background: var(--bad-bg); }
+#range { color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* The totals are also the key to the bars. */
+.totals { display: flex; align-items: center; gap: 6px; margin-left: auto; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.totals dt::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; }
+.totals dd { color: var(--ink); }
+.totals dt:not(:first-child) { margin-left: 10px; }
+[data-kind="model"]::before, .track [data-kind="model"] { background: #5f636d; }
+[data-kind="tool"]::before, .track [data-kind="tool"] { background: #a5a9b3; }
+
+/* --- Timeline --- */
+
+#timeline { flex: 1; min-height: 0; padding: 0 8px 24px; overflow-y: auto; scrollbar-gutter: stable; }
+.trace-head, .trace-row {
+  display: grid;
+  grid-template-columns: 104px minmax(120px, 1fr) minmax(160px, 1.2fr) 64px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 0 8px;
+}
+.trace-head { position: sticky; z-index: 2; top: 0; height: 28px; background: var(--bg); box-shadow: 0 1px var(--line); color: var(--ink-3); font: var(--small); }
+.trace-head > :first-child { grid-column: 1 / 3; }
+.trace-head > :last-child, .latency { text-align: right; }
+.ticks { position: relative; height: 16px; font-variant-numeric: tabular-nums; }
+.ticks span { position: absolute; padding-left: 4px; white-space: nowrap; }
+
+.trace-row { position: relative; height: 30px; border-radius: var(--r-s); scroll-margin: 32px 0 8px; }
+.trace-row:hover { background: var(--fill); }
+.trace-row[aria-pressed="true"] { background: var(--live-bg); }
+.trace-row .row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.latency { color: var(--ink-3); font: var(--small); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.trace-row .row-note { display: flex; }
+[data-phase="Running"] .latency { color: var(--live); }
+/* A short bar is easy to miss, so the name of a failed event is red too. */
+[data-phase="Failed"]:has(.track) .row-name { color: var(--bad); }
+
+.track {
+  position: relative;
+  align-self: stretch;
+  overflow: hidden;
+  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px calc(100% / var(--intervals, 1)));
+}
+.track i { position: absolute; top: 11px; min-width: 3px; height: 8px; border-radius: 2px; transform-origin: 0 0; }
+[data-phase="Running"] .track i { background: var(--live); }
+[data-phase="Failed"] .track i { background: var(--bad); }
+
+/* --- Graph --- */
+
+#graph { position: relative; flex: 1; min-height: 0; border-top: 1px solid var(--line); }
+#dag { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; user-select: none; }
+#dag:active { cursor: grabbing; }
+#dag path { fill: none; stroke: var(--line-2); stroke-width: 1.25; }
+#dag [data-target] { cursor: pointer; outline: 0; }
+#dag rect { fill: var(--bg); stroke: var(--line-2); }
+#dag text { fill: var(--ink-2); font: 400 12px/16px var(--sans); }
+#dag .name { fill: var(--ink); font-weight: 500; font-size: 13px; }
+#dag .latency { fill: var(--ink-3); }
+#dag .bare text { translate: 0 10px; }
+#dag :hover:not([aria-pressed="true"]) > rect { fill: var(--fill); }
+#dag [data-phase="Failed"] rect { stroke: var(--bad); }
+#dag [data-phase="Failed"] .name { fill: var(--bad); }
+#dag [data-phase="Running"] rect { stroke: var(--live); }
+#dag [data-phase="Running"] .latency { fill: var(--live); }
+#dag [aria-pressed="true"] rect { fill: var(--live-bg); stroke: var(--live); }
+#dag [data-target]:focus-visible rect { stroke: var(--live); stroke-width: 2.5; }
+.graph-zoom { position: absolute; right: 16px; bottom: 16px; border: 1px solid var(--line-2); background: var(--bg); box-shadow: var(--lift); }
+.graph-zoom button { min-width: 28px; padding: 0 8px; text-align: center; font-variant-numeric: tabular-nums; }
+.graph-zoom button:hover { background: var(--fill); }
+#zoomValue { min-width: 52px; }
+#graphDetail { position: absolute; bottom: 16px; left: 16px; max-width: min(560px, 100% - 280px); padding: 6px 10px; border-radius: var(--r-s); background: var(--ink); color: var(--bg); overflow-wrap: anywhere; pointer-events: none; }
+
+/* --- Inspector --- */
+
+#inspector {
+  position: relative;
+  display: flex;
+  grid-area: inspector;
+  flex-direction: column;
+  width: min(var(--inspector-width), 100cqi - 440px);
+  min-height: 0;
+  border-left: 1px solid var(--line);
+}
+#inspectorSplit { left: -5px; }
+#inspectorLift { top: -5px; display: none; }
+.inspect-head { display: flex; align-items: center; flex: none; gap: 8px; height: 44px; padding: 0 8px 0 16px; }
+.inspect-head h2 { font-weight: 600; }
+#inspectState { flex: 1; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+[data-phase="Failed"] #inspectState { color: var(--bad); }
+[data-phase="Running"] #inspectState { color: var(--live); }
+#inspectTarget { flex: none; max-height: 128px; margin: 0 16px 8px; padding: 6px 40px 6px 10px; border-radius: var(--r-s); background: var(--fill); overflow-y: auto; }
+#inspectTarget .copy { position: absolute; float: none; top: 46px; right: 18px; margin: 0; background: var(--fill); opacity: 1; }
+#inspectTabs { display: flex; flex: none; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+#inspectTabs button { position: relative; height: 32px; color: var(--ink-2); }
+#inspectTabs button:hover { color: var(--ink); }
+#inspectTabs [aria-selected="true"] { color: var(--ink); font-weight: 500; }
+#inspectTabs [aria-selected="true"]::after { content: ''; position: absolute; inset: auto 0 -1px; height: 2px; background: var(--ink); }
+#inspectBody { flex: 1; min-height: 0; color: var(--ink-3); overflow-y: auto; }
+#inspectBody:not(:has(> *)) { padding: 16px; }
+#inspectBody.md { padding: 14px 16px 24px; color: var(--ink); font-size: 14px; line-height: 22px; }
+#inspectBody .output { padding: 12px 16px 24px; }
+#inspectBody .diff-number { width: calc(var(--digits) * 1ch + 16px); }
+#inspectBody > .btn { margin: 12px 16px; }
+#inspectBody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; padding: 12px 16px; border-bottom: 1px solid var(--line); color: var(--ink); font-variant-numeric: tabular-nums; }
+#inspectBody dt { color: var(--ink-3); }
+#inspectBody dd { display: flex; flex-direction: column; align-items: flex-start; overflow-wrap: anywhere; }
+#inspectBody dd button { max-width: 100%; overflow: hidden; color: var(--live); text-overflow: ellipsis; white-space: nowrap; }
+#inspectBody dd button:hover { text-decoration: underline; }
+
+/* A row is wide but not tall, so the heading takes a single line. */
+@container main (width < 920px) {
+  #inspector {
+    display: grid;
+    grid-template: auto auto minmax(0, 1fr) / auto auto minmax(0, 1fr) auto;
+    align-items: start;
+    width: auto;
+    height: min(var(--inspector-height), 45vh);
+    margin-bottom: 12px;
+    border: solid var(--line);
+    border-width: 1px 0;
+  }
+  #inspectorSplit { display: none; }
+  #inspectorLift { display: block; }
+  .inspect-head { display: contents; }
+  .inspect-head h2 { padding: 12px 0 12px 16px; }
+  #inspectState { padding: 12px 0 12px 8px; }
+  #inspectTarget { grid-area: 1 / 3; max-height: 88px; margin: 6px 4px 6px 16px; }
+  #inspectTarget .copy { top: 8px; right: 48px; }
+  #closeInspector { grid-area: 1 / 4; margin: 8px 8px 0 0; }
+  #inspectTabs, #inspectBody { grid-column: 1 / -1; }
+  #inspectBody { height: 100%; }
+}
+@container stage (width < 640px) {
+  .trace-head, .trace-row { grid-template-columns: 72px minmax(80px, 1fr) minmax(96px, 1fr) 56px; gap: 8px; }
+}
+}

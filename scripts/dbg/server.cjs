@@ -3,61 +3,13 @@
 const { createServer } = require('node:http');
 const { readFile } = require('node:fs/promises');
 const { join, extname } = require('node:path');
+const fixtures = require('./fixtures.cjs');
 
 const root = join(__dirname, '../../internal/web/static');
 const mime = {
   '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
 };
-const cwd = '/projects/pi-go';
-const model = 'gemini-2.5-pro';
-const sessions = [
-  { id: 'welcome', title: 'How does the session picker work?', cwd, model },
-  { id: 'stream', title: 'Stream a sample reply', cwd, model },
-  { id: 'history', title: 'Long conversation', cwd, model },
-];
-const folders = Array.from({ length: 2000 }, (_, i) => 'project-' + String(i + 1).padStart(4, '0'));
-
-function snapshot(id) {
-  const session = sessions.find((s) => s.id === id);
-  const items = [];
-  const turns = id === 'history' ? 60 : id === 'welcome' ? 1 : 0;
-  for (let i = 0; i < turns; i++) {
-    const prompt = i ? 'How should I verify change ' + i + '?' : session.title;
-    const answer = i
-      ? 'Run the checks in the active workspace.\n\n- Review the changes in `git diff`.\n- Confirm the tests pass.\n- Check the result in both themes.'
-      : 'The session picker reads from the directory that is active when you open it.\n\n### Where to look\n\n- `sidebar.js` builds the saved session list.\n- `directories.js` resolves the folder you choose.\n- `hub.go` starts a session without moving the others.\n\nEach session keeps its own working directory. Switching folders also preserves any unsent drafts.';
-    for (const [kind, text] of [['user', prompt], ['assistant', answer]]) {
-      const entryId = String(items.length + 1);
-      items.push({ kind, text, id: entryId, entryId });
-    }
-  }
-  return {
-    stats: { sessionId: id, title: session?.title, entryCount: items.length, cwd, model,
-      thinkingLevel: 'medium', thinkingStyle: 'budget', allowDisable: false,
-      sessionPath: session ? '/home/demo/.pi-go/sessions/projects-pi-go/20260403T124631Z_' + id + '.jsonl' : '',
-      contextWindow: 1048576, contextTokens: turns ? (turns === 1 ? 18320 : 905216) : 0,
-      totalUsage: turns ? {
-        inputTokens: turns * 18240, outputTokens: turns * 80, thoughtTokens: turns * 138,
-        cachedTokens: turns * 13025, totalTokens: turns * 18458,
-      } : undefined },
-    models: [
-      { id: model, description: 'Gemini 2.5 Pro' },
-      { id: 'gemini-2.5-flash', description: 'Gemini 2.5 Flash' },
-      { id: 'gemini-2.5-flash-lite', description: 'Gemini 2.5 Flash-Lite' },
-      { id: 'gemini-3-pro-preview', description: 'Gemini 3 Pro Preview' },
-      { id: 'gemini-3-flash-preview', description: 'Gemini 3 Flash Preview' },
-      { id: 'gemini-3.1-pro-preview', description: 'Gemini 3.1 Pro Preview' },
-      { id: 'gemini-3.1-flash-lite-preview', description: 'Gemini 3.1 Flash-Lite Preview' },
-    ],
-    thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'],
-    commands: [
-      ['help', 'Commands and shortcuts'], ['model', 'Choose a model'], ['thinking', 'Set thinking effort'],
-      ['compact', 'Summarize history'], ['fork', 'Branch this session'], ['undo', 'Remove last turn'],
-    ].map(([name, description]) => ({ name, description })),
-    items, runState: { running: false, outcome: items.length ? 'Done' : 'Idle' },
-  };
-}
 
 // A fixed burst over the same SSE protocol as pi. Keep the connection open
 // after completion so that EventSource does not reconnect and replay the run.
@@ -108,17 +60,29 @@ async function serve(req, res, host) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       const id = searchParams.get('sid') || 'welcome';
       const emit = (event, data) => res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-      emit('snapshot', snapshot(id));
+      emit('snapshot', fixtures.snapshot(id));
       if (id === 'stream') streamReply(res, emit);
       return;
     }
-    if (pathname === '/api/sessions') return json({ sessions });
-    if (pathname === '/api/jobs') return json([]);
-    if (pathname === '/api/sessions/search') return json({ results: [] });
+    if (pathname === '/api/ping') return json({ ok: true });
+    if (pathname === '/api/sessions') return json({ sessions: fixtures.sessions });
+    if (pathname === '/api/jobs') return json(fixtures.jobs);
+    if (pathname === '/api/sessions/search') return json({ results: fixtures.search(searchParams.get('q')) });
+    if (pathname === '/api/files') {
+      const q = (searchParams.get('q') || '').toLowerCase();
+      return json({ files: fixtures.files.filter((file) => file.toLowerCase().includes(q)) });
+    }
+    if (pathname === '/api/blobs/sample') {
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+      res.end(fixtures.image);
+      return;
+    }
     if (pathname === '/api/directories') {
-      const path = searchParams.get('path') || cwd;
-      const directories = path === cwd ? folders : path === '/projects' ? ['pi-go'] : [];
-      return json({ path, parent: path.slice(0, path.lastIndexOf('/')) || '/', directories });
+      const path = searchParams.get('path').replace('~', '/projects').replace(/(.)\/+$/, '$1');
+      const slash = path.lastIndexOf('/'), parent = path.slice(0, slash) || '/';
+      const tree = { '/': ['projects'], '/projects': ['api-gateway', 'pi-go'], [fixtures.cwd]: fixtures.folders };
+      const directories = tree[path] || (tree[parent]?.includes(path.slice(slash + 1)) && []);
+      return directories ? json({ path, parent, directories }) : json({ error: path + ' does not exist' }, 400);
     }
   }
   if (req.method === 'POST' && pathname === '/api/activate') {
@@ -129,7 +93,7 @@ async function serve(req, res, host) {
     }
     const { action, ref, cwd: folder } = JSON.parse(body);
     if (action === 'new' && !folder) return json({ sessionId: 'blank' });
-    if (action === 'open' && (ref === 'blank' || sessions.some((s) => s.id === ref))) return json({ sessionId: ref });
+    if (action === 'open' && fixtures.has(ref)) return json({ sessionId: ref });
   }
   if (pathname === '/api/turns/rewind/preview') return json({ removedEntries: 2, hadSideEffects: true });
   return json({ error: 'Read-only preview. No changes were made.' }, 400);

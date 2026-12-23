@@ -84,6 +84,8 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await cover.waitFor();
   assert.match(await page.title(), / · pi$/);
   assert.equal(await page.locator('#transcript').evaluate((el) => el.childElementCount), 0);
+  const idle = () => page.waitForFunction(() => !document.querySelector('#transcript.busy') &&
+    document.getElementById('life').textContent === 'Done');
   const box = page.locator('#composer');
   await box.fill('/');
   const menu = page.locator('#acMenu');
@@ -91,8 +93,9 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   const card = await page.locator('#composerCard').boundingBox();
   const mark = await cover.boundingBox();
   const options = await menu.boundingBox();
-  assert.ok(mark.y + mark.height < card.y && card.y < page.viewportSize().height / 2);
+  assert.ok(mark.y + mark.height <= card.y && card.y < page.viewportSize().height / 2);
   assert.ok(options.y >= card.y + card.height && options.y + options.height <= page.viewportSize().height);
+  assert.ok(Math.abs(options.x - card.x) < 1 && Math.abs(options.width - card.width) < 1);
   await box.press('Escape');
   assert.deepEqual(libraries, []);
   // The first import fails while the model is still emitting the block.
@@ -104,13 +107,15 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.ok(await page.locator('#modelSelect').isDisabled());
     assert.ok(await page.locator('#thinkingSelect').isDisabled());
     assert.equal(await page.locator('pre code').textContent(), 'func main() {}');
+    assert.ok(await page.getByRole('button', { name: 'Stop' }).isVisible());
   } finally {
     closeFence.resolve();
   }
   await page.waitForSelector('.md-blocks .hljs-keyword');
   assert.equal(await cover.isVisible(), false);
   await page.waitForSelector('math msup', { state: 'attached' });
-  await page.waitForSelector('body:not(.is-running)');
+  await idle();
+  assert.ok(await page.locator('#runStatus').isHidden(), 'a finished run says nothing');
   assert.equal(libraries.filter((path) => path.endsWith('highlight.min.js')).length, 2);
   assert.equal(libraries.filter((path) => path.endsWith('katex.min.js')).length, 1);
 
@@ -123,8 +128,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   assert.equal(await box.inputValue(), 'Unsent draft');
   await page.click('[data-fold]');
   await page.keyboard.press('Control+f');
-  await page.locator('#findInput').fill('func main');
-  await page.keyboard.press('Enter');
+  await page.keyboard.type('func main');
   await page.waitForSelector('.code-wrap pre:visible');
   assert.equal(await page.locator('#findCount').textContent(), '1 / 1');
   await page.keyboard.press('Escape');
@@ -136,76 +140,61 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
   await page.keyboard.type('First request');
   await page.waitForSelector('#sessionsList button');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('.msg-assistant');
+  await page.waitForSelector('.reply');
   assert.equal(await cover.isVisible(), false);
   assert.equal(await box.inputValue(), 'Unsent draft');
 
-  await t.test('session overview distinguishes context from totals and copies the full path', async () => {
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.click('#inspectToggle');
-    const overview = page.locator('#sessionOverview');
-    const meter = overview.getByRole('meter', { name: 'Context used' });
-    assert.equal((await page.locator('#inspector').boundingBox()).width, 336);
-    assert.equal(await meter.locator('.ctx-pct').textContent(), '90%');
-    assert.equal(await meter.getAttribute('data-level'), 'high');
-    assert.equal(await meter.locator('.context-count').textContent(), '943,718 of 1,048,576 tokens');
-    assert.equal(await overview.locator('#totalTokens').textContent(), '946,063');
-    assert.equal(await overview.locator('#thoughtTokens').textContent(), '2,345');
-    assert.equal(await overview.getByText('Thinking tokens', { exact: true }).count(), 1);
-    assert.equal(await overview.locator('#sessionModel').textContent(), 'Gemini 2.5 Pro');
-    assert.equal(await page.locator('#ctxChip').getAttribute('aria-valuenow'), await meter.getAttribute('aria-valuenow'));
-
-    const file = overview.locator('#sessionPath');
-    const name = file.locator('.path-value > span').first();
-    const path = await file.locator('.path-row').getAttribute('title');
-    assert.ok(path.startsWith(join(dir, 'sessions')));
-    assert.equal(await name.textContent(), path.split(/[\\/]/).pop());
-    assert.ok(await name.evaluate((label) => label.scrollWidth <= label.clientWidth));
-    await file.locator('.path-value').press('Enter');
-    assert.equal(await file.locator('.path-full:visible').textContent(), path);
-    await file.locator('.path-value').press('Space');
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
-    await file.getByRole('button', { name: 'Copy session file path' }).click();
-    await page.getByText('Copied session file path', { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), path);
-
-    // Exercise the display boundaries without consuming a large real prompt.
-    const states = await meter.evaluate(async (node) => {
-      const { updateContextMeter } = await import('/static/state.js');
-      const probe = node.cloneNode(true);
-      return [0, 1, 590, 600, 800, 999, 1000, 1200].map((contextTokens) => {
-        updateContextMeter(probe, { contextTokens, contextWindow: 1000 });
-        return [probe.dataset.level, probe.querySelector('.ctx-pct').textContent, probe.querySelector('.ctx-fill').style.width];
-      });
-    });
-    assert.deepEqual(states, [
-      ['normal', '0%', '0%'], ['normal', '<1%', '0.1%'], ['normal', '59%', '59%'], ['warn', '60%', '60%'],
-      ['high', '80%', '80%'], ['high', '>99%', '99.9%'], ['high', '100%', '100%'], ['high', '100%', '100%'],
-    ]);
-
-    await page.setViewportSize({ width: 320, height: 568 });
-    await page.waitForSelector('#inspectSheet[open] #sessionOverview');
-    await file.locator('.path-value').click();
-    assert.ok(await page.locator('.inspect-scroll').evaluate((el) => el.clientWidth === el.scrollWidth));
-    await overview.getByRole('button', { name: 'Copy workspace path' }).click();
-    await page.waitForFunction(async (cwd) => (await navigator.clipboard.readText()) === cwd, dir);
+  await t.test('usage, facts and the title come from the real session', async () => {
+    const row = page.locator('.sess', { hasText: 'First request' });
+    assert.equal(await row.locator('.sess-side').textContent(), 'now');
+    assert.equal(await page.locator('#ctxChip .picker-value').textContent(), '90%');
+    assert.equal(await page.locator('#ctxChip').getAttribute('data-level'), 'high');
+    await page.click('#ctxChip');
+    const usage = page.locator('#usage');
+    assert.equal(await usage.getByRole('meter', { name: 'Context used' }).getAttribute('aria-valuetext'),
+      '90% used, 943,718 of 1,048,576 tokens');
+    assert.equal(await usage.locator('[data-tokens=totalTokens]').textContent(), '946,063');
+    assert.equal(await usage.locator('[data-tokens=thoughtTokens]').textContent(), '2,345');
     await page.keyboard.press('Escape');
-    await page.locator('#inspector').waitFor({ state: 'hidden' });
-    await page.setViewportSize({ width: 1366, height: 768 });
+
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const copied = async (name) => {
+      await page.click('#btnMore');
+      await page.getByRole('menuitem', { name }).click();
+      await page.getByText('Copied', { exact: true }).waitFor();
+      return page.evaluate(() => navigator.clipboard.readText());
+    };
+    assert.equal(await copied('Copy workspace path'), dir);
+    assert.ok((await copied('Copy session file path')).startsWith(join(dir, 'sessions')));
+
+    // Renaming shows up in the list, the header and the tab.
+    const name = async (title) => {
+      await row.hover();
+      await row.locator('.sess-more').click();
+      await page.click('#rowMenu [data-action=rename]');
+      await page.locator('.sess-rename').fill(title);
+      await page.keyboard.press('Enter');
+    };
+    await name('First request, renamed');
+    await page.waitForFunction(() => document.title === 'First request, renamed · pi');
+    assert.equal(await page.locator('#tbSess').textContent(), 'First request, renamed');
+    await name('');
+    await page.waitForFunction(() => document.title === 'First request · pi');
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
-  await t.test('parallel calls share selection and timings across Console, Waterfall and DAG', async () => {
+  await t.test('parallel calls share their selection and times across Console, Timeline and Graph', async () => {
     writeFileSync(join(dir, 'first.txt'), 'first result');
     writeFileSync(join(dir, 'second.txt'), 'second result\n'.repeat(500));
     traceTurn = 1;
     await box.fill('Read both files');
     await box.press('Enter');
     await page.locator('#transcript').getByText('Read both files.', { exact: true }).waitFor();
-    await page.waitForSelector('#life[data-phase="Done"]');
+    await idle();
+    assert.equal(await page.locator('.group > summary .row-arg').textContent(), 'first.txt, second.txt');
     await box.fill('Unsent draft');
-    await page.click('#traceTab');
-    const rows = page.locator('#timeline.timed .trace-row');
+    await page.click('[data-view=timeline]');
+    const rows = page.locator('.trace-row');
     assert.equal(await rows.count(), 4);
     assert.ok(await rows.evaluateAll((rows) => {
       const axis = document.querySelector('.ticks').getBoundingClientRect();
@@ -214,30 +203,51 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
         return track.width > 100 && Math.abs(track.left - axis.left) < 1 &&
           row.querySelector('.track i').getBoundingClientRect().width >= 1;
       });
-    }), 'waterfall rows should line up with the time axis');
+    }), 'the bars should line up with the time axis');
     await rows.nth(2).click();
+    // The history leaves out long bodies. The inspector fetches this one.
     await page.locator('#inspectBody').getByText(/second result/).first().waitFor();
     const id = await rows.nth(2).getAttribute('data-target');
-    await page.click('[data-mode="dag"]');
+    await page.click('[data-view=graph]');
     assert.equal(await page.locator('#dag [data-target]').count(), 4);
     assert.equal(await page.locator('#dag path').count(), 4);
-    assert.equal(await page.locator('#dag [aria-pressed="true"]').getAttribute('data-target'), id);
-    await page.click('[data-zoom="in"]');
+    assert.equal(await page.locator('#dag [aria-pressed=true]').getAttribute('data-target'), id);
+    await page.click('[data-zoom=in]');
     await page.waitForFunction(() => document.getElementById('zoomValue').textContent === '120%');
-    await page.click('[data-mode="waterfall"]');
+    await page.click('[data-view=timeline]');
     assert.equal(await rows.nth(2).getAttribute('tabindex'), '0');
     await rows.nth(2).focus();
     await page.keyboard.press('ArrowUp');
-    await page.keyboard.press('Enter');
     await page.locator('#inspectBody').getByText('first result', { exact: true }).waitFor();
-    await page.click('#consoleTab');
-    assert.equal(await page.locator('#transcript .inspected').getAttribute('data-id'),
-      await rows.nth(1).getAttribute('data-target'));
-    await page.click('#overview');
-    assert.ok(await page.locator('#sessionOverview').isVisible());
-    assert.ok(await page.locator('#inspectEvent').isHidden());
+    await page.click('[data-view=console]');
+    const pressed = page.locator('.time[aria-pressed=true]');
+    assert.ok(await pressed.isVisible(), 'its group opens to show the row');
+    assert.equal(await pressed.getAttribute('data-inspect'), await page.locator('.group .op').first().getAttribute('data-id'));
     await page.click('#closeInspector');
+    assert.equal(await pressed.count(), 0);
     assert.equal(await box.inputValue(), 'Unsent draft');
+  });
+
+  await t.test('a branch and a rewind return the prompt for editing', async () => {
+    const prompt = page.locator('.prompt').last();
+    await prompt.hover();
+    await prompt.getByRole('button', { name: 'Branch from before this message' }).click();
+    await page.waitForFunction(() => document.getElementById('composer').value === 'Read both files');
+    assert.ok(await page.getByRole('button', { name: 'Parent' }).isVisible());
+    assert.equal(await page.locator('.prompt').count(), 1);
+    await page.getByRole('button', { name: 'Parent' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.prompt').length === 2);
+    assert.equal(await box.inputValue(), 'Unsent draft');
+
+    await prompt.hover();
+    await prompt.getByRole('button', { name: 'Edit and resend' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Edit and resend?' });
+    assert.match(await dialog.textContent(), /This removes the prompt and everything after it \(\d+ entries\)/);
+    await dialog.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.prompt').length === 1);
+    assert.equal(await box.inputValue(), 'Read both files\nUnsent draft');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'composer');
+    await box.fill('Unsent draft');
   });
 
   await t.test('composer pickers support keyboard navigation, live configuration and custom IDs', async () => {
@@ -246,17 +256,12 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     const models = page.locator('#modelMenu');
     const levels = page.locator('#thinkingMenu');
     const focused = () => page.evaluate(() => document.activeElement.value || document.activeElement.id);
-    const changed = async (selector, value) => {
-      await page.waitForFunction(([selector, value]) => {
-        const trigger = document.querySelector(selector);
-        return trigger.querySelector('.picker-value').textContent === value && !trigger.hasAttribute('aria-busy');
-      }, [selector, value]);
-    };
-    assert.equal(await page.locator('.composer-bar select').count(), 0);
+    const changed = (selector, value) => page.waitForFunction(([selector, value]) =>
+      document.querySelector(selector + ' .picker-value').textContent === value, [selector, value]);
     await model.press('Enter');
     assert.equal(await focused(), 'gemini-2.5-pro');
     assert.equal(await models.locator('[aria-checked=true]').count(), 1);
-    assert.deepEqual(await models.locator('.picker-label').allTextContents(), [
+    assert.deepEqual(await models.getByRole('menuitemradio').allTextContents(), [
       'Gemini 2.5 Pro', 'Gemini 2.5 Flash', 'Gemini 2.5 Flash-Lite',
       'Gemini 3 Pro Preview', 'Gemini 3 Flash Preview', 'Gemini 3.1 Pro Preview', 'Gemini 3.1 Flash-Lite Preview',
     ]);
@@ -302,16 +307,16 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     await model.click();
     await models.getByRole('menuitem', { name: /Custom model/ }).click();
     const id = 'gemini-2.0-' + 'custom-'.repeat(12) + 'example';
-    const field = page.getByLabel('Model ID', { exact: true });
+    const field = page.getByLabel('Gemini or fine-tuned model ID');
     await field.fill(id);
     await field.press('Enter');
     await changed('#modelSelect', id);
     assert.ok(await effort.isDisabled());
-    await page.setViewportSize({ width: 320, height: 360 });
+    await page.setViewportSize({ width: 640, height: 360 });
     await model.click();
     assert.equal(await models.locator('[aria-checked=true]').getAttribute('value'), id);
     const bounds = await models.boundingBox();
-    assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 320 && bounds.y + bounds.height <= 360);
+    assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= 640 && bounds.y + bounds.height <= 360);
     await models.locator('[value="gemini-2.5-pro"]').click();
     await changed('#modelSelect', 'Gemini 2.5 Pro');
     assert.ok(await effort.isEnabled());
@@ -323,42 +328,35 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     assert.equal(await box.inputValue(), 'Unsent draft');
   });
 
-  await t.test('dialogs contain focus, clear stale warnings and reject an empty model ID', async () => {
+  await t.test('dialogs return the focus, clear stale warnings and reject an empty model ID', async () => {
     const focus = () => page.evaluate(() => document.activeElement.id);
-    await page.click('#keys');
+    await page.click('#btnMore');
+    await page.getByRole('menuitem', { name: 'Keyboard shortcuts' }).click();
     await page.waitForSelector('#shortcuts[open] kbd');
     await page.keyboard.press('Escape');
-    assert.equal(await focus(), 'keys');
+    assert.equal(await focus(), 'btnMore');
 
     await page.route('**/api/turns/rewind/preview*', (route) => route.fulfill({
       json: { removedEntries: 4, hadSideEffects: true },
     }), { times: 1 });
-    await page.locator('.msg-user').first().hover();
-    await page.locator('.msg-user [title^="Rewind"]').first().click();
-    await page.waitForSelector('#modalWarn');
-    assert.match(await page.getAttribute('#modalDialog', 'aria-describedby'), /modalWarn/);
+    await page.locator('.prompt').first().hover();
+    await page.locator('.prompt [data-act=rewind]').first().click();
+    await page.waitForSelector('#modalWarn:visible');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel', 'Enter is safe');
     await page.keyboard.press('Escape');
     await page.click('#modelSelect');
     await page.locator('#modelMenu').getByRole('menuitem', { name: /Custom model/ }).click();
-    assert.equal(await page.getAttribute('#modalDialog', 'aria-describedby'), 'modalBody');
+    assert.ok(await page.locator('#modalWarn').isHidden());
     assert.equal((await page.textContent('#modalWarn')).trim(), '');
-    const model = page.getByLabel('Model ID', { exact: true });
+    const model = page.getByLabel('Gemini or fine-tuned model ID');
     await model.fill('   ');
     await model.press('Enter');
     assert.ok(await page.locator('#modalDialog[open] .primary').isDisabled());
     await page.keyboard.press('Escape');
-
-    await page.click('#btnMore');
-    await page.click('#btnUndo');
-    await page.keyboard.press('Escape');
-    assert.equal(await focus(), 'btnMore');
-    await page.locator('.sess-row.current .sess-more').click();
-    await page.click('#rowMenu [data-action="rename"]');
-    await page.locator('.sess-rename-input').press('Escape');
-    assert.equal(await page.locator('.sess-rename-input').count(), 0);
+    assert.equal(await focus(), 'modelSelect');
   });
 
-  await t.test('directory paging, keyboard navigation and short viewports', async () => {
+  await t.test('directory paging, keyboard navigation and short windows', async () => {
     const route = '**/api/directories?*';
     const names = Array.from({ length: 2000 }, (_, i) => 'folder-' + i);
     await page.route(route, (intercept) => {
@@ -375,15 +373,16 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
       await rows.last().scrollIntoViewIfNeeded();
       await rows.nth(48).waitFor();
       await rows.first().press('Enter');
-      await page.waitForFunction(() => document.activeElement.textContent === 'child');
+      await page.waitForFunction(() => document.getElementById('cwdFolders').textContent === 'child');
       await page.keyboard.press('Control+f');
       assert.equal(await page.locator('#findBar').isVisible(), false);
       await page.click('#cwdUp');
-      await rows.first().waitFor();
-      await page.setViewportSize({ width: 390, height: 360 });
+      await page.waitForFunction(() => document.querySelectorAll('#cwdFolders button').length === 48);
+      await page.setViewportSize({ width: 640, height: 360 });
+      const dialog = page.locator('#cwdDialog');
+      await dialog.evaluate((el) => el.scrollTo(0, el.scrollHeight));
       const use = await page.locator('#cwdUse').boundingBox();
       assert.ok(use.y + use.height <= 360);
-      assert.ok(await page.locator('#cwdGo').evaluate((btn) => btn.scrollWidth <= btn.clientWidth));
       await page.keyboard.press('Escape');
       assert.equal(await page.evaluate(() => document.activeElement.id), 'chooseCwd');
     } finally {
@@ -391,33 +390,14 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
     }
   });
 
-  for (const [width, height] of [[1440, 900], [1366, 768], [1280, 720], [1199, 760], [1024, 576], [960, 640], [768, 580], [761, 580], [320, 568], [375, 700]]) {
-    await page.setViewportSize({ width, height });
-    await page.waitForSelector('#btnMore');
-    const fits = await page.evaluate(() => {
-      const rect = (id) => document.getElementById(id).getBoundingClientRect();
-      return rect('tbRepo').width > 0 &&
-        (innerWidth > 620 || (rect('sendBtn').width >= 44 && rect('sendBtn').height >= 44)) &&
-        rect('thinkingSelect').right <= rect('sendBtn').left &&
-        rect('viewport').bottom <= rect('composerCard').top &&
-        rect('sendBtn').right <= innerWidth && rect('sendBtn').bottom <= innerHeight &&
-        document.getElementById('topbar').scrollWidth <= rect('topbar').width + 1;
-    });
-    assert.ok(fits, 'controls overlap or overflow at ' + width);
-  }
-  await page.click('#btnMore');
-  await page.click('#btnTheme');
-  await page.click('#btnOpenSb');
-  await page.keyboard.press('Escape');
-  await page.waitForSelector('#btnOpenSb');
-
   await t.test('a directory switch clears the old selection and keeps sidebar paging stable', async () => {
     await page.setViewportSize({ width: 1366, height: 768 });
-    const previous = await page.locator('.sess-row.current').getAttribute('data-session');
-    const cwd = await page.locator('#heroCwd span').textContent();
+    const previous = await page.locator('.sess:has([aria-current=true])').getAttribute('data-session');
+    const cwd = dir;
     await page.click('#chooseCwd');
     await page.locator('#cwdFolders').getByRole('button', { name: 'sessions', exact: true }).click();
-    const next = await page.locator('#cwdPath').inputValue();
+    await page.waitForFunction(() => /\/sessions\/$/.test(document.getElementById('cwdPath').value));
+    const next = join(dir, 'sessions');
 
     // Keep the real activation and snapshot. Control only the sidebar responses
     // to reproduce a slow fetch and an unordered jobs list at the first page edge.
@@ -435,7 +415,7 @@ test('embedded WebUI with a local Gemini stream', { timeout: 120000 }, async (t)
       await gate.promise;
       await route.fulfill({ json: jobs });
     });
-    const refresh = () => page.evaluate(async () => (await import('/static/sidebar.js')).maybeLoadSessions());
+    const refresh = () => page.evaluate(async () => (await import('/static/sidebar.js')).refreshSessions());
     const nextFetch = () => page.waitForRequest('**/api/jobs?*');
     const started = nextFetch();
     const stale = refresh();

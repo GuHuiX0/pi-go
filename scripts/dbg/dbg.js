@@ -36,7 +36,7 @@ async function benchmark(report) {
   const original = preview.contentDocument;
   preview.src = '/';
   const $ = (selector) => preview.contentDocument.querySelector(selector);
-  await until(() => preview.contentDocument !== original && $('#life[data-phase]:not([data-phase="Offline"])') && $('.msg-assistant'), 'snapshot');
+  await until(() => preview.contentDocument !== original && $('.reply') && $('.sess'), 'snapshot');
   const win = preview.contentWindow;
   const doc = win.document;
   report.viewport = win.innerWidth + ' × ' + win.innerHeight;
@@ -48,14 +48,13 @@ async function benchmark(report) {
   results['Initial CSS'] = (bytes('.css') / 1024).toFixed(1) + ' KiB';
   results['Initial fonts'] = (bytes('.woff2') / 1024).toFixed(1) + ' KiB';
   check(!assets.some((e) => /\/(highlight|katex)\.min\.js$/.test(e.name)), 'An optional renderer loaded at startup.');
-  check(bytes('.js') > 0 && bytes('.js') < 256 * 1024, 'Initial JavaScript exceeded the 256 KiB budget or was unavailable.');
-  check(bytes('.css') > 0 && bytes('.css') <= 80 * 1024, 'Initial CSS exceeded the 80 KiB budget or was unavailable.');
+  check(bytes('.js') > 0 && bytes('.js') < 200 * 1024, 'Initial JavaScript exceeded the 200 KiB budget or was unavailable.');
+  check(bytes('.css') > 0 && bytes('.css') <= 48 * 1024, 'Initial CSS exceeded the 48 KiB budget or was unavailable.');
   check([...doc.fonts].every((font) => font.status !== 'error'), 'A local font failed to load.');
-  check(bytes('.woff2') > 0 && bytes('.woff2') <= 112 * 1024, 'Initial fonts exceeded the 112 KiB budget or were unavailable.');
-  check($('#topbar').scrollWidth <= $('#topbar').clientWidth + 1, 'Header overflows the viewport.');
+  check(bytes('.woff2') > 0 && bytes('.woff2') <= 64 * 1024, 'Initial fonts exceeded the 64 KiB budget or were unavailable.');
+  check($('#topbar').scrollWidth <= $('#topbar').clientWidth + 1, 'Header overflows the window.');
   const button = $('#sendBtn').getBoundingClientRect();
   check(button.right <= win.innerWidth && button.bottom <= win.innerHeight, 'Send is clipped.');
-  if (win.matchMedia('(pointer: coarse)').matches) check(button.width >= 44 && button.height >= 44, 'Small touch target.');
 
   for (const [key, label] of [['model', 'Model menu'], ['thinking', 'Thinking menu']]) {
     const trigger = $('#' + key + 'Select');
@@ -67,25 +66,13 @@ async function benchmark(report) {
       check(rect.left >= 0 && rect.right <= win.innerWidth && rect.top >= 0 && rect.bottom <= win.innerHeight,
         label + ' is clipped.');
       check(menu.querySelectorAll('[aria-checked="true"]').length === 1, label + ' has no unique selection.');
-      if (win.matchMedia('(pointer: coarse)').matches) {
-        check([...menu.querySelectorAll('button')].every((item) => item.offsetHeight >= 44), label + ' has small targets.');
-      }
     }, () => menu.hidePopover());
   }
 
-  await measure('Session overview', async () => {
-    $('#inspectToggle').click();
-    await until(() => !$('#inspector').hidden && $('#sessionContext .context-count').textContent, 'context meter');
-    const scroll = $('.inspect-scroll');
-    check(scroll.scrollWidth <= scroll.clientWidth, 'Inspector overflows horizontally.');
-    check($('#sessionContext').getAttribute('aria-valuenow') === $('#ctxChip').getAttribute('aria-valuenow'),
-      'Context meters disagree.');
-    const file = $('#sessionPath .path-value > span');
-    check(file && file.scrollWidth <= file.clientWidth, 'Session filename is clipped.');
-    if (win.matchMedia('(pointer: coarse)').matches) {
-      const copy = $('#sessionPath .copy-path');
-      check(copy.offsetWidth >= 44 && copy.offsetHeight >= 44, 'Small copy button.');
-    }
+  await measure('Inspector', async () => {
+    $('.reply .time').click();
+    await until(() => !$('#inspector').hidden && $('#inspectBody').textContent, 'event');
+    check($('#inspectBody').scrollWidth <= $('#inspectBody').clientWidth, 'Inspector overflows horizontally.');
   }, () => $('#closeInspector').click());
 
   await measure('Folder picker · 2,000 folders', async () => {
@@ -105,26 +92,26 @@ async function benchmark(report) {
   }
   await measure('Slash commands', async () => {
     type('/');
-    await until(() => $('#acMenu.open .ac-item'), 'suggestions');
+    await until(() => $('#acMenu:not([hidden]) [role="option"]'), 'suggestions');
   }, () => type(''));
 
   async function switchTo(id, count) {
-    if ($('#sidebar.collapsed')) $('#btnOpenSb').click();
-    const target = '[data-session="' + id + '"] .sess-title';
+    if ($('#sidebar').hidden) $('#btnSidebar').click();
+    const target = '[data-session="' + id + '"] .sess-open';
     if (!$(target)) await until(() => $(target), 'session list');
     $(target).click();
     await until(() => $('#transcript').childElementCount === count && !$('#viewport').inert, id);
   }
   await measure('Open history · 120 messages', () => switchTo('history', 120), () => switchTo('welcome', 2));
   await switchTo('history', 120);
-  await measure('Trace · 120 events', async () => {
-    $('#traceTab').click();
-    await until(() => !$('#trace').hidden && doc.querySelectorAll('.trace-row').length === 120, 'trace rows');
-  }, () => $('#consoleTab').click());
+  await measure('Timeline · 120 events', async () => {
+    $('[data-view="timeline"]').click();
+    await until(() => !$('#trace').hidden && doc.querySelectorAll('.trace-row').length === 120, 'timeline rows');
+  }, () => $('[data-view="console"]').click());
   await measure('SSE · 100 Markdown updates', async () => {
     await switchTo('stream', 1);
-    await until(() => $('#life[data-phase="Done"]') && $('.msg-assistant .card-actions'), 'stream completion');
-    check(doc.querySelectorAll('.msg-assistant .md strong').length === 100, 'Incomplete streamed Markdown.');
+    await until(() => $('#life').textContent === 'Done' && $('.reply .acts button'), 'stream completion');
+    check(doc.querySelectorAll('.reply .md strong').length === 100, 'Incomplete streamed Markdown.');
   }, () => switchTo('welcome', 2));
 }
 

@@ -1,70 +1,80 @@
-// Presentation helpers shared by the console, inspector and trace surfaces.
+// How an event reads in the console, timeline, graph and inspector.
+import { fmtElapsed, fmtTokens } from './state.js';
+
 export function title(item) {
   if (item.kind === 'tool') {
     const name = item.toolName || 'tool';
     return name[0].toUpperCase() + name.slice(1);
   }
-  return { assistant: 'Model', user: 'You', notice: 'Notice', compaction: 'Compaction', bash: 'Shell' }[item.kind] || 'Event';
+  return { assistant: 'Model', user: 'You', bash: 'Shell', compaction: 'Compacted', notice: 'Notice' }[item.kind] || 'Event';
 }
 
-// Model text reads as prose here: drop emphasis, code ticks and block marks.
-function plain(text) {
-  const sample = text.slice(0, 160).replace(/\*\*|__|`+|^\s*(#{1,6}|>)\s*/gm, '');
-  return sample.length > 120 || text.length > 160 ? sample.slice(0, 119).trimEnd() + '…' : sample;
-}
-
-export function detail(item) {
-  return item.toolCmd || item.toolArg || item.bashCmd || (item.text && plain(item.text)) || item.stopReason || '';
-}
-
-// Tools whose argument summary is a file path rather than a command.
+// These tools name a file. Every other argument is a command or JSON.
 const PATH_TOOLS = new Set(['read', 'edit', 'write']);
 export function isPathTool(item) {
   return item.kind === 'tool' && PATH_TOOLS.has(item.toolName) && !item.toolCmd;
 }
 
-// Keep read ranges in the full description, outside the path that gets elided.
+// "app.go (offset=190, limit=60)" reads as app.go:190.
 export function toolPath(item) {
-  const path = item.toolArg || '';
-  return item.toolName === 'read' ? path.replace(/ \((?:offset|limit)=.*\)$/, '') : path;
+  const [, path, range] = (item.toolArg || '').match(/^(.*?)(?: \(((?:offset|limit)=.*)\))?$/s);
+  const line = range?.match(/offset=(\d+)/)?.[1];
+  return line ? path + ':' + line : path;
+}
+
+// One line of prose: no emphasis, code ticks or block marks.
+function plain(text) {
+  return text.slice(0, 400).replace(/\*\*|__|`+|^\s*(?:#{1,6}|>)\s*/gm, '').replace(/\s+/g, ' ').trim();
+}
+
+// The model opens each section of a thought with a bold line. Show the newest
+// while it streams, then all of them.
+export function thoughtTitle({ thought, streaming }) {
+  const titles = [...thought.matchAll(/^\*\*(.+?)\*\*[ \t]*$/gm)].map((match) => match[1]);
+  return (streaming ? titles.at(-1) : titles.join(' · ')) || plain(thought);
+}
+
+export function detail(item) {
+  if (isPathTool(item)) return toolPath(item);
+  const command = item.toolCmd || item.toolArg || item.bashCmd;
+  if (command) return command.slice(0, 400).replace(/\s+/g, ' ').trim();
+  if (item.kind === 'compaction') return fmtTokens(item.compactBefore) + ' tokens';
+  if (item.text) return plain(item.text);
+  return item.thought ? thoughtTitle(item) : '';
 }
 
 export function phase(item) {
-  if (item.bashCancelled || item.span?.status === 'stopped') return 'Stopped';
-  if (item.isError || item.bashExitCode || item.span?.status === 'failed') return 'Failed';
-  if (item.span?.status === 'queued') return 'Queued';
-  if ((item.kind === 'tool' && !item.toolDone) || (item.kind === 'bash' && !item.bashDone)) return 'Tool call';
-  return item.streaming ? 'Running' : 'Done';
+  const status = item.span?.status;
+  if (item.bashCancelled || status === 'stopped') return 'Stopped';
+  if (item.isError || item.bashExitCode || status === 'failed') return 'Failed';
+  if (status === 'queued') return 'Queued';
+  const running = { tool: !item.toolDone, bash: !item.bashDone, assistant: item.streaming }[item.kind];
+  return running ? 'Running' : 'Done';
 }
 
 export function endMs(span, now = Date.now()) {
   return span.endOffsetMs ?? Math.max(span.startOffsetMs, now - span.epochMs);
 }
 
+// 9 ms, 4.21 s, 12.3 s, 1m 23s
 export function time(ms) {
-  if (!Number.isFinite(ms)) return '—';
-  if (ms < 1) return ms === 0 ? '0 ms' : '<1 ms';
-  return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
+  if (!Number.isFinite(ms)) return '';
+  if (ms < 1) return ms ? '<1 ms' : '0 ms';
+  if (ms < 1000) return Math.round(ms) + ' ms';
+  if (ms < 60_000) return (ms / 1000).toFixed(ms < 10_000 ? 2 : 1) + ' s';
+  return fmtElapsed(ms);
 }
 
-export function duration(item, now) {
-  const s = item.span;
-  if (!s || s.status === 'queued') return '—';
-  return time(Math.max(0, endMs(s, now) - s.startOffsetMs));
+export function duration({ span }, now) {
+  return !span || span.status === 'queued' ? '' : time(Math.max(0, endMs(span, now) - span.startOffsetMs));
 }
 
-const paths = {
-  assistant: 'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5m-9 5v10',
-  read: 'M5 3h9l5 5v13H5ZM14 3v6h5M9 13h6m-6 4h4',
-  edit: 'm4 16 12-12 4 4-12 12-5 1ZM13 7l4 4M12 21h9',
-  bash: 'M4 6l6 6-6 6m9 0h7',
-  user: 'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 7 0 0 1 16 0',
-  info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 11v5m0-8v.1',
-  error: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v6m0 3v.1',
-  tool: 'M8 5 2 12l6 7M16 5l6 7-6 7',
-  inspect: 'M3 4h18v16H3ZM15 4v16',
-};
-export function icon(key) {
-  const path = Object.hasOwn(paths, key) ? paths[key] : paths.tool;
-  return `<svg class="h-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${path}"/></svg>`;
+// Sessions saved before spans existed kept each duration in the tool's summary,
+// as 9ms or 1m23s.
+export const DURATION = /^(?:[\d.]+(?:ns|µs|us|ms|s|m|h))+$/;
+const UNITS = { h: 3_600_000, m: 60_000, s: 1000, ms: 1, µs: 1e-3, us: 1e-3, ns: 1e-6 };
+export function finalTime(item) {
+  if (item.span) return item.span.endOffsetMs == null ? '' : duration(item);
+  const saved = item.toolMeta?.split(' · ').find((part) => DURATION.test(part));
+  return saved ? time([...saved.matchAll(/([\d.]+)([a-zµ]+)/g)].reduce((sum, [, n, unit]) => sum + n * UNITS[unit], 0)) : '';
 }

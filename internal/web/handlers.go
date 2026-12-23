@@ -209,6 +209,7 @@ func summaryToDTO(item session.SessionSummary, currentID string) SessionSummaryD
 		Model:        item.Model,
 		CreatedAt:    createdAt,
 		UpdatedAt:    item.UpdatedAt.Local().Format("2006-01-02 15:04"),
+		UpdatedAtMs:  item.UpdatedAt.UnixMilli(),
 		MessageCount: item.MessageCount,
 		FileSize:     item.FileSize,
 		Preview:      item.Preview,
@@ -508,17 +509,10 @@ func (s *Server) handleRewind(w http.ResponseWriter, r *http.Request) {
 		if rewindErr != nil {
 			return http.StatusBadRequest, nil, rewindErr
 		}
-		followups := []sessionOpFollowup{
+		// The preview already said what goes and what stays. The new snapshot shows it.
+		return http.StatusOK, []sessionOpFollowup{
 			{event: "sessions_changed", payload: map[string]any{"id": s.rt.Store().ID()}},
-		}
-		if res.RemovedEntries > 0 {
-			msg := fmt.Sprintf("Rewound %d entries.", res.RemovedEntries)
-			if res.HadSideEffects {
-				msg = fmt.Sprintf("Rewound %d entries (file edits/shell actions on disk are not reverted).", res.RemovedEntries)
-			}
-			followups = append(followups, sessionOpFollowup{event: "toast", payload: map[string]any{"message": msg}})
-		}
-		return http.StatusOK, followups, nil
+		}, nil
 	})
 	if opErr != nil {
 		writeJSONError(w, code, opErr.Error())

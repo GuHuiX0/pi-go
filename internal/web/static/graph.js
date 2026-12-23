@@ -1,10 +1,10 @@
-import { title, phase, duration, detail, isPathTool, toolPath } from './spans.js';
+// The dependency graph of one run: drawing, zooming and panning.
+import { el } from './state.js';
+import { detail, duration, isPathTool, phase, title, toolPath } from './spans.js';
 
-const svg = document.getElementById('dag');
-const zoom = document.getElementById('zoomValue');
-const caption = document.getElementById('graphDetail');
+const { dag: svg, graphDetail: caption } = el;
 const NS = 'http://www.w3.org/2000/svg';
-const W = 184, H = 50, X = W + 20, Y = H + 32;
+const W = 192, H = 52, X = W + 20, Y = H + 32, CHARS = 26;
 let camera, plane, bounds, dragging, spaceDown = false, frame = 0;
 const nodes = new Map();
 
@@ -35,7 +35,7 @@ function paint() {
   if (!plane || !camera) return;
   const { x, y, k } = camera;
   plane.setAttribute('transform', `translate(${Math.round(svg.clientWidth / 2 + x)} ${Math.round(y)}) scale(${k})`);
-  zoom.textContent = Math.round(k * 100) + '%';
+  el.zoomValue.textContent = Math.round(k * 100) + '%';
 }
 
 function schedule() {
@@ -52,6 +52,18 @@ function scale(k, x = svg.clientWidth / 2, y = svg.clientHeight / 2) {
 
 function fitted() {
   return Math.max(0.01, Math.min(1, (svg.clientWidth - 40) / bounds.width, (svg.clientHeight - 76) / bounds.height));
+}
+
+// Pan only when a node is out of view, or behind the caption and the buttons.
+export function showNode(g) {
+  if (!camera) return;
+  paint();
+  const node = g.getBoundingClientRect(), rect = svg.getBoundingClientRect();
+  const bottom = rect.bottom - Math.max(48, caption.offsetHeight + 16);
+  if (node.x >= rect.x && node.right <= rect.right && node.y >= rect.y && node.bottom <= bottom) return;
+  camera.x += rect.x + rect.width / 2 - node.x - node.width / 2;
+  camera.y += (rect.y + bottom) / 2 - node.y - node.height / 2;
+  schedule();
 }
 
 // Open at reading size. Only an explicit Fit should shrink the labels.
@@ -75,20 +87,20 @@ function control(action) {
 
 function updateNode(item) {
   const node = nodes.get(item.span.spanId);
-  const status = phase(item);
-  const summary = detail(item).replace(/\s+/g, ' ').trim() || status;
+  const status = phase(item), summary = detail(item);
   if (node.status === status && node.summary === summary && node.id === item.id) return;
   const label = title(item), elapsed = duration(item);
   Object.assign(node, { status, summary, id: item.id });
   node.g.dataset.target = item.id;
   node.g.dataset.phase = status;
-  node.g.setAttribute('aria-label', [label, summary, status, elapsed].join(', '));
-  node.title.textContent = label + ' · ' + summary;
+  node.g.classList.toggle('bare', !summary);
+  node.g.setAttribute('aria-label', [label, summary, status, elapsed].filter(Boolean).join(', '));
+  node.title.textContent = summary;
   node.latency.textContent = elapsed;
-  // A path shows its file name, elided from the start.
+  // SVG text has no ellipsis. A path shows the end of its file name.
   const file = isPathTool(item) && toolPath(item).split(/[\\/]/).pop();
-  node.caption.textContent = file ? (file.length > 22 ? '…' + file.slice(-21) : file)
-    : summary.length > 22 ? summary.slice(0, 21) + '…' : summary;
+  node.caption.textContent = file ? (file.length > CHARS ? '…' + file.slice(1 - CHARS) : file)
+    : summary.length > CHARS ? summary.slice(0, CHARS - 1).trimEnd() + '…' : summary;
 }
 
 export function drawGraph(items, view, selected) {
@@ -126,7 +138,7 @@ export function drawGraph(items, view, selected) {
       });
       const tooltip = shape('title', g, {});
       shape('rect', g, { x: .5, y: .5, width: W - 1, height: H - 1, rx: 5, 'vector-effect': 'non-scaling-stroke' });
-      shape('text', g, { x: 12, y: 20, class: 'op' }, title(item).slice(0, 13));
+      shape('text', g, { x: 12, y: 20, class: 'name' }, title(item).slice(0, 13));
       nodes.set(item.span.spanId, {
         g, x, y, title: tooltip,
         latency: shape('text', g, { x: W - 12, y: 20, 'text-anchor': 'end', class: 'latency' }),
@@ -184,17 +196,10 @@ export function initGraph() {
   // SVG titles supply hover text. Keep keyboard details outside the zoomed plane.
   svg.addEventListener('focusout', () => { caption.hidden = true; });
   svg.addEventListener('focusin', (e) => {
-    if (e.target === svg || !camera) return;
-    if (e.target.matches(':focus-visible')) {
-      caption.textContent = e.target.getAttribute('aria-label');
-      caption.hidden = false;
-    }
-    const node = e.target.getBoundingClientRect(), rect = svg.getBoundingClientRect();
-    const bottom = rect.bottom - Math.max(48, caption.offsetHeight + 16);
-    if (node.x < rect.x || node.right > rect.right || node.y < rect.y || node.bottom > bottom) {
-      camera.x += rect.x + rect.width / 2 - node.x - node.width / 2;
-      camera.y += rect.y + rect.height / 2 - node.y - node.height / 2;
-      schedule();
-    }
+    // Moving a node while it is being pressed would lose the click.
+    if (e.target === svg || !e.target.matches(':focus-visible')) return;
+    caption.textContent = e.target.getAttribute('aria-label');
+    caption.hidden = false;
+    showNode(e.target);
   });
 }

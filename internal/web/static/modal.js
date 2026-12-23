@@ -1,126 +1,91 @@
-// Minimalist confirm / input modal dialog.
+// Dialogs. The native element traps focus, returns it, and closes on Escape.
+import { el, refocus } from './state.js';
 
-import { el, ICON_BRANCH } from './state.js';
-
-// Native dialogs handle focus trapping, return focus and Escape.
 export function initDialog(dialog) {
-  dialog.addEventListener('keydown', (e) => e.stopPropagation());
-  dialog.addEventListener('click', (e) => {
-    if (e.target !== dialog) return;
-    const rect = dialog.getBoundingClientRect();
-    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+  dialog.addEventListener('keydown', (e) => e.stopPropagation()); // Page shortcuts wait.
+  dialog.addEventListener('mousedown', (e) => {
+    // Only a press that starts outside closes, not a text selection that ends there.
+    const { left, right, top, bottom } = dialog.getBoundingClientRect();
+    if (e.target === dialog && (e.clientX < left || e.clientX > right || e.clientY < top || e.clientY > bottom)) {
       dialog.close();
     }
   });
+  dialog.addEventListener('close', () => {
+    const at = document.activeElement;
+    if (at === document.body || dialog.contains(at)) refocus();
+  });
 }
 
-export function openModal({ title, body, warn, input, buttons }) {
-  const { modalDialog: dialog, modalBody, modalWarn, modalActions } = el;
-  dialog.querySelector('.modal-field')?.remove();
+// Buttons: { label, variant: 'primary' | 'danger', apart, onClick }.
+export function openModal({ title, body = '', warn = '', input, buttons }) {
+  const { modalDialog: dialog, modalActions: actions } = el;
   el.modalTitle.textContent = title;
-  modalBody.textContent = body || '';
-  modalBody.hidden = !body;
-  modalWarn.querySelector('span').textContent = warn || '';
-  modalWarn.hidden = !warn;
-  const description = [body && 'modalBody', warn && 'modalWarn'].filter(Boolean);
-  if (description.length) dialog.setAttribute('aria-describedby', description.join(' '));
-  else dialog.removeAttribute('aria-describedby');
+  el.modalBody.textContent = body;
+  el.modalBody.hidden = !body;
+  el.modalWarn.lastElementChild.textContent = warn;
+  el.modalWarn.hidden = !warn;
+  el.modalField.hidden = !input;
+  el.modalField.firstElementChild.textContent = input?.label || '';
+  el.modalInput.value = input?.value || '';
 
-  let field;
-  if (input) {
-    const label = document.createElement('label');
-    label.className = 'modal-field';
-    label.textContent = input.label;
-    field = document.createElement('input');
-    field.className = 'modal-input';
-    field.value = input.value || '';
-    field.placeholder = input.placeholder || '';
-    field.autocomplete = 'off';
-    field.spellcheck = false;
-    field.required = true;
-    field.autofocus = true;
-    field.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        modalActions.querySelector('.primary').click();
-      }
-    });
-    label.append(field);
-    modalBody.before(label);
-  }
-
-  modalActions.replaceChildren();
-  for (const { label, variant, onClick } of buttons) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'm-btn' + (variant ? ' ' + variant : '');
-    if (variant === 'branch') btn.innerHTML = ICON_BRANCH;
-    btn.append(label);
-    if (!field && !variant) btn.autofocus = true;
-    if (field && variant === 'primary') {
-      const validate = () => { btn.disabled = !field.value.trim(); };
-      field.oninput = validate;
-      validate();
-    }
-    btn.onclick = () => {
+  actions.replaceChildren(...buttons.map(({ label, variant = '', apart, onClick }) => {
+    const button = document.createElement('button');
+    button.type = variant === 'primary' ? 'submit' : 'button';
+    button.className = 'btn ' + variant;
+    button.classList.toggle('apart', Boolean(apart));
+    button.textContent = label;
+    // Without a field, Enter must not run anything that can't be taken back.
+    button.autofocus = !input && !variant && !apart;
+    button.addEventListener('click', (e) => {
+      e.preventDefault();
       dialog.close();
-      onClick?.(field?.value);
-    };
-    modalActions.append(btn);
-  }
+      onClick?.(el.modalInput.value.trim());
+    });
+    return button;
+  }));
+  syncField();
   dialog.showModal();
-  field?.select();
+  if (input) el.modalInput.select();
 }
 
-export function openImageLightbox(src, caption) {
-  if (!src) return;
-  const backdrop = document.createElement('dialog');
-  backdrop.className = 'lightbox-backdrop';
-  backdrop.setAttribute('aria-label', 'Image preview');
-  initDialog(backdrop);
+function syncField() {
+  const submit = el.modalActions.querySelector('[type="submit"]');
+  if (submit) submit.disabled = !el.modalField.hidden && !el.modalInput.value.trim();
+}
 
-  const frame = document.createElement('div');
-  frame.className = 'lightbox-frame';
-
+// A screenshot fits the window first. A click shows it at its real size.
+export function openImage(src, name) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'lightbox';
+  dialog.ariaLabel = name;
   const img = document.createElement('img');
   img.src = src;
-  img.alt = caption || 'Image preview';
+  img.alt = name;
+  const close = el.closeKeys.cloneNode(true);
+  close.removeAttribute('id');
+  dialog.append(img, close);
+  dialog.addEventListener('keydown', (e) => e.stopPropagation());
+  dialog.addEventListener('click', (e) => {
+    if (e.target !== img || !dialog.classList.contains('zooms')) return dialog.close();
+    dialog.classList.toggle('actual');
+  });
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  img.decode().then(() => {
+    dialog.classList.toggle('zooms', img.naturalWidth > img.clientWidth);
+  }, () => {});
+}
 
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'lightbox-close';
-  closeBtn.title = 'Close (Esc)';
-  closeBtn.setAttribute('aria-label', 'Close image preview');
-  closeBtn.textContent = '×';
-  closeBtn.addEventListener('click', () => backdrop.close());
-
-  frame.append(closeBtn, img);
-  if (caption) {
-    const cap = document.createElement('div');
-    cap.className = 'lightbox-cap';
-    cap.textContent = caption;
-    frame.appendChild(cap);
-  }
-  backdrop.appendChild(frame);
-  backdrop.addEventListener('close', () => backdrop.remove(), { once: true });
-  document.body.appendChild(backdrop);
-  backdrop.showModal();
+// Nothing in this dialog needs the focus first, so the dialog itself takes it.
+export function openShortcuts() {
+  el.shortcuts.showModal();
+  el.shortcuts.focus();
 }
 
 export function initModal() {
-  const shortcuts = document.getElementById('shortcuts');
-  initDialog(shortcuts);
-  document.getElementById('keys').onclick = () => shortcuts.showModal();
-  document.getElementById('closeKeys').onclick = () => shortcuts.close();
-  if (navigator.platform?.startsWith('Mac')) {
-    shortcuts.querySelectorAll('kbd').forEach((key) => {
-      if (key.textContent === 'Ctrl') key.textContent = '⌘';
-    });
-  }
   initDialog(el.modalDialog);
-  el.modalDialog.addEventListener('close', () => {
-    if (el.modalDialog.open) return;
-    el.modalDialog.querySelector('.modal-field')?.remove();
-    el.modalActions.replaceChildren();
-  });
+  initDialog(el.shortcuts);
+  el.modalInput.addEventListener('input', syncField);
+  el.closeKeys.addEventListener('click', () => el.shortcuts.close());
 }
